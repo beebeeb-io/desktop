@@ -1,11 +1,15 @@
 //! Whose the folder is that a switch of account or a lost Beebeeb folder kept unsent files in. One PC holds one settings
 //! file, so each account's folder is kept under its owner tag (`kept_unsent_of`), and only that account is shown it and
 //! can dismiss it. `kept_unsent_folder` names the newest one, for the versions that know no other; one that stands in
-//! that field alone was written by such a version, and nobody can say whose it is.
+//! that field alone was written by such a version, and nobody can say whose it is. What "Keep the other" keeps has a list
+//! of its own per account (`kept_copies_of`): each keep adds a folder, and none takes the place of another.
 
 use super::DesktopConfig;
 use crate::account_binding::Identity;
 use crate::app::bindings::backup_folders::owner_tag;
+
+/// How many folders of `kept_copies_of` are shown at a time, the newest first: a dismiss brings the next one up.
+const SHOWN_AT_ONCE: usize = 5;
 
 impl DesktopConfig {
     /// `folder` holds unsent files of `owner`, or of nobody known. Does not persist.
@@ -16,15 +20,32 @@ impl DesktopConfig {
         self.kept_unsent_folder = Some(folder);
     }
 
-    /// The folders `owner` is shown: its own (`true`), and one nobody can say the owner of (`false`).
+    /// `folder` holds what "Keep the other" kept for `owner`; whether it is in that account's list now (never for an owner
+    /// without an id). Does not persist.
+    pub(crate) fn note_kept_copy(&mut self, owner: &Identity, folder: String) -> bool {
+        let Some(tag) = owner_tag(owner) else {
+            return false;
+        };
+        let folders = self.kept_copies_of.entry(tag).or_default();
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+        true
+    }
+
+    /// The folders `owner` is shown: its own (`true`), what "Keep the other" kept for it (`true`, the newest
+    /// [`SHOWN_AT_ONCE`]), and one nobody can say the owner of (`false`).
     pub(crate) fn kept_unsent_for(&self, owner: &Identity) -> Vec<(String, bool)> {
-        let own = owner_tag(owner).and_then(|tag| self.kept_unsent_of.get(&tag));
+        let tag = owner_tag(owner);
+        let own = tag.as_ref().and_then(|tag| self.kept_unsent_of.get(tag));
+        let copies = tag.as_ref().and_then(|tag| self.kept_copies_of.get(tag));
         let unowned = self
             .kept_unsent_folder
             .as_ref()
             .filter(|folder| !self.kept_unsent_of.values().any(|known| known == *folder));
-        own.map(|folder| (folder.clone(), true))
-            .into_iter()
+        own.into_iter()
+            .chain(copies.into_iter().flatten().rev().take(SHOWN_AT_ONCE))
+            .map(|folder| (folder.clone(), true))
             .chain(unowned.map(|folder| (folder.clone(), false)))
             .collect()
     }
@@ -34,12 +55,85 @@ impl DesktopConfig {
         if !self.kept_unsent_for(owner).iter().any(|(shown, _)| shown == folder) {
             return false;
         }
-        if let Some(tag) = owner_tag(owner)
-            && self.kept_unsent_of.get(&tag).is_some_and(|own| own == folder)
-        {
-            self.kept_unsent_of.remove(&tag);
+        if let Some(tag) = owner_tag(owner) {
+            if self.kept_unsent_of.get(&tag).is_some_and(|own| own == folder) {
+                self.kept_unsent_of.remove(&tag);
+            }
+            if let Some(copies) = self.kept_copies_of.get_mut(&tag) {
+                copies.retain(|copy| copy != folder);
+                if copies.is_empty() {
+                    self.kept_copies_of.remove(&tag);
+                }
+            }
         }
         self.kept_unsent_folder.take_if(|newest| newest == folder);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn anna() -> Identity {
+        Identity::new(Some("user-anna"), Some("anna@example.eu"))
+    }
+
+    fn ben() -> Identity {
+        Identity::new(Some("user-ben"), Some("ben@example.eu"))
+    }
+
+    fn shown(config: &DesktopConfig, owner: &Identity) -> Vec<String> {
+        let folders = config.kept_unsent_for(owner);
+        assert!(folders.iter().all(|(_, own)| *own), "each is certainly this account's");
+        folders.into_iter().map(|(folder, _)| folder).collect()
+    }
+
+    #[test]
+    fn each_account_sees_its_own_kept_copies() {
+        let mut config = DesktopConfig::default();
+        assert!(config.note_kept_copy(&anna(), "a1".into()));
+        assert!(config.note_kept_copy(&ben(), "b1".into()));
+        assert!(config.note_kept_copy(&anna(), "a2".into()));
+        assert!(config.note_kept_copy(&anna(), "a1".into()), "listed already");
+        assert_eq!(shown(&config, &anna()), ["a2", "a1"], "the newest first, each once");
+        assert_eq!(shown(&config, &ben()), ["b1"]);
+    }
+
+    #[test]
+    fn the_folder_of_a_sign_out_and_a_kept_copy_are_both_listed() {
+        let mut config = DesktopConfig::default();
+        config.note_kept_unsent(Some(&anna()), "sign-out".into());
+        assert!(config.note_kept_copy(&anna(), "copy".into()));
+        assert_eq!(shown(&config, &anna()), ["sign-out", "copy"]);
+        assert!(config.forget_kept_unsent(&anna(), "copy"));
+        assert_eq!(shown(&config, &anna()), ["sign-out"]);
+        assert!(config.kept_copies_of.is_empty(), "an empty list goes with its tag");
+    }
+
+    #[test]
+    fn the_five_newest_are_shown_and_a_dismiss_brings_the_next() {
+        let mut config = DesktopConfig::default();
+        for n in 1..=7 {
+            assert!(config.note_kept_copy(&anna(), format!("copy {n}")));
+        }
+        assert_eq!(shown(&config, &anna()), ["copy 7", "copy 6", "copy 5", "copy 4", "copy 3"]);
+        assert!(config.forget_kept_unsent(&anna(), "copy 6"));
+        assert_eq!(shown(&config, &anna()), ["copy 7", "copy 5", "copy 4", "copy 3", "copy 2"]);
+    }
+
+    #[test]
+    fn a_dismiss_of_another_accounts_folder_changes_nothing() {
+        let mut config = DesktopConfig::default();
+        assert!(config.note_kept_copy(&anna(), "a1".into()));
+        assert!(!config.forget_kept_unsent(&ben(), "a1"));
+        assert_eq!(shown(&config, &anna()), ["a1"]);
+    }
+
+    #[test]
+    fn an_owner_without_an_id_notes_nothing() {
+        let mut config = DesktopConfig::default();
+        assert!(!config.note_kept_copy(&Identity::new(None, Some("anna@example.eu")), "a1".into()));
+        assert!(config.kept_copies_of.is_empty());
     }
 }

@@ -52,7 +52,7 @@ pub mod intents;
 pub(crate) mod files_picker;
 pub(crate) mod support_ask;
 mod settings_open;
-mod settings_open_finder;
+pub(crate) mod settings_open_finder;
 mod settings_open_pages;
 mod settings_open_places;
 mod settings_show_in_files;

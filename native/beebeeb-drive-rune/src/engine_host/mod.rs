@@ -61,6 +61,8 @@ pub mod files;
 #[cfg(any(target_os = "windows", test))]
 #[cfg_attr(not(test), allow(dead_code))] // the card is not wired into the Windows app yet
 pub mod found_while_paused;
+#[cfg(any(target_os = "macos", test))]
+pub mod kept_folders;
 #[cfg(test)]
 mod files_case_twins_tests;
 #[cfg(all(test, target_os = "macos"))]

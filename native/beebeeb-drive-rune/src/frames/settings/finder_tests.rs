@@ -14,7 +14,6 @@ fn page(setup: FinderSetup, reason: Option<FinderFailureReason>) -> Page {
         view,
         sync_paused: false,
         kept: None,
-        unsent: None,
     }
 }
 
@@ -185,32 +184,56 @@ fn each_scene_draws_its_rows() {
     );
 }
 
-/// The folder with changes that were never sent has its own row beside the one of macOS, with the same two buttons.
+/// What `kept_here` is given: one folder with files that were not sent.
+#[cfg(target_os = "macos")]
+struct OneFolder(crate::frames::this_pc::found_while_paused::Card, Vec<super::super::kept_here::KeptFolder>);
+
+#[cfg(target_os = "macos")]
+impl super::super::kept_here::Here for OneFolder {
+    fn card(&self) -> &crate::frames::this_pc::found_while_paused::Card {
+        &self.0
+    }
+    fn folders(&self) -> &[super::super::kept_here::KeptFolder] {
+        &self.1
+    }
+    fn opened(&mut self) {}
+    fn press(&mut self, _: crate::frames::this_pc::found_while_paused::Action) {}
+    fn show(&mut self, _: &super::super::kept_here::KeptFolder) {}
+    fn dismiss(&mut self, _: &super::super::kept_here::KeptFolder) {}
+    fn pump(&mut self) -> super::super::kept_here::Pumped {
+        super::super::kept_here::Pumped::default()
+    }
+}
+
+/// A folder with files that were not sent has its own line beside the one of macOS, with the same two buttons.
 #[cfg(target_os = "macos")]
 #[test]
-fn the_folder_of_unsent_changes_has_its_own_row() {
+fn the_folder_of_unsent_changes_has_its_own_line() {
+    use super::super::kept_here::{KeptFolder, Which};
     let mut state = init();
     assert!(super::super::scene("A-finder-kept", &mut state));
-    state.settings.finder.page.as_mut().unwrap().unsent = Some("/Users/x/Changes not sent/today".into());
+    let folder = "/Users/x/Changes not sent/today".to_string();
+    state.settings.pages.sync.here.source = Some(Box::new(OneFolder(
+        Default::default(),
+        vec![KeptFolder {
+            which: Which::Unsent,
+            folder,
+        }],
+    )));
     let env = Env {
         system_dark: false,
         scale: 2.0,
     };
     let mut rt = Runtime::new(state, view, (958.0, 998.0), env);
     rt.frame(0.0);
-    for key in ["notice-sync-kept", "notice-sync-unsent", "notice-sync-unsent-show", "notice-sync-unsent-dismiss"] {
+    for key in [
+        "notice-sync-kept",
+        "notice-sync-kept-0",
+        "notice-sync-kept-0-show",
+        "notice-sync-kept-0-dismiss",
+    ] {
         assert!(has(&rt, key), "{key}");
     }
-}
-
-#[test]
-fn dismissing_the_folder_of_unsent_changes_leaves_the_one_of_macos() {
-    let mut s = init();
-    s.settings.finder.page = None;
-    s.settings.finder.set_kept_for_test(Some("/k"));
-    s.settings.finder.set_unsent_for_test(Some("/u"));
-    press(&mut s, Press::UnsentDismiss);
-    assert_eq!((s.settings.finder.kept(), s.settings.finder.unsent()), (Some("/k"), None));
 }
 
 /// Repair… and Restart syncing… share `Dialog::Repair`; the page's own slot tells them apart.

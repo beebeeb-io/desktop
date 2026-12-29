@@ -65,7 +65,7 @@ const METERED_FOOT: &str = "Sync resumes by itself on a connection that isn't me
 pub struct Local {
     pub restart: bool,
     /// What waits for the person's answer here, and where kept files are (`kept_here.rs`).
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     pub here: super::kept_here::Slot,
 }
 
@@ -419,23 +419,6 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
                 t,
             ));
         }
-        if let Some(folder) = &p.unsent {
-            let acts = vec![
-                btn("notice-sync-unsent-dismiss", Press::UnsentDismiss.label(), false, t)
-                    .on_press(|s: &mut State| finder::press(s, Press::UnsentDismiss)),
-                btn("notice-sync-unsent-show", Press::UnsentShow.label(), false, t)
-                    .on_press(|s: &mut State| finder::press(s, Press::UnsentShow)),
-            ];
-            body.push(g::notice(
-                "notice-sync-unsent",
-                Notice {
-                    tone: NoticeTone::Grey,
-                    text: format!("{}. {} {}", finder::UNSENT_TITLE, finder::UNSENT_WHY, folder),
-                    action: Some(buttons(acts)),
-                },
-                t,
-            ));
-        }
     } else if sy.repair == Repair::Failed {
         let again =
             btn("notice-sync-repair-failed-action", "Repair…", false, t).on_press(|s: &mut State| repair_row_press(s));
@@ -450,7 +433,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
         ));
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     body.extend(super::kept_here::above_the_card(&ui.pages.sync.here, t));
 
     // The sync card.

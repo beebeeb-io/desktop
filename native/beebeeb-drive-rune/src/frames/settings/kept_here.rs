@@ -1,7 +1,8 @@
-//! Sync and File Explorer, above the sync card (Windows): the changes 0.8 found while sync was paused, which wait for
-//! the person's answer (`frames/this_pc/found_while_paused.rs`), and the folders outside Beebeeb that hold files of the
+//! Sync and File Explorer (Sync and Finder on a Mac), above the sync card, on both systems: the changes 0.8 found while
+//! sync was paused, which wait for the person's answer (Windows only: `frames/this_pc/found_while_paused.rs`), and the
+//! folders outside Beebeeb that hold files of the
 //! person's which are not in Beebeeb: one line each, as the frame has it (`A-finder-kept`), with Show in File Explorer
-//! and Dismiss. Dismiss forgets the line, never the folder.
+//! (Finder) and Dismiss. Dismiss forgets the line, never the folder.
 //!
 //! Must not: log a path, or show what was read for another session ([`Here::pump`] drops it).
 
@@ -18,11 +19,12 @@ use crate::ui::settings_grid::{self as g, Notice, NoticeTone};
 /// Which folder a line names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Which {
-    /// "Changes not sent": kept by a switch of account or a lost Beebeeb folder.
+    /// "Changes not sent": kept by a switch of account, a lost Beebeeb folder or "Keep the other".
     Unsent,
     /// The same, kept by an older version, on a PC more than one account used: nobody can say whose they are.
     UnsentOfSomebody,
     /// "Beebeeb - not uploaded": kept by "Keep on this PC only".
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // Windows only
     NotUploaded,
 }
 
@@ -66,7 +68,7 @@ pub struct Pumped {
     pub toast: Option<&'static str>,
 }
 
-/// Who answers for this part of the page (`engine_host::found_while_paused`). Nothing here waits.
+/// Who answers for this part of the page (`engine_host::found_while_paused`, on a Mac `engine_host::kept_folders`). Nothing here waits.
 pub trait Here {
     fn card(&self) -> &Card;
     fn folders(&self) -> &[KeptFolder];
