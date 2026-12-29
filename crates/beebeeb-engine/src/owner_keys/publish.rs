@@ -26,6 +26,8 @@ const LOOK_AGAIN_SECS: i64 = 60;
 const ASK_AGAIN_SECS: i64 = 60 * 60;
 /// What changed this short ago is not compared yet: the device that sent it may still be storing its key.
 const SETTLES_IN_SECS: i64 = 10 * 60;
+/// What changed then is settled: `owe_what_was_there` takes what is older than [`SETTLES_IN_SECS`].
+const AGAIN_AFTER_SECS: i64 = SETTLES_IN_SECS + 1;
 
 /// What the passes remember while the engine runs.
 #[derive(Default)]
@@ -38,9 +40,24 @@ pub(crate) struct MemberKeyPasses {
     without: HashMap<String, i64>,
     /// Folders whose content was compared with the keys they hold, and when.
     compared: HashMap<String, i64>,
+    /// Folders that are compared again before their hour is over, and from when: something in them had not settled yet, or
+    /// the pull brought something for them.
+    again: HashMap<String, i64>,
     /// The engine's own tests count requests: only a test about these passes has them.
     #[cfg(test)]
     pub(crate) in_this_test: bool,
+}
+
+impl MemberKeyPasses {
+    /// `root` is compared again from `due` on, or from before that when it was to be already.
+    fn compare_again(&mut self, root: &str, due: i64) {
+        let at = self.again.entry(root.to_string()).or_insert(due);
+        *at = (*at).min(due);
+    }
+
+    fn is_due_again(&self, root: &str, now: i64) -> bool {
+        self.again.get(root).is_some_and(|due| *due <= now)
+    }
 }
 
 /// Whether what was done `at` is less than [`ASK_AGAIN_SECS`] ago.
@@ -199,7 +216,8 @@ impl EngineBridge {
         {
             let passes = self.member_keys();
             let within = |at: Option<i64>, secs| at.is_some_and(|at| now >= at && now.saturating_sub(at) < secs);
-            if within(passes.looked_at, LOOK_EVERY_SECS) || within(passes.failed_at, LOOK_AGAIN_SECS) {
+            let again = passes.again.values().any(|due| *due <= now);
+            if (within(passes.looked_at, LOOK_EVERY_SECS) && !again) || within(passes.failed_at, LOOK_AGAIN_SECS) {
                 return;
             }
         }
@@ -207,7 +225,11 @@ impl EngineBridge {
         {
             let mut passes = self.member_keys();
             match read {
-                Ok(()) => (passes.looked_at, passes.failed_at) = (Some(now), None),
+                Ok(()) => {
+                    (passes.looked_at, passes.failed_at) = (Some(now), None);
+                    // A folder that is not shared any more is not asked for again.
+                    passes.again.retain(|_, due| *due > now);
+                }
                 Err(_) => passes.failed_at = Some(now),
             }
         }
@@ -284,7 +306,11 @@ impl EngineBridge {
         }
         let mut looked = 0;
         for id in &folders {
-            if lately(self.member_keys().compared.get(id), now)
+            let skip = {
+                let passes = self.member_keys();
+                lately(passes.compared.get(id), now) && !passes.is_due_again(id, now)
+            };
+            if skip
                 || !self.db().has_seen_folder_custody(id)?
                 || self
                     .db()
@@ -298,15 +324,25 @@ impl EngineBridge {
                 break;
             }
             looked += 1;
+            // What the pull brings from here on asks for the next one.
+            self.member_keys().again.remove(id);
             let compared = self.owe_what_was_there(&scope, id, now).await;
             scope.check()?;
             match compared {
                 Err(error) if !custody_absent(&error) => {
                     missed.get_or_insert(error);
+                    self.member_keys().compare_again(id, now);
                 }
-                // Noted, or the service has no list of keys for this folder: there is nothing to compare with.
-                _ => {
+                // The service has no list of keys for this folder: there is nothing to compare with.
+                Err(_) => {
                     self.member_keys().compared.insert(id.clone(), now);
+                }
+                Ok(newest) => {
+                    let mut passes = self.member_keys();
+                    passes.compared.insert(id.clone(), now);
+                    if let Some(at) = newest {
+                        passes.compare_again(id, at + AGAIN_AFTER_SECS);
+                    }
                 }
             }
         }
@@ -314,21 +350,62 @@ impl EngineBridge {
     }
 
     /// Notes the account's own items in the shared folder `root` that the folder holds no key of. One that is noted
-    /// already stays as it is, its answer too, so the person is asked once about each.
-    async fn owe_what_was_there(&self, scope: &AccountScope<'_>, root: &str, now: i64) -> anyhow::Result<()> {
+    /// already stays as it is, its answer too, so the person is asked once about each. Returns when the youngest thing
+    /// that has not settled yet changed; `None`: everything was compared.
+    async fn owe_what_was_there(
+        &self,
+        scope: &AccountScope<'_>,
+        root: &str,
+        now: i64,
+    ) -> anyhow::Result<Option<i64>> {
         let revision = self.db().account_revision();
         let stored = scope.inventory(root).await?;
         scope.check()?;
         let stored: HashSet<&str> = stored.iter().filter_map(|key| key["file_id"].as_str()).collect();
-        let mut there = self.db().own_items_in(root, now.saturating_sub(SETTLES_IN_SECS))?;
-        there.retain(|id| {
+        let mut there = self.db().own_items_in(root)?;
+        there.retain(|(id, _)| {
             !stored.contains(id.as_str()) && matches!(class_of(id), Ok(ItemClass::Owner)) && !self.is_request_row(id)
         });
-        if !there.is_empty() {
+        let before = now.saturating_sub(SETTLES_IN_SECS);
+        let (settled, settling): (Vec<_>, Vec<_>) = there.into_iter().partition(|(_, at)| *at < before);
+        if !settled.is_empty() {
             self.db()
-                .owe_left_out_share_keys(root, there.iter().map(String::as_str), revision)?;
+                .owe_left_out_share_keys(root, settled.iter().map(|(id, _)| id.as_str()), revision)?;
         }
-        Ok(())
+        // Never later than now: a clock here that is behind the server's does not put the next comparison off.
+        Ok(settling.into_iter().map(|(_, at)| at.min(now)).max())
+    }
+
+    /// The pull brought these items: a shared folder they are in, and that was compared already, is compared again once they
+    /// have settled. A folder not compared in this run needs no word: its first comparison is still to come.
+    pub(crate) fn note_pulled_for_members(&self, items: &[String], now: i64) {
+        let compared: HashSet<String> = self.member_keys().compared.keys().cloned().collect();
+        if compared.is_empty() || items.is_empty() {
+            return;
+        }
+        let mut climbed = HashSet::new();
+        let mut roots = HashSet::new();
+        for item in items {
+            let Ok(Some(row)) = self.db().get_file(item) else { continue };
+            if row.status == crate::state_db::FileStatus::Trashing {
+                continue;
+            }
+            let mut above = row.parent_id;
+            for _ in 0..MOST_FOLDERS_UP {
+                let Some(id) = above else { break };
+                if !climbed.insert(id.clone()) {
+                    break;
+                }
+                above = self.db().get_file(&id).ok().flatten().and_then(|row| row.parent_id);
+                if compared.contains(&id) {
+                    roots.insert(id);
+                }
+            }
+        }
+        let mut passes = self.member_keys();
+        for root in &roots {
+            passes.compare_again(root, now + AGAIN_AFTER_SECS);
+        }
     }
 }
 

@@ -186,9 +186,9 @@ impl StateDb {
         Ok(count)
     }
 
-    /// The account's own items in `root`, at any depth, last changed on the server before `before` (seconds) and without a
-    /// change in the queue.
-    pub fn own_items_in(&self, root: &str, before: i64) -> Result<Vec<String>> {
+    /// The account's own items in `root`, at any depth, that the server has and that have no change in the queue, each with
+    /// when it last changed there (seconds).
+    pub fn own_items_in(&self, root: &str) -> Result<Vec<(String, i64)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.prepare_cached(
             "WITH RECURSIVE sub(file_id) AS (
@@ -196,13 +196,13 @@ impl StateDb {
                  UNION
                  SELECT f.file_id FROM sub CROSS JOIN files f ON f.parent_id = sub.file_id
              )
-             SELECT f.file_id FROM sub CROSS JOIN files f ON f.file_id = sub.file_id
+             SELECT f.file_id, f.remote_updated_at FROM sub CROSS JOIN files f ON f.file_id = sub.file_id
               WHERE f.namespace <> 'shared_with_me' AND f.status NOT IN ('trashing', 'uploading')
-                AND f.remote_updated_at > 0 AND f.remote_updated_at < ?2 AND length(f.file_id) = 36
+                AND f.remote_updated_at > 0 AND length(f.file_id) = 36
                 AND NOT EXISTS (SELECT 1 FROM operation_queue o WHERE o.file_id = f.file_id)
-              LIMIT ?3",
+              LIMIT ?2",
         )?
-        .query_map(params![root, before, MOST_AT_ONCE], |row| row.get(0))?
+        .query_map(params![root, MOST_AT_ONCE], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<Vec<_>>>()
     }
 

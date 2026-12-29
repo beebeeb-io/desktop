@@ -1246,6 +1246,7 @@ pub(super) async fn apply_ops_page(
         bridge.applied_ahead.forget_through(max_seq);
         forget_op_failures_through(sync_root, max_seq);
     }
+    bridge.note_pulled_for_members(&applied_item_ids, now_secs);
     Ok(applied_item_ids)
 }
 
