@@ -119,27 +119,29 @@ impl StateDb {
 
     /// Notes `items` as owed to the members of `root` and there already, in one transaction: the folder does not hold
     /// their keys, seen when it was compared or when a later invitation or link left them out. One that is noted already
-    /// stays as it is, its answer too.
+    /// stays as it is, its answer too. Returns how many were not noted yet.
     pub fn owe_left_out_share_keys<'a>(
         &self,
         root: &str,
         items: impl IntoIterator<Item = &'a str>,
         revision: u64,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         if self.1.load(std::sync::atomic::Ordering::Acquire) != revision {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = conn.transaction()?;
+        let mut noted = 0;
         {
             let mut stmt =
                 tx.prepare_cached("INSERT INTO sync_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING")?;
             let value = format!("o:{}", chrono::Utc::now().timestamp());
             for item in items {
-                stmt.execute(params![owed_key(root, item), value])?;
+                noted += stmt.execute(params![owed_key(root, item), value])?;
             }
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(noted)
     }
 
     /// [`StateDb::owe_share_key`] for all that is in `folder` now, at any depth, by the index of the parents. Their "Not

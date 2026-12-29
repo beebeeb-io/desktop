@@ -43,6 +43,8 @@ pub(crate) struct MemberKeyPasses {
     /// Folders that are compared again before their hour is over, and from when: something in them had not settled yet, or
     /// the pull brought something for them.
     again: HashMap<String, i64>,
+    /// Something was noted that the windows have not been told of ([`EngineBridge::take_noted_for_members`]).
+    noted: bool,
     /// The engine's own tests count requests: only a test about these passes has them.
     #[cfg(test)]
     pub(crate) in_this_test: bool,
@@ -369,11 +371,19 @@ impl EngineBridge {
         let before = now.saturating_sub(SETTLES_IN_SECS);
         let (settled, settling): (Vec<_>, Vec<_>) = there.into_iter().partition(|(_, at)| *at < before);
         if !settled.is_empty() {
-            self.db()
+            let noted = self
+                .db()
                 .owe_left_out_share_keys(root, settled.iter().map(|(id, _)| id.as_str()), revision)?;
+            self.member_keys().noted |= noted > 0;
         }
         // Never later than now: a clock here that is behind the server's does not put the next comparison off.
         Ok(settling.into_iter().map(|(_, at)| at.min(now)).max())
+    }
+
+    /// Whether a look noted something since this was asked last: the windows read their lists again then, and the question
+    /// comes also when nothing else changes.
+    pub(crate) fn take_noted_for_members(&self) -> bool {
+        std::mem::take(&mut self.member_keys().noted)
     }
 
     /// The pull brought these items: a shared folder they are in, and that was compared already, is compared again once they
