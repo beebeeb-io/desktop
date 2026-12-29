@@ -259,3 +259,56 @@ fn only_damage_is_noted() {
     note_damage(&db, &failure(rusqlite::ffi::SQLITE_CORRUPT));
     assert!(note.exists());
 }
+
+#[test]
+fn a_read_whole_of_a_sound_list_loses_the_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let note = dir.path().join(DAMAGE_NOTE_FILENAME);
+    crate::state_db::StateDb::open(&db).unwrap();
+    std::fs::write(&note, b"").unwrap();
+    assert!(state_db_is_to_be_read_whole(dir.path()));
+    assert_eq!(read_state_db_whole(dir.path()), StateDbWholeRead::Sound);
+    assert!(!note.exists(), "the note is settled");
+    assert!(db.exists());
+    assert!(!state_db_is_to_be_read_whole(dir.path()));
+    std::fs::write(&note, DAMAGE_NOTE_DAMAGED).unwrap();
+    assert!(!state_db_is_to_be_read_whole(dir.path()), "only an empty note means read whole");
+}
+
+#[test]
+fn a_read_whole_that_finds_a_damaged_page_writes_the_one_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let note = dir.path().join(DAMAGE_NOTE_FILENAME);
+    damage_the_pages_of_rows(&db);
+    std::fs::write(&note, b"").unwrap();
+    assert_eq!(read_state_db_whole(dir.path()), StateDbWholeRead::Damaged);
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "damaged");
+    assert!(db.exists(), "nothing is moved yet");
+}
+
+#[test]
+fn a_read_whole_that_cannot_open_the_list_leaves_the_note_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("state.db")).unwrap();
+    let note = dir.path().join(DAMAGE_NOTE_FILENAME);
+    std::fs::write(&note, b"").unwrap();
+    assert_eq!(read_state_db_whole(dir.path()), StateDbWholeRead::Failed);
+    assert_eq!(std::fs::read(&note).unwrap(), b"");
+}
+
+#[test]
+fn a_note_that_says_damaged_puts_the_list_aside_without_a_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let note = dir.path().join(DAMAGE_NOTE_FILENAME);
+    crate::state_db::StateDb::open(&db).unwrap();
+    std::fs::write(&note, DAMAGE_NOTE_DAMAGED).unwrap();
+    let StateDbCheck::MovedAside(aside) = move_corrupt_state_db_aside(dir.path()).unwrap() else {
+        panic!("the word is the answer: a second read would have found it sound and kept it");
+    };
+    assert!(!db.exists() && aside.exists());
+    assert!(!note.exists(), "the note is settled");
+    assert!(crate::state_db::StateDb::open(&db).is_ok(), "a fresh database opens");
+}
