@@ -85,6 +85,8 @@ pub(crate) mod explorer_api;
 pub mod files_facts_api;
 pub mod kept_api;
 mod kept_key_proof;
+// The accounts, other than the one signed in, whose key this computer still keeps.
+pub mod kept_keys_api;
 // The two-level lock, bound to core's rules (`beebeeb_api::flows::lock`).
 pub mod lock_api;
 pub mod lock_password_api;

@@ -931,6 +931,96 @@ mod tests {
         assert!(!holds_session_token(&nothing) && !holds_vault_key(&nothing) && !holds_account_email(&nothing));
     }
 
+    /// The slots of three accounts beside a session, with the owners a test says; a key it is asked for is counted.
+    struct Slots {
+        session: AuthResult<Option<String>>,
+        working: AuthResult<Option<String>>,
+        kept: Mutex<Vec<&'static str>>,
+        key_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Slots {
+        fn vault(session: AuthResult<Option<String>>, working: AuthResult<Option<String>>) -> AuthVault<Self> {
+            AuthVault::new(Self { session, working, kept: Mutex::new(vec!["a", "b", "c"]), key_reads: Default::default() })
+        }
+        fn count(&self) {
+            self.key_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn told(answer: &AuthResult<Option<String>>) -> AuthResult<Option<String>> {
+        match answer {
+            Ok(owner) => Ok(owner.clone()),
+            Err(_) => Err(AuthStoreError::Backend("the store does not answer".into())),
+        }
+    }
+
+    impl AuthSecretStore for Slots {
+        fn save_session_token(&self, _token: &SessionToken) -> AuthResult<()> {
+            Ok(())
+        }
+        fn load_session_token(&self) -> AuthResult<Option<SessionToken>> {
+            self.count();
+            Ok(None)
+        }
+        fn delete_session_token(&self) -> AuthResult<()> {
+            panic!("the session stays")
+        }
+        fn save_wrapped_master_key(&self, _wrapped: SecretBytes) -> AuthResult<()> {
+            Ok(())
+        }
+        fn load_wrapped_master_key(&self) -> AuthResult<Option<SecretBytes>> {
+            self.count();
+            Ok(None)
+        }
+        fn delete_wrapped_master_key(&self) -> AuthResult<()> {
+            panic!("the working key stays")
+        }
+        fn load_session_owner(&self) -> AuthResult<Option<String>> {
+            told(&self.session)
+        }
+        fn load_vault_key_owner(&self) -> AuthResult<Option<String>> {
+            told(&self.working)
+        }
+        fn load_account_key(&self, _user_id: &str) -> AuthResult<Option<SecretBytes>> {
+            self.count();
+            Ok(None)
+        }
+        fn delete_account_key(&self, user_id: &str) -> AuthResult<()> {
+            self.kept.lock().unwrap().retain(|id| *id != user_id);
+            Ok(())
+        }
+        fn accounts_with_a_key(&self) -> AuthResult<Vec<String>> {
+            Ok(self.kept.lock().unwrap().iter().map(|id| id.to_string()).collect())
+        }
+    }
+
+    /// The others are the kept keys without the session's account and without the working key's; no secret is asked
+    /// for, and one that goes takes nothing else along.
+    #[test]
+    fn the_other_kept_keys_leave_out_both_owners_and_read_no_secret() {
+        let own = |id: &str| Ok(Some(id.to_string()));
+        assert_eq!(Slots::vault(own("a"), own("a")).other_kept_keys().unwrap(), ["b", "c"]);
+        assert_eq!(Slots::vault(own("a"), own("b")).other_kept_keys().unwrap(), ["c"]);
+        let vault = Slots::vault(own(" a "), Ok(None));
+        assert_eq!(vault.other_kept_keys().unwrap(), ["b", "c"]);
+        vault.forget_kept_key("b").unwrap();
+        assert_eq!(vault.other_kept_keys().unwrap(), ["c"]);
+        assert_eq!(vault.store().key_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// An owner that cannot be read, or a session of nobody known, gives no list; a store without slots neither.
+    #[test]
+    fn the_other_kept_keys_are_not_told_when_an_owner_is_not_known() {
+        let own = || Ok(Some("a".to_string()));
+        let refused = || Err(AuthStoreError::NotFound);
+        assert!(Slots::vault(refused(), own()).other_kept_keys().is_err());
+        assert!(Slots::vault(own(), refused()).other_kept_keys().is_err());
+        assert!(Slots::vault(Ok(None), own()).other_kept_keys().is_err());
+        assert!(Slots::vault(Ok(Some("  ".to_string())), own()).other_kept_keys().is_err());
+        assert!(matches!(MemoryStore::default().accounts_with_a_key(), Err(AuthStoreError::Unsupported(_))));
+    }
+
     /// The session token wipes itself: `zeroize` empties its text, and its `Drop` calls it.
     #[test]
     fn a_session_token_is_wiped_when_it_goes() {

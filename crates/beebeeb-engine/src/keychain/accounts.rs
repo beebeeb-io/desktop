@@ -109,6 +109,36 @@ pub(super) fn account_path(prefix: Option<&AccountId>, account: KeychainAccount)
     }
 }
 
+/// What the slot of an account's kept key starts with; the account's server user id follows
+/// (`app::credential_stores::account_key_slot_name` makes the name, [`account_of_key_slot`] reads it back).
+pub(crate) const ACCOUNT_KEY_SLOT_START: &str = "account-key-";
+
+/// Whether `id` can be in the name of a slot. Server user ids are UUIDs: only ASCII letters, digits and `-` pass.
+pub(crate) fn is_slot_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// The account whose kept key the slot `slot` is for; `None` for every other slot.
+#[cfg(any(any(test, feature = "test-support"), target_os = "macos", target_os = "windows"))]
+pub(crate) fn account_of_key_slot(slot: &str) -> Option<&str> {
+    slot.strip_prefix(ACCOUNT_KEY_SLOT_START).filter(|id| is_slot_id(id))
+}
+
+/// The accounts whose kept key is among the items `paths` (each the name an item has inside its service, as
+/// [`account_path`] makes it). Every other item is passed over: the names alone are read.
+#[cfg(any(any(test, feature = "test-support"), target_os = "macos", target_os = "windows"))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+pub(super) fn accounts_of_key_items<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let (slot, leaf) = path.split_once('/')?;
+            (leaf == KeychainAccount::WrappedMasterKey.leaf()).then(|| account_of_key_slot(slot))?
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// A lock flag's leaf name beside the account's other items (`<id>/lock.vault_closed`).
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[cfg_attr(all(target_os = "macos", not(any(test, feature = "test-support"))), allow(dead_code))]
@@ -190,6 +220,26 @@ mod tests {
             ]
         );
         assert_eq!(KeychainAccount::from_leaf("master-key"), None);
+    }
+
+    /// The name of a kept key's item reads back as the account it was made for, and no other item does.
+    #[test]
+    fn a_kept_keys_item_names_its_account_and_no_other_item_does() {
+        use crate::app::credential_stores::account_key_slot_name;
+        let ids = ["0c000000-0000-4000-8000-00000000000a", "0C000000-0000-4000-8000-00000000000B"];
+        let slots: Vec<AccountId> = ids.iter().map(|id| account_key_slot_name(id).unwrap().into()).collect();
+        let mut paths = Vec::new();
+        for slot in &slots {
+            paths.extend(KeychainAccount::ALL.map(|item| account_path(Some(slot), item)));
+        }
+        let install = AccountId::new(ids[0]);
+        paths.push(account_path(Some(&install), KeychainAccount::WrappedMasterKey));
+        paths.push(account_path(None, KeychainAccount::WrappedMasterKey));
+        paths.push(format!("parked-session-{}/wrapped-master-key", ids[0]));
+        paths.push("account-key-/wrapped-master-key".to_string());
+        paths.push("account-key-a/b/wrapped-master-key".to_string());
+        paths.push("account-key-a b/wrapped-master-key".to_string());
+        assert_eq!(accounts_of_key_items(paths.iter().map(String::as_str)), ids);
     }
 
     /// The account id segments the leaf (`<id>/<leaf>`); without one the leaf

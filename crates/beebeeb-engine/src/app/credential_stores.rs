@@ -139,10 +139,10 @@ impl<S> AccountSlots<S> {
 /// id can name an install slot (a bare UUID), the flat layout, or a path. Not a secret, but never logged.
 pub fn account_key_slot_name(user_id: &str) -> AuthResult<String> {
     let id = user_id.trim();
-    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    if !keychain::is_slot_id(id) {
         return Err(AuthStoreError::InvalidSecret("not an account id"));
     }
-    Ok(format!("account-key-{id}"))
+    Ok(format!("{}{id}", keychain::ACCOUNT_KEY_SLOT_START))
 }
 
 impl<S: AuthSecretStore> AuthSecretStore for AccountSlots<S> {
@@ -225,6 +225,12 @@ impl<S: AuthSecretStore> AuthSecretStore for AccountSlots<S> {
             Err(AuthStoreError::Unsupported(_)) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+    fn accounts_with_a_key(&self) -> AuthResult<Vec<String>> {
+        if self.account_key_slot.is_none() {
+            return Err(AuthStoreError::Unsupported("account key slots are not kept by this store"));
+        }
+        self.slot.accounts_with_a_key()
     }
 }
 
