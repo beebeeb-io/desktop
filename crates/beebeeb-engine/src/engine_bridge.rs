@@ -143,6 +143,9 @@ pub struct EngineBridge {
 /// stay in this facade, and inherent impls may span modules.
 mod lifecycle;
 mod upload;
+// A small picture of a photo: sent, and once more after an answer that passes.
+mod thumbnail_send;
+pub(crate) use thumbnail_send::send_picture;
 // Chunk format v2 on the upload path: the resume rule and the completion name.
 mod upload_v2;
 use upload_v2::SharedMaterial;

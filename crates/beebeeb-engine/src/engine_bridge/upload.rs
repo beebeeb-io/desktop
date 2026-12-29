@@ -1635,6 +1635,7 @@ impl EngineBridge {
 }
 
 /// The thumbnails of one file, side by side: each is one small request, and the file's lane waits for the last of them.
+/// One that could not be taken at that moment goes out once more ([`send_picture`]).
 /// One that is refused leaves the others alone; the error names each that failed.
 pub(super) async fn send_thumbnails(
     api: &ApiClient,
@@ -1642,7 +1643,7 @@ pub(super) async fn send_thumbnails(
     uploads: &[PreparedThumbnailUpload],
 ) -> Result<(), EngineError> {
     let answers = futures_util::future::join_all(uploads.iter().map(|upload| async move {
-        api.upload_thumbnail(server_file_id, upload.variant.label(), &upload.encrypted)
+        send_picture(api, server_file_id, upload.variant.label(), &upload.encrypted, || true)
             .await
             .map_err(|e| format!("upload {} thumbnail: {e}", upload.variant.label()))
     }))
