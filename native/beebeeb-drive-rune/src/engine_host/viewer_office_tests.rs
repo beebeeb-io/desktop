@@ -406,6 +406,11 @@ struct EngineState {
     unlanded: Option<String>,
     /// A restored draft was not typed after the waiting save another program made (`ViewerEngine::restores`).
     restores: bool,
+    /// The open file has no row any more; `went`: the own file its last change became.
+    gone: bool,
+    went: Option<(String, String)>,
+    /// Every new file asked for at the account's own top level: its name and its bytes.
+    at_the_top: Vec<(String, Vec<u8>)>,
 }
 
 struct TestEngine {
@@ -445,6 +450,9 @@ impl TestEngine {
                 staged: None,
                 unlanded: None,
                 restores: false,
+                gone: false,
+                went: None,
+                at_the_top: Vec::new(),
             }),
         })
     }
@@ -622,6 +630,10 @@ impl ViewerEngine for TestEngine {
 
     fn edit_facts(&self, _session: SessionGeneration, file_id: &str, _opening: u64) -> Option<EditFacts> {
         let s = self.s();
+        // The new file at the top is there, whatever became of the first.
+        if s.gone && file_id != "top1" {
+            return None;
+        }
         Some(EditFacts {
             version: s.versions.get(file_id).copied().unwrap_or(3),
             kept: false,
@@ -654,6 +666,9 @@ impl ViewerEngine for TestEngine {
         _opening: u64,
     ) -> Result<SaveEnd, EditRefused> {
         let mut s = self.s();
+        if s.gone {
+            return Err(EditRefused::Gone);
+        }
         if let Some(says) = s.save_says.clone() {
             return says;
         }
@@ -680,12 +695,42 @@ impl ViewerEngine for TestEngine {
         opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         let mut s = self.s();
+        if s.gone {
+            return Err(EditRefused::Gone);
+        }
         s.copied_under.push(opening);
         s.copies.push((file_id.to_string(), bytes.to_vec()));
         Ok(NewCopy {
             id: "copy1".into(),
             name: concat!("Invented (", beebeeb_engine::device_word_cap!(), ", 09:41).docx").into(),
             only_here: false,
+            elsewhere: false,
+        })
+    }
+
+    fn not_here(&self, _session: SessionGeneration, _file_id: &str) -> Option<NotHere> {
+        let s = self.s();
+        s.gone.then(|| NotHere { copy: s.went.clone() })
+    }
+
+    fn save_at_the_top(
+        &self,
+        _session: SessionGeneration,
+        name: &str,
+        bytes: AtTheTop<'_>,
+        _device: &str,
+        _hhmm: &str,
+    ) -> Result<NewCopy, EditRefused> {
+        let bytes = match bytes {
+            AtTheTop::Text(text) => text.as_bytes().to_vec(),
+            AtTheTop::Office(bytes) => bytes.to_vec(),
+        };
+        self.s().at_the_top.push((name.to_string(), bytes));
+        Ok(NewCopy {
+            id: "top1".into(),
+            name: name.into(),
+            only_here: false,
+            elsewhere: true,
         })
     }
 
@@ -1334,8 +1379,88 @@ fn a_save_of_a_received_document_makes_a_new_file_next_to_it() {
     assert_eq!((id.as_str(), version), ("copy1", 1));
     assert_eq!(e.engine.s().copies, vec![("f1".to_string(), b"mine".to_vec())]);
     assert!(e.engine.s().stored.is_empty(), "nothing is written over the received document");
-    assert!(e.source.saved_beside());
-    assert!(!e.source.saved_beside(), "answered once");
+    assert_eq!(e.source.saved_beside(), Some(Beside::Received));
+    assert_eq!(e.source.saved_beside(), None, "answered once");
+}
+
+/// A document that is not here any more, or that the account may only look at now: Save, Keep mine and Keep both each make
+/// one new file in Files, and the first one's draft stays until the window is in the new one.
+#[test]
+fn a_save_of_a_document_that_can_not_be_changed_any_more_makes_a_new_file_in_files() {
+    use crate::frames::viewers::source::{Settled, ViewerSource};
+    for (gone, keep) in [
+        (true, None),
+        (true, Some(Keep::Mine)),
+        (true, Some(Keep::Both)),
+        (false, None),
+        (false, Some(Keep::Mine)),
+    ] {
+        let mut e = editor("Invented.docx", false);
+        snapshot(&e.fake, b"SNAP", 2);
+        let _ = e.source.poll_edit("f1");
+        if gone {
+            e.engine.s().gone = true;
+        } else {
+            let mut s = e.engine.s();
+            s.read_only.push("f1".into());
+            s.save_says = Some(Err(EditRefused::ReadOnly));
+        }
+        let outcome = match keep {
+            None => e.source.save_document("f1", 3),
+            Some(keep) => e.source.resolve_document("f1", keep),
+        };
+        assert!(matches!(outcome, SaveOutcome::Working));
+        e.source.poll("f1");
+        e.fake.saved(b"mine", 4);
+        let settled = until_settled(&mut e.source, "f1", || {});
+        let Settled::Saved { id, name, version, .. } = settled else {
+            panic!("a new file, gone: {gone}, {keep:?}")
+        };
+        assert_eq!((id.as_str(), name.as_str(), version), ("top1", "Invented.docx", 1));
+        assert_eq!(e.source.saved_beside(), Some(Beside::NotYours));
+        assert_eq!(e.engine.s().at_the_top, vec![("Invented.docx".to_string(), b"mine".to_vec())]);
+        assert!(e.engine.s().stored.is_empty() && e.engine.s().copies.is_empty());
+        assert!(e.engine.s().blobs.contains_key("f1"), "the draft stays");
+        assert!(e.source.can_edit("f1"), "the first document is still open");
+    }
+}
+
+/// A save on its way whose file is gone: said once, with whether that save is a new file in Files; one that had landed
+/// before is said as landed.
+#[test]
+fn a_save_on_its_way_whose_file_is_gone_is_said_once() {
+    use crate::frames::viewers::source::Settled;
+    let went = Some(("own1".to_string(), "Invented.docx".to_string()));
+    for (went, landed) in [(went, None), (None, None), (None, Some(4))] {
+        let mut e = editor("Invented.docx", false);
+        e.engine.s().save_says = Some(Ok(SaveEnd::Uploading { base: 3 }));
+        assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+        e.source.poll("f1");
+        e.fake.saved(b"PK mine", 1);
+        let settled = until_settled(&mut e.source, "f1", || {});
+        assert!(matches!(settled, Settled::Uploading { version: 3, .. }), "{settled:?}");
+        let copy = went.is_some();
+        {
+            let mut s = e.engine.s();
+            s.gone = true;
+            s.went = went;
+            s.landed = landed;
+        }
+        let settled = until_settled(&mut e.source, "f1", || {});
+        match landed {
+            Some(_) => assert!(matches!(settled, Settled::Landed { version: 4 }), "{settled:?}"),
+            None => assert!(matches!(settled, Settled::NotHere { copy: said } if said == copy), "{settled:?}"),
+        }
+        // Two more looks say nothing again, and the document stays open.
+        let end = Instant::now() + Duration::from_millis(2_200);
+        while Instant::now() < end {
+            e.source.poll("f1");
+            let said = e.source.settled("f1");
+            assert!(said.is_none(), "said once: {said:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(e.source.can_edit("f1"));
+    }
 }
 
 /// New document: a session from the template, its bytes to the engine, then the file is opened as any file is.

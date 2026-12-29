@@ -9,7 +9,7 @@ use std::rc::Rc;
 use rune::{Env, Runtime};
 
 use super::source::{
-    plain_lines, Body, Details, NoPreview, OpenError, OpenFile, Origin, Settled, Stopped, TextDoc, ViewerSource,
+    plain_lines, Beside, Body, Details, NoPreview, OpenError, OpenFile, Origin, Settled, Stopped, TextDoc, ViewerSource,
 };
 use super::{chrome, open_item, states, text, wire};
 use crate::shell::app::{Event, Screen};
@@ -48,10 +48,9 @@ struct Script {
     opens_here: bool,
     cannot_save: bool,
     no_copies: bool,
-    /// What the changes of the open file came to, oldest first, and whether the last one made a new file next to a
-    /// received one.
+    /// What the changes of the open file came to, oldest first, and why the last one made a new file.
     settled: VecDeque<Settled>,
-    beside: bool,
+    beside: Option<Beside>,
 }
 
 struct Scripted(Rc<RefCell<Script>>);
@@ -98,8 +97,8 @@ impl ViewerSource for Scripted {
     fn settled(&mut self, _: &str) -> Option<Settled> {
         self.0.borrow_mut().settled.pop_front()
     }
-    fn saved_beside(&mut self) -> bool {
-        std::mem::take(&mut self.0.borrow_mut().beside)
+    fn saved_beside(&mut self) -> Option<Beside> {
+        self.0.borrow_mut().beside.take()
     }
 }
 
@@ -757,8 +756,9 @@ fn the_toolbar_shows_the_open_file_in_its_folder_through_the_reveal_step() {
 fn a_save_that_made_a_new_file_shows_that_file_and_says_so() {
     const COPY: &str = "f-invented-copy";
     for (beside, words) in [
-        (true, super::settle::BESIDE),
-        (false, "Saved \u{00B7} encrypted \u{00B7} version 1"),
+        (Some(Beside::Received), super::settle::BESIDE),
+        (Some(Beside::NotYours), super::settle::IN_FILES),
+        (None, "Saved \u{00B7} encrypted \u{00B7} version 1"),
     ] {
         let (mut rt, script) = window(Script::default());
         route_to_file(&mut rt);

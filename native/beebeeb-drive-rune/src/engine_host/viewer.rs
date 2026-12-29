@@ -61,7 +61,7 @@ use beebeeb_engine::app::photos_api::ThumbCut;
 use beebeeb_engine::app::viewer_api::{
     LocalCopy, OnThisPc, OpenFileError, OpenFileFacts, OpenedFile, StagedSave, picture_at_half,
 };
-use beebeeb_engine::app::viewer_edit_api::{EditFacts, EditRefused, NewCopy, SaveEnd};
+use beebeeb_engine::app::viewer_edit_api::{EditFacts, EditRefused, NewCopy, NotHere, SaveEnd};
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::file_ops;
 use beebeeb_engine::preview_store::PictureSlot;
@@ -73,7 +73,7 @@ use beebeeb_office_protocol::office::{EditKind, EditOp, HitMode, Template};
 use crate::frames::viewers::kinds::{self, PdfDoc, PhotoDoc, Picture, Viewer};
 #[allow(unused_imports)] // the text readers moved to `viewer_text.rs`; tests reach them through `super::*`.
 use crate::frames::viewers::source::{
-    Body, Cut, Details, EditAnswer, Elsewhere, Keep, MdDoc, NoPreview, OpenError, OpenFile, Origin, PageState, SaveOutcome,
+    Beside, Body, Cut, Details, EditAnswer, Elsewhere, Keep, MdDoc, NoPreview, OpenError, OpenFile, Origin, PageState, SaveOutcome,
     Settled, Stopped, TextDoc, Truncated, ViewerSource, plain_lines,
 };
 
@@ -133,6 +133,12 @@ pub const SHOWN_LINES: usize = 500;
 pub const SHOWN_BYTES: usize = 64_000;
 /// A Markdown note over this is shown as its text, not rendered (the note is parsed whenever it is drawn).
 pub const MARKDOWN_RENDER_MAX: usize = 256_000;
+
+/// What a new file at the account's own top level is made of ([`ViewerEngine::save_at_the_top`]).
+pub enum AtTheTop<'a> {
+    Text(&'a str),
+    Office(&'a zeroize::Zeroizing<Vec<u8>>),
+}
 
 /// What the adapter asks of the engine. The running app's is [`LiveViewerEngine`]; the tests' is a double with
 /// hooks, so each rule here is tested without a network.
@@ -403,6 +409,21 @@ pub trait ViewerEngine: Send + Sync + 'static {
         _device: &str,
         _hhmm: &str,
         _opening: u64,
+    ) -> Result<NewCopy, EditRefused> {
+        Err(EditRefused::Failed)
+    }
+    /// [`Engine::not_here_any_more`]. A worker's. Default: not known.
+    fn not_here(&self, _session: SessionGeneration, _file_id: &str) -> Option<NotHere> {
+        None
+    }
+    /// [`Engine::save_text_at_the_top_for`] or [`Engine::save_office_at_the_top_for`]. A worker's.
+    fn save_at_the_top(
+        &self,
+        _session: SessionGeneration,
+        _name: &str,
+        _bytes: AtTheTop<'_>,
+        _device: &str,
+        _hhmm: &str,
     ) -> Result<NewCopy, EditRefused> {
         Err(EditRefused::Failed)
     }
@@ -856,6 +877,24 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         self.engine.save_text_copy_for(session, file_id, text, device, hhmm, opening)
+    }
+
+    fn not_here(&self, session: SessionGeneration, file_id: &str) -> Option<NotHere> {
+        self.engine.not_here_any_more(session, file_id)
+    }
+
+    fn save_at_the_top(
+        &self,
+        session: SessionGeneration,
+        name: &str,
+        bytes: AtTheTop<'_>,
+        device: &str,
+        hhmm: &str,
+    ) -> Result<NewCopy, EditRefused> {
+        match bytes {
+            AtTheTop::Text(text) => self.engine.save_text_at_the_top_for(session, name, text, device, hhmm),
+            AtTheTop::Office(bytes) => self.engine.save_office_at_the_top_for(session, name, bytes, device, hhmm),
+        }
     }
 
     fn received(&self, session: SessionGeneration, file_id: &str) -> bool {
@@ -2103,8 +2142,8 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         self.office_settled(file_id)
     }
 
-    fn saved_beside(&mut self) -> bool {
-        self.changes.beside.swap(false, Ordering::SeqCst)
+    fn saved_beside(&mut self) -> Option<Beside> {
+        self.changes.take_beside()
     }
 
     fn can_edit(&self, file_id: &str) -> bool {

@@ -69,6 +69,7 @@ pub fn landed(edit: &mut EditUi, sent: &Sent) {
     edit.queued = None;
     edit.uploading = false;
     edit.only_here = false;
+    edit.in_files = false;
     edit.refusal_seen = false;
 }
 
@@ -94,6 +95,8 @@ pub fn only_here(edit: &mut EditUi, sent: &Sent) {
 pub fn kept_words(edit: &EditUi, version: u32) -> String {
     if edit.unsaved() {
         "unsaved changes".to_string()
+    } else if edit.in_files {
+        "saved in Files as a new file".to_string()
     } else if edit.queued == Some(version) && edit.only_here {
         ONLY_HERE_TOAST.to_string()
     } else if edit.queued == Some(version) && edit.uploading {

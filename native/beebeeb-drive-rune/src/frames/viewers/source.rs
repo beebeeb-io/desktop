@@ -432,6 +432,15 @@ pub enum StillOpen {
     NotNow,
 }
 
+/// Why a save made a new file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beside {
+    /// Nothing is written over a received file.
+    Received,
+    /// The file can not be changed any more: the new one is in Files.
+    NotYours,
+}
+
 /// What a change that left the window's thread became, read by [`ViewerSource::settled`].
 pub enum Settled {
     /// Available offline was changed (`done`), or refused: `on` is what was asked.
@@ -481,6 +490,8 @@ pub enum Settled {
     /// mac-263 (M77): the upload of an earlier `Queued`/`Uploading` save landed as version `version`: the status
     /// line and toast say "saved as version N" in place; nothing reloads.
     Landed { version: u32 },
+    /// The file of the save that waited is not here any more. `copy`: that save is a new file in Files.
+    NotHere { copy: bool },
 }
 
 /// Which it is, with its version and the kind of its body: never the file's name, a device's name or the words
@@ -502,6 +513,7 @@ impl fmt::Debug for Settled {
             Settled::SavedRevision(revision) => write!(f, "SavedRevision({}, {})", revision.revision, revision.content),
             Settled::Said(_) => f.write_str("Said"),
             Settled::Landed { version } => write!(f, "Landed(version {version})"),
+            Settled::NotHere { copy } => write!(f, "NotHere(copy {copy})"),
         }
     }
 }
@@ -859,9 +871,9 @@ pub trait ViewerSource {
     fn settled(&mut self, _file_id: &str) -> Option<Settled> {
         None
     }
-    /// The last save made a new file next to a received one. Answers once.
-    fn saved_beside(&mut self) -> bool {
-        false
+    /// The last save made a new file, and why, when that was not the person's own choice. Answers once.
+    fn saved_beside(&mut self) -> Option<Beside> {
+        None
     }
     /// Whether `set_offline` answers by [`ViewerSource::settled`]: the switch moves when the engine did, not at the
     /// press.

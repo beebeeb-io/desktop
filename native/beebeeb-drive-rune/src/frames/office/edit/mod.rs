@@ -54,6 +54,8 @@ pub struct EditUi {
     pub uploading: bool,
     /// ... or that nothing sends: the file is a new one in a folder somebody else shared.
     pub only_here: bool,
+    /// The last save is a new file in Files: the one that is open can not be changed any more.
+    pub in_files: bool,
     /// The person saw that a save of this document was refused (DW-1554), and no later save is stored: dropping the
     /// edit drops that save too.
     pub refusal_seen: bool,
@@ -100,6 +102,7 @@ impl EditUi {
             queued: None,
             uploading: false,
             only_here: false,
+            in_files: false,
             refusal_seen: false,
             has_keyboard: false,
             preedit: None,

@@ -1,6 +1,6 @@
 //! What a change that left the window's thread became, applied to the open file.
 
-use super::source::{OpenFile, SaveOutcome, Settled};
+use super::source::{Beside, OpenFile, SaveOutcome, Settled};
 #[cfg(test)]
 use super::source::SavedAt;
 use super::office_over::Over;
@@ -15,6 +15,25 @@ pub(super) const BESIDE: &str = "Saved as a new file next to the one you receive
 
 /// The same, while newer typing stayed in the editor.
 const BESIDE_TYPED_SINCE: &str = "Saved as a new file next to this one. What you typed since is not saved yet.";
+
+/// The save of a file that can not be changed any more made a new one, and the window went to it.
+pub(super) const IN_FILES: &str = "You can\u{2019}t change this file any more. Your version is in Files as a new file.";
+
+/// The same, while newer typing stayed in the editor.
+const IN_FILES_TYPED_SINCE: &str = "Your version is in Files as a new file. What you typed since is not saved yet.";
+
+/// Nothing is left of the save but what the window holds.
+const NOT_HERE: &str = "You can\u{2019}t change this file any more. What you typed is still open here: Save puts it in Files as a new file.";
+
+/// What is said of a save that made a new file. `moved`: the window went to it.
+fn beside_words(beside: Beside, moved: bool) -> &'static str {
+    match (beside, moved) {
+        (Beside::Received, true) => BESIDE,
+        (Beside::Received, false) => BESIDE_TYPED_SINCE,
+        (Beside::NotYours, true) => IN_FILES,
+        (Beside::NotYours, false) => IN_FILES_TYPED_SINCE,
+    }
+}
 
 /// A save met a newer version and its editor is closed: nothing is asked. With the save kept on this PC, where it is.
 const NOT_SAVED_BEHIND: &str = "Not saved: another version came first";
@@ -166,8 +185,8 @@ impl Ui {
                 if self.stays_after_a_copy(&id) {
                     let mut body = body;
                     body.wipe();
-                    if beside {
-                        self.toast = Some(BESIDE_TYPED_SINCE.to_string());
+                    if let Some(beside) = beside {
+                        self.toast = Some(beside_words(beside, false).to_string());
                     }
                     return;
                 }
@@ -190,9 +209,9 @@ impl Ui {
                 } else {
                     self.outcome(SaveOutcome::Saved { file, at });
                 }
-                if beside {
+                if let Some(beside) = beside {
                     let moved = self.file.id == copy;
-                    self.toast = Some(if moved { BESIDE } else { BESIDE_TYPED_SINCE }.to_string());
+                    self.toast = Some(beside_words(beside, moved).to_string());
                 }
             }
             // Stored here, not sent yet: a newer version noticed while the save waited stays offered (its banner is
@@ -304,6 +323,27 @@ impl Ui {
                 }
                 crate::office_log::save_landed(self.office.saves, version, self.file.version);
             }
+            // The file of the save that waited is not here any more. The document stays open as it is; the status line says
+            // where that save is, or that nothing but the window holds it.
+            Settled::NotHere { copy } => match self.office.edit.as_mut() {
+                Some(edit) => {
+                    edit.queued = None;
+                    edit.uploading = false;
+                    edit.in_files = copy;
+                    let words = if !copy {
+                        // Leaving asks, and Save is on.
+                        edit.saved_content = u64::MAX;
+                        NOT_HERE
+                    } else if edit.unsaved() {
+                        IN_FILES_TYPED_SINCE
+                    } else {
+                        IN_FILES
+                    };
+                    self.toast = Some(words.to_string());
+                }
+                None if copy => self.toast = Some(IN_FILES.to_string()),
+                None => {}
+            },
             // A change of an earlier opening: said, nothing on screen changes.
             // A save crossed by the screen lock answers this way: with nothing else on its way, it is over (else the
             // editor stays "saving" for good).
@@ -638,6 +678,43 @@ mod tests {
         );
         ui.file.body = Body::Doc(doc);
         (ui, settled)
+    }
+
+    /// The file of a save that was on its way is not here any more: the document stays open and says where that save is, or
+    /// that nothing but the window holds it.
+    #[test]
+    fn a_save_whose_file_is_gone_says_where_it_is() {
+        for (copy, typed_since, toast, status) in [
+            (true, false, IN_FILES, "saved in Files as a new file"),
+            (true, true, IN_FILES_TYPED_SINCE, "unsaved changes"),
+            (false, false, NOT_HERE, "unsaved changes"),
+            (false, true, NOT_HERE, "unsaved changes"),
+        ] {
+            let (mut ui, settled) = live_doc();
+            let (id, version) = (ui.file.id.clone(), ui.file.version);
+            ui.office_save();
+            settled.borrow_mut().push_back(stored(version));
+            assert!(ui.pump() && ui.office_settle_save());
+            if typed_since {
+                ui.office.edit.as_mut().expect("edit").content += 1;
+            }
+            settled.borrow_mut().push_back(Settled::NotHere { copy });
+            assert!(ui.pump());
+            assert_eq!((&ui.file.id, ui.toast.as_deref()), (&id, Some(toast)));
+            let edit = ui.office.edit.as_ref().expect("the editor stays");
+            assert!(edit.queued.is_none() && !edit.uploading);
+            assert_eq!(crate::frames::office::edit::save::kept_words(edit, ui.file.version), status);
+            assert_eq!(edit.unsaved(), typed_since || !copy, "copy {copy}, typed since {typed_since}");
+        }
+    }
+
+    /// A save of a note that became a new file in Files, with and without something typed since.
+    #[test]
+    fn a_note_that_became_a_new_file_in_files_says_so() {
+        assert_eq!(beside_words(Beside::NotYours, true), IN_FILES);
+        assert_eq!(beside_words(Beside::NotYours, false), IN_FILES_TYPED_SINCE);
+        assert_eq!(beside_words(Beside::Received, true), BESIDE);
+        assert_eq!(beside_words(Beside::Received, false), BESIDE_TYPED_SINCE);
     }
 
     /// The answer of a stored save, as the engine words it: made from `version`.

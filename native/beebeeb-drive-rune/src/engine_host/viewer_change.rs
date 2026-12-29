@@ -7,7 +7,7 @@
 //! weighed on the window's thread (`take_settled`), against the version the view holds (`Opening::seen`), which
 //! only the window's thread writes.
 
-use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
@@ -46,6 +46,10 @@ pub(super) const EARLIER_HELD: &str = concat!(
 /// own.
 pub(super) const NOT_CONFIRMED_AT_LOCK: &str =
     "The save on its way when Beebeeb locked was not confirmed. Your edit stays open: save it again.";
+
+/// Keep theirs of a file that has no row here any more: there is no other version to open.
+pub(super) const NOT_HERE_ANY_MORE: &str =
+    "This file is not here any more. Your edit stays open: Save puts it in Files as a new file.";
 
 /// One answer on its way back: for which file, under which session and account, for which opening.
 pub(super) struct Message {
@@ -88,9 +92,42 @@ pub(super) struct Changes {
     /// What came back in the same drain as a change's answer, in order: reads, and any later change's answer. Taken on
     /// the next pump, against what the view holds after that answer (never dropped, never wiped unread).
     pending: Vec<Message>,
-    /// The last save made a new file next to a received one ([`ViewerSource::saved_beside`]). Set by the save's worker,
-    /// cleared when a save starts.
-    pub(super) beside: Arc<AtomicBool>,
+    /// The last save made a new file, and why ([`ViewerSource::saved_beside`]). Set by the save's worker, cleared when a
+    /// save starts.
+    beside: BesideSlot,
+}
+
+/// Where the worker of a save says why it made a new file.
+pub(super) type BesideSlot = Arc<Mutex<Option<Beside>>>;
+
+impl Changes {
+    /// Why the last save made a new file; it is said once.
+    pub(super) fn take_beside(&self) -> Option<Beside> {
+        self.beside.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// The slot for the save that starts now, with nothing of an earlier one.
+    pub(super) fn beside_of_a_new_save(&self) -> BesideSlot {
+        self.take_beside();
+        self.beside.clone()
+    }
+}
+
+/// The window goes to the new file `made`: answered once it can open that one, with why it was made.
+pub(super) fn goes_to<E: ViewerEngine>(
+    engine: &E,
+    session: SessionGeneration,
+    made: &Settled,
+    why: Beside,
+    beside: &BesideSlot,
+) {
+    let Settled::Saved { id, only_here, .. } = made else {
+        return;
+    };
+    if !*only_here {
+        wait_until_landed(engine, session, id, SAVE_LAND_WAIT);
+    }
+    *beside.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
 }
 
 impl Message {
@@ -226,6 +263,48 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         true
     }
 
+    /// Look at something of the open file on a worker called `called`, with no change on its way: what it settles comes back
+    /// as an answer that ends no change. One look or read of the version at a time (`Changes::checking`).
+    pub(super) fn look(
+        &mut self,
+        file_id: &str,
+        called: &str,
+        work: impl FnOnce(&E) -> Option<Settled> + Send + 'static,
+    ) {
+        let Some(stamp) = self.stamp_of(file_id) else {
+            return;
+        };
+        if self.changes.checking.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (engine, tx, id) = (self.engine.clone(), self.changes.tx.clone(), file_id.to_string());
+        let checking = self.changes.checking.clone();
+        let started = std::thread::Builder::new().name(called.into()).spawn(move || {
+            let settled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&engine)))
+                .ok()
+                .flatten();
+            if let Some(settled) = settled {
+                let _ = tx.send(Message {
+                    file_id: id,
+                    session: stamp.session,
+                    account: stamp.account,
+                    opening: stamp.opening,
+                    answer: Answer::Change {
+                        settled,
+                        holds: None,
+                        worker: false,
+                    },
+                });
+            }
+            checking.store(false, Ordering::SeqCst);
+            engine.wake();
+        });
+        if started.is_err() {
+            log("viewer: could not start the worker for a version read");
+            self.changes.checking.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// Say at once, through the same road as an answer, that nothing was done.
     pub(super) fn refuse(&mut self, file_id: &str, settled: Settled) {
         let Some(stamp) = self.stamp_of(file_id) else {
@@ -289,12 +368,12 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         }
         let session = engine.session_turn();
         let epoch = engine.begin_opening(session, file_id);
-        // Taken up only once its facts were read: the earlier opening stays ended and resumable until then, so a read
-        // that fails is tried again at the next press, never left as a Save that fails with no words (P2-B).
-        let Some(edit) = engine.edit_facts(session, file_id, epoch) else {
+        let Some(opening) = self.open.as_mut() else {
             return;
         };
-        let Some(opening) = self.open.as_mut() else {
+        // Facts that are not read now: it goes on with those from before the lock. The save itself says what became of the
+        // file (gone, or not the account's to change any more); nothing here asks the database more than this once.
+        let Some(edit) = engine.edit_facts(session, file_id, epoch).or(opening.edit) else {
             return;
         };
         self.changes.openings += 1;
@@ -314,12 +393,21 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         opening.cancel = Arc::new(AtomicBool::new(false));
     }
 
+    /// The open file is a text or a note whose version was read, or which stays on this PC: a save of the edit the window
+    /// holds is asked of the engine. Also when the account may only look at the file by now: the engine says so, and the
+    /// save becomes a new file.
+    fn takes_a_save(&self) -> bool {
+        self.change_facts().is_some_and(|(opening, edit)| {
+            (edit.version > 0 || edit.only_here) && matches!(opening.shows, Shows::Text | Shows::Markdown)
+        })
+    }
+
     pub(super) fn start_save(&mut self, file_id: &str, text: &str, base: u32) -> SaveOutcome {
         self.resume(file_id);
         let Some(stamp) = self.stamp_of(file_id) else {
             return SaveOutcome::Failed;
         };
-        if self.changes.busy || !self.can_save() {
+        if self.changes.busy || !self.takes_a_save() {
             return SaveOutcome::Failed;
         }
         let (session, epoch, shows, name, id) = (
@@ -330,26 +418,27 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             file_id.to_string(),
         );
         let text = Zeroizing::new(text.to_string());
-        self.changes.beside.store(false, Ordering::SeqCst);
-        let beside = self.changes.beside.clone();
+        let beside = self.changes.beside_of_a_new_save();
         if self.spawn(file_id, stamp, move |engine| {
+            let in_files = || save_in_files(engine, session, &name, &text, shows, &beside);
             // Nothing is written over a received file: its save is a new file next to it, answered once the window can
             // open that one.
             if engine.received(session, &id) {
-                let saved = save_beside(engine, session, &id, &text, shows, epoch);
-                if let Settled::Saved {
-                    id: copy, only_here, ..
-                } = &saved.0
-                {
-                    if !*only_here {
-                        wait_until_landed(engine, session, copy, SAVE_LAND_WAIT);
+                return match save_beside(engine, session, &id, &text, shows, epoch) {
+                    Ok((saved, elsewhere)) => {
+                        let why = if elsewhere { Beside::NotYours } else { Beside::Received };
+                        goes_to(engine, session, &saved, why, &beside);
+                        (saved, None)
                     }
-                    beside.store(true, Ordering::SeqCst);
-                }
-                return saved;
+                    Err(EditRefused::Gone) => in_files(),
+                    Err(_) => (Settled::Failed, None),
+                };
             }
-            let saved = engine.save_text(session, &id, &text, i64::from(base), epoch);
-            settle_save(saved, &id, &name, &text, shows)
+            match engine.save_text(session, &id, &text, i64::from(base), epoch) {
+                // Nothing can be written over it any more: the words are a new file, and the window goes on in that one.
+                Err(EditRefused::Gone | EditRefused::ReadOnly) => in_files(),
+                saved => settle_save(saved, &id, &name, &text, shows),
+            }
         }) {
             SaveOutcome::Working
         } else {
@@ -371,7 +460,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let Some(stamp) = self.stamp_of(file_id) else {
             return SaveOutcome::Failed;
         };
-        if self.changes.busy || !self.can_save() {
+        if self.changes.busy || !self.takes_a_save() {
             return SaveOutcome::Failed;
         }
         let (session, epoch, shows, name, id) = (
@@ -385,17 +474,20 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let refused = self.refused_of(file_id);
         // `None`: no draft is kept of this text, and the window holds it itself.
         let aside = self.draft.as_ref().map(TextDraft::aside);
-        self.changes.beside.store(false, Ordering::SeqCst);
+        let beside = self.changes.beside_of_a_new_save();
         let started = self.spawn(file_id, stamp, move |engine| match keep {
-            // Mine becomes the newest version: saved from the version the file is at now.
+            // Mine becomes the newest version: saved from the version the file is at now. A new file when it is not here, or
+            // not the account's to change, any more.
             Keep::Mine => match engine.edit_facts(session, &id, epoch) {
-                Some(now) => settle_save(
-                    engine.save_text(session, &id, &text, now.version, epoch),
-                    &id,
-                    &name,
-                    &text,
-                    shows,
-                ),
+                Some(now) => match engine.save_text(session, &id, &text, now.version, epoch) {
+                    Err(EditRefused::Gone | EditRefused::ReadOnly) => {
+                        save_in_files(engine, session, &name, &text, shows, &beside)
+                    }
+                    saved => settle_save(saved, &id, &name, &text, shows),
+                },
+                None if engine.not_here(session, &id).is_some() => {
+                    save_in_files(engine, session, &name, &text, shows, &beside)
+                }
                 None => (Settled::Failed, None),
             },
             // My edit is kept as the draft and leaves the editor; the file as Beebeeb has it is read again. The version
@@ -403,6 +495,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             // older than the bytes, never newer (a save from there is then a conflict, never an overwrite).
             Keep::Theirs => {
                 let Some(now) = engine.edit_facts(session, &id, epoch) else {
+                    if engine.not_here(session, &id).is_some() {
+                        return (Settled::Refused(NOT_HERE_ANY_MORE.to_string()), None);
+                    }
                     return not_discarded(engine, session);
                 };
                 let cancel = AtomicBool::new(false);
@@ -441,7 +536,16 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     None => not_discarded(engine, session),
                 }
             }
-            Keep::Both => save_beside(engine, session, &id, &text, shows, epoch),
+            Keep::Both => match save_beside(engine, session, &id, &text, shows, epoch) {
+                Ok((saved, elsewhere)) => {
+                    if elsewhere {
+                        goes_to(engine, session, &saved, Beside::NotYours, &beside);
+                    }
+                    (saved, None)
+                }
+                Err(EditRefused::Gone) => save_in_files(engine, session, &name, &text, shows, &beside),
+                Err(_) => (Settled::Failed, None),
+            },
         });
         if started {
             SaveOutcome::Working
@@ -741,8 +845,43 @@ fn settle_save(
     }
 }
 
-/// The text as a new file next to `id`, under this PC's name. It is another file: what the view holds of this one does
-/// not move.
+/// What a new file with the text is to the window.
+fn new_file(copy: NewCopy, text: &str, shows: Shows, at: String) -> Settled {
+    match body_of_text(text, shows) {
+        Some(body) => Settled::Saved {
+            id: copy.id,
+            name: copy.name,
+            body,
+            // A copy that is not sent has no version.
+            version: u32::from(!copy.only_here),
+            at,
+            only_here: copy.only_here,
+        },
+        None => Settled::Failed,
+    }
+}
+
+/// The text of a file that is not here, or not the account's to change, any more: a new file in Files called `name`, which
+/// the window goes to. A failure stores nothing, and the edit stays open.
+fn save_in_files<E: ViewerEngine>(
+    engine: &E,
+    session: SessionGeneration,
+    name: &str,
+    text: &str,
+    shows: Shows,
+    beside: &BesideSlot,
+) -> (Settled, Option<i64>) {
+    let at = hhmm();
+    let settled = match engine.save_at_the_top(session, name, AtTheTop::Text(text), &this_pc(), &at) {
+        Ok(copy) => new_file(copy, text, shows, at),
+        Err(_) => Settled::Failed,
+    };
+    goes_to(engine, session, &settled, Beside::NotYours, beside);
+    (settled, None)
+}
+
+/// The text as a new file next to `id`, under this PC's name, and whether it went to the account's own top level instead.
+/// It is another file: what the view holds of this one does not move.
 fn save_beside<E: ViewerEngine>(
     engine: &E,
     session: SessionGeneration,
@@ -750,24 +889,11 @@ fn save_beside<E: ViewerEngine>(
     text: &str,
     shows: Shows,
     epoch: u64,
-) -> (Settled, Option<i64>) {
+) -> Result<(Settled, bool), EditRefused> {
     let at = hhmm();
-    let settled = match engine.save_copy(session, id, text, &this_pc(), &at, epoch) {
-        Ok(copy) => match body_of_text(text, shows) {
-            Some(body) => Settled::Saved {
-                id: copy.id,
-                name: copy.name,
-                body,
-                // A copy that is not sent has no version.
-                version: u32::from(!copy.only_here),
-                at,
-                only_here: copy.only_here,
-            },
-            None => Settled::Failed,
-        },
-        Err(_) => Settled::Failed,
-    };
-    (settled, None)
+    let copy = engine.save_copy(session, id, text, &this_pc(), &at, epoch)?;
+    let elsewhere = copy.elsewhere;
+    Ok((new_file(copy, text, shows, at), elsewhere))
 }
 
 /// A change's text, overwritten: nobody takes it.
@@ -832,7 +958,8 @@ fn earlier(settled: Settled, file_id: &str) -> Option<Settled> {
         Settled::SavedRevision(_)
         | Settled::Newer(_)
         | Settled::Said(_)
-        | Settled::Landed { .. } => String::new(),
+        | Settled::Landed { .. }
+        | Settled::NotHere { .. } => String::new(),
     };
     wipe(settled);
     (!said.is_empty()).then_some(Settled::Said(said))
