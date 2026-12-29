@@ -56,6 +56,7 @@ impl Platform for MacPlatform {
         autostart::adopt_autostart()
     }
     fn leave_reopening_to_the_login_item(&self) {
+        autostart::watch_relaunch();
         autostart::leave_reopening_to_the_login_item();
     }
     fn can_print_key_sheet(&self) -> bool {

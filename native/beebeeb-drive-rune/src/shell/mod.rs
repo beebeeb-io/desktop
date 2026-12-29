@@ -94,7 +94,7 @@ use surfaces::WindowKind;
 use crate::engine_host::open::OpenError;
 use crate::source::{DriveSource, LargeFixtureSource};
 use actions::{EngineActions, FixtureEngine, HostActions, ShellActions};
-use app::{Dialog, Event, GateState, Route, Section, SettingsPane};
+use app::{Dialog, Event, GateState, Route, Screen, Section, SettingsPane};
 use control::Reply;
 use flyout_window::FlyoutState;
 use tray_tip_window::TipState;
@@ -463,7 +463,7 @@ pub fn run() {
         families: FAMILIES,
         scenes: crate::frames::scenes(SCENES),
         min_size: Some(WindowKind::Main.min_size()),
-        poll: Some(host::poll),
+        poll: Some(poll),
         on_key: Some(host::on_key),
         ..AppSpec::new(
             identity.main_window_title(),
@@ -736,6 +736,26 @@ pub(crate) fn main_app(spec: AppSpec<State>) -> App<State> {
             }
         })
         .on_ime(on_ime)
+}
+
+/// The window's poll: [`host::poll`], and when the Settings page with the "Open Beebeeb when you log in" switch opens,
+/// the login item is read again (`leave_reopening_to_the_login_item`, at most once in ten seconds).
+fn poll(s: &mut State, seconds: f64, tx: &mut Tx) -> bool {
+    let changed = host::poll(s, seconds, tx);
+    let open = s.shell.app.screen() == Screen::Settings(SettingsPane::General);
+    let opened = LOGIN_PAGE.with(|was| {
+        let was = was.replace(open);
+        open && !was
+    });
+    if opened {
+        s.shell.platform().leave_reopening_to_the_login_item();
+    }
+    changed
+}
+
+thread_local! {
+    /// The last poll saw the Settings page with the login switch open.
+    static LOGIN_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The window got the keyboard: the app came forward, so Finder setup takes its one read-only check (dm-19). Losing
