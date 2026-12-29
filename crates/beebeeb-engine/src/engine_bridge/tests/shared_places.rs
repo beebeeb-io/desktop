@@ -1306,6 +1306,30 @@ async fn a_new_file_in_an_ended_share_goes_to_the_own_files() {
     drop(pc.server.finish());
 }
 
+/// The list names a new file from the start of its upload. One that was cut off is still a new item here: it goes too.
+#[tokio::test]
+async fn a_new_file_whose_upload_was_cut_off_goes_to_the_own_files() {
+    let pc = Pc::new();
+    pc.share_with(&[]);
+    let new = pc.new_item("make", &format!("{BUDGET}/new.txt"), FIRST, Some("my words"));
+    let half = serde_json::json!({ "id": new, "is_folder": false, "is_uploading": true, "size_bytes": 8 });
+    pc.server.state.lock().unwrap().in_the_share = Some(vec![half]);
+    let invite = serde_json::json!({ "status": "approved", "id": "invite", "file_id": FIRST, "is_folder_share": true, "can_write": true });
+    let root = shared_roots_from_invite_response(&serde_json::json!({ "invites": [invite] })).remove(0);
+    let keys = serde_json::json!({ "keys": [] });
+    let looked = pc.bridge.refresh_shared_folder_children(&root, BUDGET.into(), &[1; 32], &keys, 1, &mut 0).await.unwrap();
+    assert!(looked.unwrap().0.contains(&new), "the list names it");
+    let contract = pc.bridge.db.get_file_contract_state(&new).unwrap().unwrap();
+    assert_eq!(contract.namespace, Namespace::MyFiles, "not an item of the share before it landed");
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!((pc.path(&new).as_str(), pc.parent(&new)), ("new.txt", None));
+    let op = pc.is_an_own_create("make", None);
+    assert_eq!(std::fs::read(op.payload_path.unwrap()).unwrap(), b"my words");
+    drop(pc.server.finish());
+}
+
 #[tokio::test]
 async fn a_new_folder_in_an_ended_share_goes_with_what_is_in_it() {
     let pc = Pc::new();

@@ -960,7 +960,7 @@ impl EngineBridge {
     /// `back` counts the items that came back ([`Self::is_out_of_the_trash`]), also when the refresh stops halfway.
     /// Returns the items the list names, when every folder of it was read to its end, and whether one of them is still to be
     /// asked about.
-    async fn refresh_shared_folder_children(
+    pub(super) async fn refresh_shared_folder_children(
         &self,
         root: &SharedRootMapping,
         root_path: String,
@@ -1000,6 +1000,12 @@ impl EngineBridge {
                 };
                 named.insert(child_id.clone());
                 let is_folder = item_kind_from_metadata(&child) == ItemKind::Folder;
+                // The list names a new file of this device from the start of its upload. Until it landed it stays a new
+                // item here, so that it goes home when the share ends (`state_db/new_items_home.rs`); its landing marks it
+                // as an item of the share.
+                if !is_folder && child["is_uploading"].as_bool() == Some(true) && self.db.create_is_queued(&child_id)? {
+                    continue;
+                }
                 let encrypted = key_map.get(&child_id);
                 let from_share = encrypted.and_then(|encrypted| {
                     self.shared_folder_child_key(

@@ -1531,6 +1531,36 @@ fn an_anchor_from_before_a_dropped_line_is_expired() {
     );
 }
 
+/// A system that starts over asks without an anchor. It goes on from the newest line that is gone: "expired" would make it
+/// list everything again and again.
+#[test]
+fn without_an_anchor_finder_goes_on_after_what_is_gone() {
+    let db = StateDb::open(":memory:").unwrap();
+    seed_child(&db, "f-1", "/a.txt", ItemKind::File);
+    seed_child(&db, "f-2", "/b.txt", ItemKind::File);
+    age_the_log(&db);
+    let newest = *logged_lines(&db).last().unwrap();
+    finder_asks_from(&db, newest).unwrap();
+    db.sweep_file_changes(i64::MAX).unwrap();
+    assert!(logged_lines(&db).is_empty(), "all read, all swept");
+    db.record_file_change("f-1", FpChangeKind::Modified, None).unwrap();
+
+    let (changes, next) = db.list_working_set_changes(None, 100).unwrap().expect("what came after");
+    assert_eq!(changes.len(), 1);
+    assert!(db.list_working_set_changes(next.as_deref(), 100).is_ok(), "and its next question is good");
+}
+
+/// How far Finder read is only a note: a list that takes no writes answers all the same.
+#[test]
+fn an_answer_goes_out_when_the_note_cannot_be_written() {
+    let db = StateDb::open(":memory:").unwrap();
+    seed_child(&db, "f-1", "/a.txt", ItemKind::File);
+    let oldest = logged_lines(&db)[0] - 1;
+    db.0.lock().expect("state_db mutex poisoned").execute_batch("PRAGMA query_only = ON").unwrap();
+    let page = db.list_working_set_changes(Some(oldest.to_string().as_bytes()), 100).unwrap();
+    assert!(!page.expect("a page").0.is_empty());
+}
+
 #[test]
 fn at_most_a_hundred_thousand_unread_lines_wait() {
     let db = StateDb::open(":memory:").unwrap();

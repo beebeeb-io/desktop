@@ -763,28 +763,42 @@ impl StateDb {
         let next = changes.last().map(|change| change.seq).unwrap_or(since);
         Ok(Some((changes, Some(anchor_bytes(next)))))
     }
+    /// The newest line that is gone or expired (0: none): only an anchor from it or later is good.
+    fn fp_dropped_to(&self) -> Result<i64> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let line: Option<i64> = conn
+            .prepare_cached("SELECT dropped_to FROM fp_sync_anchor WHERE domain_id = '__default__'")?
+            .query_row([], |row| row.get(0))
+            .optional()?;
+        Ok(line.unwrap_or(0))
+    }
     /// [`Self::list_file_changes_paged`] for the working set, the one question by which Finder follows the account. Where it
     /// asks from is how far it read: noted, so the sweep keeps what came after, and a start sees whether something waits. An
     /// anchor from before a dropped line is expired: only a new listing can tell what that line said.
     pub fn list_working_set_changes(&self, since_anchor: Option<&[u8]>, limit: usize) -> Result<Option<ChangePage>> {
+        // Without an anchor the system starts over and lists every item itself. It goes on from the newest line that is
+        // gone or expired: from before it, its next question would be expired again.
+        let start_over = match since_anchor {
+            Some(_) => None,
+            None => Some(self.fp_dropped_to()?).filter(|line| *line > 0).map(anchor_bytes),
+        };
+        let since_anchor = since_anchor.or(start_over.as_deref());
         // Read first: a sweep between the two steps can only give "expired", never a hole.
         let page = self.list_file_changes_paged(since_anchor, limit)?;
         let since = anchor_number(since_anchor)?;
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        let dropped_to: i64 = conn
-            .prepare_cached("SELECT dropped_to FROM fp_sync_anchor WHERE domain_id = '__default__'")?
-            .query_row([], |row| row.get(0))
-            .optional()?
-            .unwrap_or(0);
-        if since < dropped_to {
+        if since < self.fp_dropped_to()? {
             return Err(rusqlite::Error::InvalidParameterName(
                 "fp changes after this anchor are gone (expired)".into(),
             ));
         }
-        conn.prepare_cached(
-            "UPDATE fp_sync_anchor SET read_to = ?1 WHERE domain_id = '__default__' AND read_to IS NOT ?1",
-        )?
-        .execute(params![since])?;
+        // Only a note: one that cannot be written (a full disk, a lock) never takes the answer. An older place keeps
+        // lines longer.
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let _ = conn
+            .prepare_cached(
+                "UPDATE fp_sync_anchor SET read_to = ?1 WHERE domain_id = '__default__' AND read_to IS NOT ?1",
+            )
+            .and_then(|mut note| note.execute(params![since]));
         Ok(page)
     }
     /// Whether the change log holds a line Finder has not asked past yet.

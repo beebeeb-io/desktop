@@ -160,6 +160,8 @@ pub(super) struct VersionedServerState {
     pub(super) trashes: Vec<String>,
     /// `GET /api/v1/shares/invites/incoming` answers this body; unset: no invites.
     pub(super) incoming_invites: Option<serde_json::Value>,
+    /// `GET /api/v1/files?…shared_folder_id=…` answers these items; unset: as before.
+    pub(super) in_the_share: Option<Vec<serde_json::Value>>,
     /// Sessions whose first `complete` completes the upload but loses its reply (500).
     pub(super) complete_reply_lost_once: HashSet<String>,
     /// Sessions completed with a lost reply: session id -> file id. A repeated `complete`

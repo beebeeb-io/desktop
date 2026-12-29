@@ -53,7 +53,7 @@ impl<C: CredentialStores> Engine<C> {
         live: &StateDb,
         session: &Identity,
         sync_root: &Path,
-        another: bool,
+        mut another: bool,
         mut may_go: bool,
     ) -> Result<bool, &'static str> {
         let staging = self.staging_folders();
@@ -64,6 +64,8 @@ impl<C: CredentialStores> Engine<C> {
             staged.iter().flatten().map(|copy| is_being_made(&copy.to_string_lossy())).collect();
         let mut named = moved_aside::copies_of(live).map_err(|_| "the local list could not be read")?;
         let mut left = Vec::new();
+        // Whose a damaged one is, when that can still be read.
+        let mut of: Option<Identity> = None;
         // Closed again before its file goes.
         let names_all = match StateDb::open(&aside.path).and_then(|db| {
             db.has_account_data()?;
@@ -84,7 +86,11 @@ impl<C: CredentialStores> Engine<C> {
                 may_go |= owner.is_some_and(|owner| same_account(&owner, session) == Some(false));
                 aside.why == Why::LostFolder
             }
-            Err(error) if crate::local_state::is_corrupt_state_db_error(&error) => false,
+            Err(error) if crate::local_state::is_corrupt_state_db_error(&error) => {
+                of = StateDb::open(&aside.path).and_then(|db| db.owner()).ok().flatten();
+                another |= of.as_ref().is_some_and(|owner| same_account(owner, session) != Some(true));
+                false
+            }
             Err(_) => return Err(UNREADABLE),
         };
         // One that was left where it is has a note instead of a row.
@@ -102,7 +108,7 @@ impl<C: CredentialStores> Engine<C> {
             let (making, loose): (Vec<_>, Vec<_>) =
                 staged.into_iter().zip(being_made).filter(|(copy, _)| is_loose(copy)).partition(|(_, making)| *making);
             let loose: Vec<PathBuf> = loose.into_iter().map(|(copy, _)| copy).collect();
-            self.keep_loose_copies(live, &loose, sync_root, another)?;
+            self.keep_loose_copies(live, &loose, sync_root, another, of.as_ref())?;
             if !making.is_empty() {
                 return Err("a staged copy is still being made");
             }
