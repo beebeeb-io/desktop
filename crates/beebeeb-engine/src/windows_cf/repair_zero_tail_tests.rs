@@ -227,7 +227,11 @@ fn a_full_last_page_of_zeros_is_emptied_only_when_asked() {
         super::repair_tail(&r.db, &row, &path, true),
         ZeroTail::Emptied { kept: false }
     );
-    assert_eq!(bits(&path) & RECALL, RECALL, "nothing on disk: the next read fetches it whole");
+    assert_eq!(
+        bits(&path) & RECALL,
+        RECALL,
+        "nothing on disk: the next read fetches it whole"
+    );
     assert_eq!(r.status("pages.bin"), FileStatus::CloudOnly);
 }
 
