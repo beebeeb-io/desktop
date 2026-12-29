@@ -1201,3 +1201,224 @@ async fn a_copy_of_an_ended_share_outside_the_folder_goes() {
     assert!(!copy.exists());
     drop(pc.server.finish());
 }
+
+impl Pc {
+    /// A new item at `path`, not sent yet, with its create in the queue; a file with `words` in its staged copy. Its id.
+    fn new_item(&self, op_id: &str, path: &str, parent: &str, words: Option<&str>) -> String {
+        let master = beebeeb_core::kdf::MasterKey::from_bytes([111u8; 32]);
+        let id = beebeeb_core::item_id::NewItemId::foreign(&master).unwrap().as_str().to_string();
+        let kind = if words.is_some() { ItemKind::File } else { ItemKind::Folder };
+        let entry = FileEntry {
+            file_id: id.clone(),
+            path: path.into(),
+            status: if words.is_some() { FileStatus::Uploading } else { FileStatus::Local },
+            size_bytes: words.map_or(0, |words| words.len() as i64),
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 0,
+            parent_id: None,
+            item_kind: kind.clone(),
+        };
+        let change = |contract: &mut FileContractState| {
+            contract.namespace = Namespace::MyFiles;
+            contract.parent_id = Some(parent.into());
+            contract.permission_bits = PERMISSION_READ | PERMISSION_WRITE;
+            contract.item_kind = kind;
+            contract.current_version = 0;
+        };
+        self.bridge.db.upsert_file_with_contract(&entry, change).unwrap();
+        let payload_path = words.map(|words| {
+            let copy = self.temp.path().join(format!("staged-{op_id}"));
+            std::fs::write(&copy, words).unwrap();
+            let copy = copy.to_string_lossy().into_owned();
+            self.bridge.db.track_staged_payload(&copy, Some("viewer-edit"), false).unwrap();
+            copy
+        });
+        let metadata = serde_json::json!({
+            "operation": if words.is_some() { "create_file" } else { "create_folder" },
+            "name_encrypted": "x",
+            "shared_root_id": FIRST,
+            "share_id": format!("invite-{FIRST}"),
+            "permission_bits": 3,
+        });
+        let op = PendingOperation {
+            op_id: op_id.into(),
+            kind: if words.is_some() { OperationKind::UploadVersion } else { OperationKind::CreateFolder },
+            file_id: Some(id.clone()),
+            parent_id: Some(parent.into()),
+            target_path: Some(path.into()),
+            metadata_json: Some(metadata.to_string()),
+            payload_path,
+            base_version: None,
+            base_object_version_id: None,
+            attempts: 3,
+            max_attempts: 8,
+            next_retry_at: i64::MAX,
+            last_error: Some("permission_denied".into()),
+            backup_source_key: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        self.bridge.db.enqueue_operation(&op).unwrap();
+        id
+    }
+
+    fn parent(&self, id: &str) -> Option<String> {
+        self.bridge.db.get_file_contract_state(id).unwrap().unwrap().parent_id
+    }
+
+    /// The create `op_id` goes to `parent`, names no share and is due.
+    fn is_an_own_create(&self, op_id: &str, parent: Option<&str>) -> PendingOperation {
+        let op = self.bridge.db.get_operation(op_id).unwrap().expect("its create is in the queue");
+        assert_eq!(op.parent_id.as_deref(), parent, "{op_id}");
+        assert_eq!((op.attempts, op.last_error.as_deref()), (0, None), "{op_id}");
+        assert!(op.next_retry_at <= now_secs(), "{op_id}");
+        let metadata: serde_json::Value = serde_json::from_str(op.metadata_json.as_deref().unwrap()).unwrap();
+        for field in ["shared_root_id", "share_id", "permission_bits"] {
+            assert!(metadata.get(field).is_none(), "{op_id}: {field}");
+        }
+        op
+    }
+}
+
+/// A share ends while a file made in it waits: the file is an own one at the top, and nothing of the share stays.
+#[tokio::test]
+async fn a_new_file_in_an_ended_share_goes_to_the_own_files() {
+    let pc = Pc::new();
+    pc.share_with(&["old-file"]);
+    let new = pc.new_item("make", &format!("{BUDGET}/new.txt"), FIRST, Some("my words"));
+
+    pc.shared(&[]);
+    // The second refresh changes nothing.
+    for _ in 0..2 {
+        pc.refresh().await;
+        assert_eq!((pc.path(&new).as_str(), pc.parent(&new)), ("new.txt", None));
+        let op = pc.is_an_own_create("make", None);
+        assert_eq!(op.target_path.as_deref(), Some("new.txt"));
+        let metadata: serde_json::Value = serde_json::from_str(op.metadata_json.as_deref().unwrap()).unwrap();
+        assert_ne!(metadata["name_encrypted"], "x", "its name is sealed again");
+        assert_eq!(std::fs::read(op.payload_path.unwrap()).unwrap(), b"my words");
+        let contract = pc.bridge.db.get_file_contract_state(&new).unwrap().unwrap();
+        assert_eq!(contract.permission_bits, PERMISSION_READ | PERMISSION_WRITE | PERMISSION_OWNER);
+        assert!(pc.bridge.db.get_file(FIRST).unwrap().is_none());
+        assert!(pc.bridge.db.get_file("old-file").unwrap().is_none());
+    }
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_new_folder_in_an_ended_share_goes_with_what_is_in_it() {
+    let pc = Pc::new();
+    pc.share_with(&[]);
+    let plans = pc.new_item("plans", &format!("{BUDGET}/Plans"), FIRST, None);
+    let inner = pc.new_item("inner", &format!("{BUDGET}/Plans/Inner"), &plans, None);
+    let file = pc.new_item("file", &format!("{BUDGET}/Plans/Inner/a.txt"), &inner, Some("my words"));
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!((pc.path(&plans).as_str(), pc.parent(&plans)), ("Plans", None));
+    assert_eq!((pc.path(&inner).as_str(), pc.parent(&inner)), ("Plans/Inner", Some(plans.clone())));
+    assert_eq!((pc.path(&file).as_str(), pc.parent(&file)), ("Plans/Inner/a.txt", Some(inner.clone())));
+    pc.is_an_own_create("plans", None);
+    pc.is_an_own_create("inner", Some(&plans));
+    pc.is_an_own_create("file", Some(&inner));
+    assert!(pc.bridge.db.get_file(FIRST).unwrap().is_none());
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_new_document_in_an_ended_share_goes_with_its_save() {
+    let pc = Pc::new();
+    pc.share_with(&[]);
+    let new = pc.new_item("make", &format!("{BUDGET}/new.txt"), FIRST, Some("as made"));
+    let saved = pc.save("new-save", &new, "my words", None);
+    let set = format!("UPDATE operation_queue SET parent_id = '{FIRST}' WHERE op_id = 'new-save'");
+    pc.bridge.db.test_execute(&set).unwrap();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!(pc.path(&new), "new.txt");
+    pc.is_an_own_create("make", None);
+    let save = pc.bridge.db.get_operation("new-save").unwrap().expect("the save is in the queue");
+    assert_eq!((save.file_id.as_deref(), save.parent_id), (Some(new.as_str()), None));
+    assert_eq!(std::fs::read(&saved).unwrap(), b"my words");
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn many_new_files_of_an_ended_share_go_into_one_new_folder() {
+    for many in [12, 10] {
+        let pc = Pc::new();
+        pc.share_with(&[]);
+        let new: Vec<String> = (0..many)
+            .map(|n| pc.new_item(&format!("make-{n}"), &format!("{BUDGET}/{n}.jpg"), FIRST, Some("a photo")))
+            .collect();
+
+        pc.shared(&[]);
+        pc.refresh().await;
+        let rows = pc.bridge.db.list_files().unwrap();
+        let folders: Vec<_> = rows.iter().filter(|row| row.item_kind == ItemKind::Folder).collect();
+        if many == 10 {
+            assert!(folders.is_empty());
+        } else {
+            assert_eq!(folders.len(), 1);
+            assert_eq!((folders[0].path.as_str(), pc.parent(&folders[0].file_id)), ("Budget", None));
+        }
+        let parent = folders.first().map(|folder| folder.file_id.clone());
+        for (n, id) in new.iter().enumerate() {
+            let path = if parent.is_some() { format!("Budget/{n}.jpg") } else { format!("{n}.jpg") };
+            assert_eq!((pc.path(id), pc.parent(id)), (path, parent.clone()));
+            pc.is_an_own_create(&format!("make-{n}"), parent.as_deref());
+        }
+        drop(pc.server.finish());
+    }
+}
+
+#[tokio::test]
+async fn a_new_file_of_an_ended_share_gets_the_name_of_a_copy_when_its_own_is_taken() {
+    let pc = Pc::new();
+    pc.share_with(&[]);
+    let own = FileEntry {
+        file_id: "own-new".into(),
+        path: "New.txt".into(),
+        status: FileStatus::Local,
+        size_bytes: 5,
+        modified_at: 1,
+        content_hash: None,
+        remote_updated_at: 1,
+        parent_id: None,
+        item_kind: ItemKind::File,
+    };
+    pc.bridge.db.upsert_file(&own).unwrap();
+    let new = pc.new_item("make", &format!("{BUDGET}/new.txt"), FIRST, Some("my words"));
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    let name = pc.path(&new);
+    assert!(name.starts_with("new (") && name.ends_with(").txt"), "{name}");
+    assert_eq!(pc.is_an_own_create("make", None).target_path, Some(name));
+    assert_eq!(pc.path("own-new"), "New.txt");
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_new_item_of_an_ended_share_that_is_being_sent_stays() {
+    let pc = Pc::new();
+    pc.share_with(&[]);
+    let plans = pc.new_item("plans", &format!("{BUDGET}/Plans"), FIRST, None);
+    let file = pc.new_item("file", &format!("{BUDGET}/Plans/a.txt"), &plans, Some("my words"));
+    pc.bridge.db.test_execute("UPDATE operation_queue SET claim_id = 'claimed' WHERE op_id = 'file'").unwrap();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!((pc.path(&plans), pc.parent(&plans).as_deref()), (format!("{BUDGET}/Plans"), Some(FIRST)));
+    assert_eq!(pc.path(&file), format!("{BUDGET}/Plans/a.txt"));
+    assert_eq!(pc.path(FIRST), BUDGET);
+
+    // Not any more: the next refresh takes both.
+    pc.bridge.db.test_execute("UPDATE operation_queue SET claim_id = NULL").unwrap();
+    pc.refresh().await;
+    assert_eq!((pc.path(&plans).as_str(), pc.path(&file).as_str()), ("Plans", "Plans/a.txt"));
+    assert!(pc.bridge.db.get_file(FIRST).unwrap().is_none());
+    drop(pc.server.finish());
+}

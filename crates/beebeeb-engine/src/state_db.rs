@@ -753,6 +753,8 @@ pub use ended_shares::EndedShares;
 mod share_home;
 pub use share_home::RestingSave;
 use share_home::retire_with_its_chain_conn;
+mod new_items_home;
+pub use new_items_home::{NewItemHome, NewItemToTake};
 // Task 2524: the held edits as This PC lists them.
 mod held_overview;
 pub use held_overview::{DOWNLOAD_AGAIN, HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};

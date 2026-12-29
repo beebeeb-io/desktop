@@ -385,6 +385,34 @@ async fn a_new_folder_moved_out_is_sent_as_an_own_one() {
     assert!(bridge.db.get_file(&foreign).unwrap().is_none());
 }
 
+/// The share it was made in ended: the refresh takes it to the top level, and it is sent as an own folder.
+#[tokio::test]
+async fn a_new_folder_of_an_ended_share_is_sent_as_an_own_one() {
+    let master_key = [65u8; 32];
+    let (_dir, sync_root, _server, bridge) = rule3_setup(master_key);
+    let master = beebeeb_core::kdf::MasterKey::from_bytes(master_key);
+    let foreign = beebeeb_core::item_id::NewItemId::foreign(&master).unwrap().as_str().to_string();
+    let shared = "9fbd4545-08ef-5963-b5c4-854dcf0a2696";
+    seed_bridge_entry(&bridge, shared, "/Shared with me/Team", None, FileStatus::Local, true, 100);
+    let mut contract = bridge.db.get_file_contract_state(shared).unwrap().unwrap();
+    contract.namespace = Namespace::SharedWithMe;
+    contract.shared_root_id = Some(shared.into());
+    contract.share_id = Some("invite-1".into());
+    bridge.db.set_file_contract_state(&contract).unwrap();
+    seed_bridge_entry(&bridge, &foreign, "/Shared with me/Team/Plans", Some(shared), FileStatus::Local, true, 0);
+    queue_new_folder(&bridge, "make", &foreign, Some(shared));
+
+    bridge.take_home_and_purge(&[], &[], now_secs()).unwrap();
+    assert!(bridge.db.get_file(shared).unwrap().is_none());
+    bridge.process_due_operations(&sync_root, now_secs()).await.unwrap();
+
+    let id = id_of_waiting_create(&bridge, "make");
+    assert_eq!(beebeeb_core::item_id::item_class(&id).ok(), Some(beebeeb_core::item_id::ItemClass::Owner));
+    let row = bridge.db.get_file(&id).unwrap().unwrap();
+    assert_eq!(row.path.trim_matches('/'), "Plans");
+    assert_eq!(bridge.db.get_file_contract_state(&id).unwrap().unwrap().parent_id, None);
+}
+
 /// Moved out of the share and then on to another own folder before anything was sent: it goes to the last one, at once.
 #[tokio::test]
 async fn a_new_folder_moved_out_and_on_is_sent_to_the_last_folder() {

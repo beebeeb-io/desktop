@@ -5,10 +5,13 @@
 //! transaction, then the rows go. A change is only taken together with an earlier one it names: one it does not name may
 //! hold other words and becomes a file of its own.
 //!
+//! What was made new in such a folder goes first ([`EngineBridge::new_items_home`]): it keeps its row, its id and what is
+//! queued for it, and only its place changes (`state_db/new_items_home.rs`).
+//!
 //! Must not: log a name, a path or an id; send anything into a share; take a change of which the bytes are not whole.
 
 use super::*;
-use crate::state_db::{EndedShares, PlaceOfNew, RestingSave, RetireParked};
+use crate::state_db::{EndedShares, NewItemHome, PlaceOfNew, RestingSave, RetireParked};
 use std::io::{Seek, Write};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -20,6 +23,10 @@ const MOST_FILES: usize = 20;
 const MOST_BYTES: i64 = 1 << 30;
 /// The changes of one file that are looked at in one refresh.
 const MOST_OF_ONE_FILE: usize = 16;
+/// More new files of one folder than this go into a folder of their own, not loose among the account's files.
+const MOST_LOOSE: usize = 10;
+/// The new items that move in one transaction.
+const MOST_AT_ONCE: usize = 200;
 /// The files [`went_home`] knows.
 const MOST_REMEMBERED: usize = 64;
 /// The source of bytes that lie in no file of the person's, as a save in a viewer names it.
@@ -124,14 +131,19 @@ struct Made {
 }
 
 impl EngineBridge {
-    /// [`StateDb::purge_ended_shares`], and what the account changed there goes to its own top level. The rows it was
-    /// changed in go in the same call.
+    /// [`StateDb::purge_ended_shares`], and what the account made and changed there goes to its own top level. The rows it
+    /// was changed in go in the same call.
     pub(super) fn take_home_and_purge(
         &self,
         active: &[String],
         only_staged: &[String],
         now: i64,
     ) -> anyhow::Result<EndedShares> {
+        // First: the folders new items were in go with the rest then, and their saves stay behind their creates.
+        let new_items = self.new_items_home(active, now).unwrap_or_else(|error| {
+            say_new_items_are_kept(crate::engine_bridge::error_category(error.as_ref()));
+            0
+        });
         let mut ended = self.db.purge_ended_shares(active, only_staged, now)?;
         let mut made = Made::default();
         for file_id in std::mem::take(&mut ended.at_rest) {
@@ -140,23 +152,111 @@ impl EngineBridge {
             }
             self.saves_home(&file_id, &mut made);
         }
-        if made.files == 0 {
-            return Ok(ended);
+        if made.files > 0 {
+            // With the same `only_staged`: an edit that was being sent until now has its bytes in its staged copy only. An
+            // error is not returned: what the first look took out of the list still has to leave the sync folder.
+            match self.db.purge_ended_shares(active, only_staged, now) {
+                Ok(again) => ended.take_in(again),
+                Err(error) => tracing::warn!(
+                    reason = crate::engine_bridge::error_category(&error),
+                    "shares that ended could not be looked at again now; the next refresh does"
+                ),
+            }
         }
-        // With the same `only_staged`: an edit that was being sent until now has its bytes in its staged copy only. An
-        // error is not returned: what the first look took out of the list still has to leave the sync folder.
-        match self.db.purge_ended_shares(active, only_staged, now) {
-            Ok(again) => ended.take_in(again),
-            Err(error) => tracing::warn!(
-                reason = crate::engine_bridge::error_category(&error),
-                "shares that ended could not be looked at again now; the next refresh does"
-            ),
+        if made.files + new_items > 0 {
+            tracing::info!(
+                changes = made.files + new_items,
+                "changes of items that are no longer shared with this account are in its own files now"
+            );
         }
-        tracing::info!(
-            changes = made.files,
-            "changes of items that are no longer shared with this account are in its own files now"
-        );
         Ok(ended)
+    }
+
+    /// The new items in the folders of shares that ended go to the own top level, each under a name that is free there;
+    /// more than [`MOST_LOOSE`] files of one folder go together into a new one. How many went; the others stay for now.
+    fn new_items_home(&self, active: &[String], now: i64) -> anyhow::Result<usize> {
+        let items = self.db.new_items_of_ended_shares(active)?;
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut taken = self.db.names_at_the_top()?;
+        let device = super::held_exits::device_in_name();
+        let hhmm = chrono::Local::now().format("%H.%M").to_string();
+        let mut files_of: HashMap<&str, usize> = HashMap::new();
+        items.iter().filter(|item| !item.is_dir).for_each(|item| *files_of.entry(&item.folder_id).or_default() += 1);
+        // By the folder they were in: the new folder's id and path, or that there is none now.
+        let mut groups: HashMap<&str, Option<(String, String)>> = HashMap::new();
+        let mut homes = Vec::with_capacity(items.len());
+        for item in &items {
+            let folder_id = item.folder_id.as_str();
+            let leaf = item.path.trim_matches('/').rsplit('/').next().unwrap_or_default();
+            let (parent_id, name, path) = if !item.is_dir && files_of[folder_id] > MOST_LOOSE {
+                if !groups.contains_key(folder_id) {
+                    let group = self.group_folder(folder_id, &device, &hhmm, &mut taken).unwrap_or_else(|error| {
+                        say_new_items_are_kept(crate::engine_bridge::error_category(error.as_ref()));
+                        None
+                    });
+                    groups.insert(folder_id, group);
+                }
+                let Some((id, at)) = &groups[folder_id] else {
+                    continue;
+                };
+                // They were in one folder: no two have one name.
+                (Some(id.clone()), leaf.to_string(), format!("{at}/{leaf}"))
+            } else {
+                let name = home_name(leaf, &device, &hhmm, &taken);
+                taken.insert(name.to_lowercase());
+                (None, name.clone(), name)
+            };
+            let name_encrypted = match self.new_item_init_name(&item.file_id, &name, item.content_type.as_deref()) {
+                Ok(sealed) => sealed,
+                Err(error) => {
+                    say_new_items_are_kept(crate::engine_bridge::error_category(&error));
+                    continue;
+                }
+            };
+            homes.push(NewItemHome {
+                file_id: item.file_id.clone(),
+                was_in: item.folder_id.clone(),
+                was_at: item.path.clone(),
+                parent_id,
+                path,
+                name_encrypted,
+            });
+        }
+        let mut went = 0;
+        for homes in homes.chunks(MOST_AT_ONCE) {
+            if self.is_stopping() {
+                break;
+            }
+            went += self.db.take_new_items_home(homes, now)?;
+        }
+        Ok(went)
+    }
+
+    /// The new folder at the top for the files of `folder_id`, called after it: the empty one an earlier refresh made, else
+    /// one made now. Its id and its path; `None`: it could not be queued now.
+    fn group_folder(
+        &self,
+        folder_id: &str,
+        device: &str,
+        hhmm: &str,
+        taken: &mut HashSet<String>,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        let Some(folder) = self.db.get_file(folder_id)? else {
+            return Ok(None);
+        };
+        let leaf = folder.path.trim_matches('/').rsplit('/').next().unwrap_or_default();
+        if let Some(id) = self.db.empty_new_folder_at_the_top(leaf)? && let Some(row) = self.db.get_file(&id)? {
+            return Ok(Some((id, row.path.trim_matches('/').to_string())));
+        }
+        let name = home_name(leaf, device, hhmm, taken);
+        let target = new_at_the_top(name.clone(), FinderWriteItemKind::Folder);
+        let FinderWriteOutcome::Queued { file_id: Some(id), .. } = self.queue_finder_create_from(target, None)? else {
+            return Ok(None);
+        };
+        taken.insert(name.to_lowercase());
+        Ok(Some((id, name)))
     }
 
     /// The changes that rest on `file_id` become own files, the newest first. One that cannot be taken keeps its ways out.
@@ -225,14 +325,9 @@ impl EngineBridge {
         let hhmm = chrono::Local::now().format("%H.%M").to_string();
         let name = home_name(leaf, &super::held_exits::device_in_name(), &hhmm, &self.db.names_at_the_top()?);
         let target = FinderWriteTarget {
-            file_id: None,
-            parent_id: None,
-            filename: name.clone(),
-            rel_path: Some(name),
-            kind: FinderWriteItemKind::File,
             contents_path: Some(source_of(&op, &payload)),
             content_type: contract.content_type.clone(),
-            base_version_identifier: None,
+            ..new_at_the_top(name, FinderWriteItemKind::File)
         };
         let retire = RetireParked {
             op_id: &save.op_id,
@@ -267,10 +362,28 @@ impl EngineBridge {
     }
 }
 
+/// A new item called `name` at the own top level.
+fn new_at_the_top(name: String, kind: FinderWriteItemKind) -> FinderWriteTarget {
+    FinderWriteTarget {
+        file_id: None,
+        parent_id: None,
+        filename: name.clone(),
+        rel_path: Some(name),
+        kind,
+        contents_path: None,
+        content_type: None,
+        base_version_identifier: None,
+    }
+}
+
 fn say_it_is_kept() {
     tracing::warn!(
         "a change of an item that is no longer shared could not go to the account's own files now; it is kept here"
     );
+}
+
+fn say_new_items_are_kept(reason: &'static str) {
+    tracing::warn!(reason, "new items of a folder that is no longer shared could not be moved now; they are kept here");
 }
 
 fn is_sealed_copy(op: &PendingOperation) -> bool {
