@@ -97,6 +97,8 @@ mod sent_body;
 pub(crate) use sent_body::LineStalled;
 pub(crate) use sent_body::{Sending, line_stalled};
 mod upload;
+mod upload_direct;
+pub use upload_direct::DirectUploadFailed;
 pub use previews::{PreviewPutError, preview_retry_wait};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -281,5 +283,6 @@ mod tests {
     mod sent_body;
     mod serialization;
     mod upload;
+    mod upload_direct;
     mod urls;
 }

@@ -223,7 +223,7 @@ async fn read_exact_len(resp: &mut reqwest::Response, expected: u64, on_body: On
 }
 
 /// Turn a finished response into what the classifier needs, reading at most `max` body bytes.
-async fn answer_of(mut resp: reqwest::Response, max: usize) -> (dt::ApiAnswer, Vec<u8>) {
+pub(super) async fn answer_of(mut resp: reqwest::Response, max: usize) -> (dt::ApiAnswer, Vec<u8>) {
     let status = resp.status().as_u16();
     let header = |name: &str| {
         resp.headers()
@@ -240,7 +240,7 @@ async fn answer_of(mut resp: reqwest::Response, max: usize) -> (dt::ApiAnswer, V
 
 /// Is `api_base` loopback http (local development)? The storage client then allows plain http,
 /// the same switch `dt::check_storage_url` uses.
-fn is_loopback_http(api_base: &str) -> bool {
+pub(super) fn is_loopback_http(api_base: &str) -> bool {
     reqwest::Url::parse(api_base)
         .map(|u| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost")))
         .unwrap_or(false)
@@ -321,6 +321,29 @@ impl ApiClient {
                 let (outcome, discovery) = self.fetch_discovery().await;
                 cache.record(&outcome, discovery.clone(), now_ms());
                 discovery.filter(dt::Discovery::offers_download)
+            }
+        }
+    }
+
+    /// Does this server offer direct uploads right now? Keeps the discovery in the same cache as
+    /// [`Self::direct_download_offer`]. `None` means "send the file over the API": an old server, a
+    /// node without uploads, no allowed bucket, a network failure, or a give-up noted for uploads
+    /// within the trust period.
+    pub async fn direct_upload_offer(&self) -> Option<dt::Discovery> {
+        if self.token.is_empty() {
+            return None;
+        }
+        if !super::upload_direct::upload_may_start(&self.base_url, &self.token) {
+            return None;
+        }
+        let mut cache = self.direct_discovery.lock().await;
+        match cache.lookup(now_ms()) {
+            dt::Lookup::Cached(discovery) => super::upload_direct::upload_offered(&discovery).then_some(discovery),
+            dt::Lookup::UseApi => None,
+            dt::Lookup::Fetch => {
+                let (outcome, discovery) = self.fetch_discovery().await;
+                cache.record(&outcome, discovery.clone(), now_ms());
+                discovery.filter(super::upload_direct::upload_offered)
             }
         }
     }

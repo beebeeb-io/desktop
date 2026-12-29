@@ -401,7 +401,7 @@ impl EngineBridge {
                 }
                 let upload = self
                     .api
-                    .init_upload_for(&init_request, upload_v2::sealed_for(shared))
+                    .init_upload_for(&init_request, upload_v2::sealed_for(shared), false)
                     .await?;
                 if upload.chunk_size_bytes <= 0 || upload.chunk_count <= 0 {
                     return Err(anyhow::anyhow!("upload init returned invalid chunk plan").into());
