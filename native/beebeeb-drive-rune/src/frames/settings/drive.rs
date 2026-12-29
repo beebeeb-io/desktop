@@ -259,6 +259,20 @@ pub trait DriveSettings {
     fn set_status_on_files(&mut self, _on: bool) {}
     /// Open Beebeeb when the person logs in (a login item), or not.
     fn set_open_at_login(&mut self, on: bool);
+    /// The line in Files that Beebeeb doesn't open at login, or why turning it on did not work. `None`: nothing to say.
+    fn start_note(&self) -> Option<&'static str> {
+        None
+    }
+    /// It is there and was not on screen yet in this run.
+    fn start_note_unseen(&self) -> bool {
+        false
+    }
+    /// It is on screen: it is not said again after this run.
+    fn start_note_shown(&mut self) {}
+    /// "Turn on" in that line.
+    fn turn_start_on(&mut self) {}
+    /// The cross of that line.
+    fn close_start_note(&mut self) {}
     /// Pause or resume syncing.
     fn set_paused(&mut self, paused: bool);
     /// Sync on this metered connection until the PC leaves it; the setting stays off (DW-0746e).

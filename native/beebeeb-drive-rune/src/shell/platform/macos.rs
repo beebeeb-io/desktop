@@ -49,6 +49,9 @@ impl Platform for MacPlatform {
     fn set_autostart(&self, enabled: bool) -> Result<(), PlatformError> {
         autostart::set_autostart(enabled)
     }
+    fn autostart_left_off(&self) -> Result<bool, PlatformError> {
+        autostart::autostart_left_off()
+    }
     fn adopt_autostart(&self) -> Result<bool, PlatformError> {
         autostart::adopt_autostart()
     }

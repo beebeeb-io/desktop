@@ -110,23 +110,27 @@ pub fn scene(s: &mut State, frame: &'static str) {
 /// What arrived since the last frame (the speed test's steps). The shell calls it at the start
 /// of every frame; while a test runs it asks for another frame, so the steps show without a press.
 /// `true` only while Settings is on screen: the figures are read behind the window after every sync, and only Settings
-/// draws them (it draws what is held when it opens).
+/// draws them (it draws what is held when it opens). And the line in Files that Beebeeb doesn't open at login, when it
+/// came or went.
 pub fn poll(s: &mut State, seconds: f64, tx: &mut rune::Tx) -> bool {
     s.settings.drive.window_shown(s.shell.main_is_shown());
+    let note = s.settings.drive.start_note();
     let (changed, more) = s.settings.drive.pump(seconds);
+    let said = s.settings.drive.start_note() != note;
     if s.settings.drive.keep_landed() {
         super::keep::landed(&mut s.settings);
     }
     if more {
         tx.wake_after(std::time::Duration::from_millis(100));
     }
+    crate::frames::global::start_off::seen(s);
     let shows = matches!(s.shell.app.screen(), crate::shell::app::Screen::Settings(_));
     // "last change 2 min ago" on Sync and Bandwidth is made from the clock while drawing: words that moved on are a change.
     let line = (shows && matches!(s.settings.pane, super::Pane::Sync | super::Pane::Bandwidth))
         .then(|| s.settings.drive.sync().status);
     let moved = line.is_some() && line != s.settings.pages.bandwidth.line;
     s.settings.pages.bandwidth.line = line;
-    (changed && shows) || moved
+    (changed && shows) || moved || said
 }
 
 /// The index of a direction's limit among the presets. `None`: a limit an older version saved that is not a

@@ -14,6 +14,9 @@ mod finder_off_tests;
 pub mod grid;
 pub mod samples;
 pub mod source;
+pub mod start_off;
+#[cfg(test)]
+mod start_off_tests;
 pub mod sync_off;
 #[cfg(test)]
 mod tests;
@@ -52,10 +55,12 @@ pub enum BannerKind {
     /// M11: a newer version is on offer (`shell::update_notice`, DW-U3): the one banner, last, since nothing is wrong
     /// with the files.
     Update,
+    /// Beebeeb doesn't open at login on this computer: said once, last of all.
+    StartOff,
 }
 
 impl BannerKind {
-    pub const ORDER: [BannerKind; 10] = [
+    pub const ORDER: [BannerKind; 11] = [
         BannerKind::SignedOut,
         BannerKind::ListFailed,
         BannerKind::StorageFull,
@@ -66,6 +71,7 @@ impl BannerKind {
         BannerKind::Offline,
         BannerKind::NotShared,
         BannerKind::Update,
+        BannerKind::StartOff,
     ];
 
     /// The frame its button opens ("Opens where it is solved").
@@ -76,12 +82,14 @@ impl BannerKind {
             BannerKind::SyncProblem => Some("DW-0428"),
             BannerKind::BackupProblem => Some("DW-0741"),
             // System Settings is not a frame of this app: its button asks the shell for it (`banner_action`).
-            // The question about files not shared yet opens over the view that shows.
+            // The question about files not shared yet opens over the view that shows; the start at login is turned
+            // on by the press itself.
             BannerKind::Offline
             | BannerKind::ListFailed
             | BannerKind::FinderOff
             | BannerKind::NotShared
-            | BannerKind::Update => None,
+            | BannerKind::Update
+            | BannerKind::StartOff => None,
         }
     }
 
@@ -97,6 +105,7 @@ impl BannerKind {
             BannerKind::Offline => None,
             // Its word depends on where the update stands (`UpdateNotice::button`).
             BannerKind::Update => None,
+            BannerKind::StartOff => Some(start_off::BUTTON),
         }
     }
 
@@ -105,7 +114,11 @@ impl BannerKind {
     pub fn dismissible(self) -> bool {
         matches!(
             self,
-            BannerKind::SyncProblem | BannerKind::BackupProblem | BannerKind::StorageAlmostFull | BannerKind::Update
+            BannerKind::SyncProblem
+                | BannerKind::BackupProblem
+                | BannerKind::StorageAlmostFull
+                | BannerKind::Update
+                | BannerKind::StartOff
         )
     }
 }
@@ -182,6 +195,7 @@ pub fn sentence_of(kind: BannerKind, status: &GlobalStatus) -> Vec<Run> {
             None => vec![words("You're offline. Changes upload when you're back.")],
         },
         BannerKind::NotShared => vec![words(status.not_shared.as_deref().unwrap_or_default())],
+        BannerKind::StartOff => vec![words(status.start_off.unwrap_or_default())],
     }
 }
 
@@ -267,6 +281,7 @@ impl Ui {
             BannerKind::NotShared => status.not_shared.is_some(),
             // Never in the place of the first load's strip.
             BannerKind::Update => status.update.is_some() && status.loading.is_none(),
+            BannerKind::StartOff => status.start_off.is_some() && status.loading.is_none(),
         }
     }
 
@@ -372,11 +387,18 @@ impl Ui {
 }
 
 impl State {
-    /// The one banner of the window: what the source says, and last what waits for an answer about sharing.
+    /// The one banner of the window: what the source says, then what waits for an answer about sharing, and last
+    /// that Beebeeb doesn't open at login.
     pub fn banner(&self) -> Option<(BannerKind, GlobalStatus)> {
         let mut status = self.global.source.status();
         status.not_shared = self.frames.shared.only_yours_line();
+        status.start_off = self.settings.drive.start_note().or(status.start_off);
         self.global.banner_of(status)
+    }
+
+    /// The one banner is the line that Beebeeb doesn't open at login.
+    fn start_off_shows(&self) -> bool {
+        matches!(self.banner(), Some((BannerKind::StartOff, _)))
     }
 
     /// The banner's button: "Opens where it is solved". The shell's route machine takes the
@@ -396,6 +418,11 @@ impl State {
         // Files not shared yet: the question about them opens with the window's next poll.
         if matches!(self.banner(), Some((BannerKind::NotShared, _))) {
             self.frames.shared.review_only_yours();
+            return true;
+        }
+        // Beebeeb doesn't open at login: the switch goes on by this press.
+        if self.start_off_shows() {
+            self.settings.drive.turn_start_on();
             return true;
         }
         if matches!(self.global.banner(), Some((BannerKind::Update, _))) {
@@ -469,14 +496,25 @@ pub fn preview_needs_connection(s: &mut State) -> bool {
 }
 
 fn act_banner(s: &mut State, tx: &mut Tx) {
+    let start_off = s.start_off_shows();
     if s.banner_action() {
         // What the button asked for is done by the poll: now, not at the next tick.
         tx.wake_after(std::time::Duration::ZERO);
+        if start_off && s.sidebar_section == crate::ui::sidebar::SidebarSection::Files {
+            // The button goes with its line: the list takes the keyboard back.
+            tx.focus("rows", false);
+        }
     }
 }
 
 fn dismiss_banner(s: &mut State, tx: &mut Tx) {
-    if s.global.dismiss() && s.sidebar_section == crate::ui::sidebar::SidebarSection::Files {
+    let gone = if s.start_off_shows() {
+        s.settings.drive.close_start_note();
+        true
+    } else {
+        s.global.dismiss()
+    };
+    if gone && s.sidebar_section == crate::ui::sidebar::SidebarSection::Files {
         // The cross is gone with the banner: the list takes the keyboard back.
         tx.focus("rows", false);
     }

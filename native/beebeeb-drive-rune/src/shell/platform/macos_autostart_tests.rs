@@ -86,6 +86,20 @@ fn a_legacy_agent_is_found_in_the_given_folder_only() {
 }
 
 #[test]
+fn only_nothing_at_all_is_left_off() {
+    for (status, left_off) in [
+        (Status::NotRegistered, true),
+        (Status::NotFound, true),
+        (Status::Enabled, false),
+        (Status::RequiresApproval, false),
+        (Status::Unknown(9), false),
+    ] {
+        assert_eq!(left_off_with(status, false), left_off, "{status:?}");
+        assert!(!left_off_with(status, true), "{status:?} with a LaunchAgent of 0.8.x");
+    }
+}
+
+#[test]
 fn reopening_is_asked_and_taken_back_in_pairs() {
     let left = AtomicBool::new(false);
     for (on, call) in [

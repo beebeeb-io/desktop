@@ -315,6 +315,8 @@ pub trait SetupEngine: SetupPasskeyEngine + Send + Sync + 'static {
     fn mark_done_for(&self, session: SessionGeneration) -> Result<(), SetupRefused>;
     /// `Engine::set_notifications_allowed_for`. BLOCKS.
     fn set_notifications_for(&self, session: SessionGeneration, on: bool) -> Result<(), SetupRefused>;
+    /// The person answered here that Beebeeb does not open at login: it is not said again. BLOCKS.
+    fn mark_start_off_told(&self) {}
     /// The sync folder (`Engine::sync_root`). BLOCKS. Never logged.
     fn sync_folder(&self) -> Option<PathBuf>;
     /// The sync folder the settings name, if they name one (`Engine::settings_sync_root`). BLOCKS.
@@ -481,6 +483,10 @@ impl<C: CredentialStores> SetupEngine for Engine<C> {
     }
     fn set_notifications_for(&self, session: SessionGeneration, on: bool) -> Result<(), SetupRefused> {
         self.set_notifications_allowed_for(session, on)
+    }
+    fn mark_start_off_told(&self) {
+        // Not written: it is said once at a later start.
+        let _ = self.tell_start_off();
     }
     fn sync_folder(&self) -> Option<PathBuf> {
         self.sync_root().ok()
@@ -1067,10 +1073,12 @@ impl<E: SetupEngine> SetupSource for EngineSetupSource<E> {
         let not_done = Outcome::switched(Switch::OpenAtLogin, false, None);
         self.ask(
             "first-run-login",
-            move |_, _| {
+            move |engine, _| {
                 let done = platform.set_autostart(on).is_ok();
                 if !done {
                     log("first run: open at login was not changed");
+                } else if !on {
+                    engine.mark_start_off_told();
                 }
                 Answer::Switched(Outcome::switched(
                     Switch::OpenAtLogin,

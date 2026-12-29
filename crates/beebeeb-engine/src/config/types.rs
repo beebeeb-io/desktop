@@ -252,6 +252,12 @@ pub struct DesktopConfig {
     #[serde(default)]
     pub menu_bar_hint_seen: bool,
 
+    /// `true` once the person was told that Beebeeb doesn't open at login on this computer, or turned that off
+    /// themselves (the first setup, Settings): it is said once, never again. Like `menu_bar_hint_seen` it is not in
+    /// `DesktopSettings`: a Settings save must never flip it.
+    #[serde(default)]
+    pub start_at_login_told: bool,
+
     /// Last known Finder/File Provider setup status. This is persisted so
     /// a failed deferred setup remains visible after navigation or restart.
     #[serde(default)]
@@ -527,6 +533,7 @@ impl Default for DesktopConfig {
             known_folder_onboarding_seen: false,
             native_setup_done: None,
             menu_bar_hint_seen: false,
+            start_at_login_told: false,
             finder_install_status: None,
             finder_install_last_error: None,
             finder_install_last_attempt_at: None,

@@ -261,6 +261,11 @@ pub trait Platform: Send + Sync {
     fn taskbar_theme(&self) -> TaskbarTheme;
     fn autostart_enabled(&self) -> Result<bool, PlatformError>;
     fn set_autostart(&self, enabled: bool) -> Result<(), PlatformError>;
+    /// Nothing at all opens Beebeeb at login. An entry the person switched off in the system's own list (Task Manager),
+    /// or one of another copy of Beebeeb, is not this: somebody chose there. Reads the OS: a worker's.
+    fn autostart_left_off(&self) -> Result<bool, PlatformError> {
+        self.autostart_enabled().map(|on| !on)
+    }
     /// Brings a start-at-login entry the 0.8.x app left FOR THIS PROGRAM (the bare path) into
     /// this app's shape. An entry for another program, and "off", are left alone. True when
     /// it rewrote one.

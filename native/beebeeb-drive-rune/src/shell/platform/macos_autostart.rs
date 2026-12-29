@@ -80,6 +80,12 @@ pub(crate) fn legacy_agent_in(launch_agents: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Nothing of Beebeeb is in the login items, and no LaunchAgent of 0.8.x is there. `NotFound` is what macOS answers
+/// before an app registered itself for the first time.
+pub(crate) fn left_off_with(status: Status, legacy: bool) -> bool {
+    !legacy && matches!(status, Status::NotRegistered | Status::NotFound)
+}
+
 struct MainAppService;
 
 impl MainAppService {
@@ -113,6 +119,10 @@ impl LoginItems for MainAppService {
 
 pub fn autostart_enabled() -> Result<bool, PlatformError> {
     Ok(enabled_with(&MainAppService))
+}
+
+pub fn autostart_left_off() -> Result<bool, PlatformError> {
+    Ok(left_off_with(MainAppService.status(), legacy_agent_here()))
 }
 
 pub fn set_autostart(enabled: bool) -> Result<(), PlatformError> {
@@ -163,12 +173,16 @@ pub fn leave_reopening_to_the_login_item() {
         .spawn(|| reopening_follows(|| MainAppService.status() == Status::Enabled));
 }
 
+/// A 0.8.x LaunchAgent for this program is in this person's own folder.
+fn legacy_agent_here() -> bool {
+    std::env::var_os("HOME")
+        .is_some_and(|home| legacy_agent_in(&Path::new(&home).join("Library/LaunchAgents")).is_some())
+}
+
 /// A 0.8.x LaunchAgent is the owner's call: it is left alone and named in the log. Never rewrites, so
 /// always false.
 pub fn adopt_autostart() -> Result<bool, PlatformError> {
-    if let Some(home) = std::env::var_os("HOME")
-        && legacy_agent_in(&Path::new(&home).join("Library/LaunchAgents")).is_some()
-    {
+    if legacy_agent_here() {
         crate::shell::host::log("start at login: an earlier 0.8.x LaunchAgent is still there; left alone");
     }
     Ok(false)
