@@ -65,7 +65,15 @@ impl<C: CredentialStores> Engine<C> {
         let mut named = moved_aside::copies_of(live).map_err(|_| "the local list could not be read")?;
         let mut left = Vec::new();
         // Closed again before its file goes.
-        let names_all = match StateDb::open(&aside.path).and_then(|db| db.has_account_data().map(|_| db)) {
+        let names_all = match StateDb::open(&aside.path).and_then(|db| {
+            db.has_account_data()?;
+            // All it is asked below, read once here: one with a page that cannot be read cannot say what it had to send.
+            db.changes_kept_aside()?;
+            db.waiting_rows_and_copies()?;
+            db.staged_copy_names()?;
+            db.owner()?;
+            Ok(db)
+        }) {
             Ok(db) => {
                 self.keep_what_it_had_to_send(aside, &db, session, sync_root)?;
                 left = self.its_copies(&db, live, sync_root)?;

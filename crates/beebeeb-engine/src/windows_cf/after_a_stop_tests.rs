@@ -119,6 +119,15 @@ fn a_file_that_ends_in_zeros_stays() {
 }
 
 #[test]
+fn a_save_that_ends_in_zeros_has_what_was_lost_before_them_again() {
+    let good = cut(&saved(12_288), 8192);
+    let pair = Pair::new(&cut(&good, 4096), &good);
+    assert_eq!(pair.give(&sha(&good)), End::Written);
+    assert_eq!(pair.bytes(), good);
+    assert_eq!(pair.give(&sha(&good)), End::Fine("ends_in_zeros"));
+}
+
+#[test]
 fn a_file_in_use_is_left_for_later() {
     let good = saved(SIZE);
     let broken = cut(&good, 4096);

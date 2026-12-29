@@ -565,8 +565,7 @@ pub(super) fn spawn_startup_guard(sync_root: PathBuf, came_last: crate::state_db
     let generation = crate::unknown_check::STARTUP_GUARD.begin();
     let guard_root = sync_root;
     tokio::spawn(async move {
-        // Win-27: then, once per state database, the repair of the copies 0.9.x left with a zero tail;
-        // then what came here last.
+        // Then, once per state database, the zero tail repair; then the files that came here last.
         let pass = tokio::task::spawn_blocking(move || {
             crate::windows_cf::guard_unknown_placeholders(&guard_root, generation);
             crate::windows_cf::repair_zero_tail::repair_once(&guard_root);

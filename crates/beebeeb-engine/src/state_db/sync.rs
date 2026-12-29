@@ -876,24 +876,29 @@ impl StateDb {
     /// line dropped is noted (`dropped_to`), so an anchor from before it is expired. NEVER touches `last_anchor`: the
     /// replica's cursor position must survive even after the changes it points past are gone.
     ///
-    /// Asked after every signal: it reads the log from its oldest row to the first one that stays, never the whole of
-    /// it (a row per item of the account after a first list), and that list goes in parts, a part per signal.
+    /// Asked after every signal: it reads the log from its oldest row to the first one that stays, never a line that was
+    /// not read, and a long list (a row per item of the account after a first one) goes in parts, a part per signal.
     #[cfg(any(target_os = "macos", test, feature = "test-support"))]
     pub fn sweep_file_changes(&self, before_epoch: i64) -> Result<usize> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // First what needs no walk: a part per signal, and never past what was read. The age is looked at only below that.
+        let below: Option<i64> = tx
+            .prepare_cached(
+                "SELECT MIN((SELECT id FROM fp_changes ORDER BY id LIMIT 1) + 20000,
+                            MAX(COALESCE((SELECT read_to FROM fp_sync_anchor WHERE domain_id = '__default__'), 0) + 1,
+                                (SELECT id FROM fp_changes ORDER BY id DESC LIMIT 1) - ?1))",
+            )?
+            .query_row(params![UNREAD_LINES_KEPT], |row| row.get(0))?;
         let newest_to_go: Option<i64> = tx
             .prepare_cached(
                 "SELECT (SELECT id FROM fp_changes
-                          WHERE id < MIN(COALESCE((SELECT id FROM fp_changes WHERE recorded_at >= ?1 ORDER BY id LIMIT 1),
-                                                  9223372036854775807),
-                                         (SELECT id FROM fp_changes ORDER BY id LIMIT 1) + 20000,
-                                         MAX(COALESCE((SELECT read_to FROM fp_sync_anchor
-                                                        WHERE domain_id = '__default__'), 0) + 1,
-                                             (SELECT id FROM fp_changes ORDER BY id DESC LIMIT 1) - ?2))
+                          WHERE id < MIN(?2, COALESCE((SELECT id FROM fp_changes
+                                                        WHERE id < ?2 AND recorded_at >= ?1 ORDER BY id LIMIT 1),
+                                                      9223372036854775807))
                           ORDER BY id DESC LIMIT 1)",
             )?
-            .query_row(params![before_epoch, UNREAD_LINES_KEPT], |row| row.get(0))?;
+            .query_row(params![before_epoch, below], |row| row.get(0))?;
         let Some(newest_to_go) = newest_to_go else {
             return Ok(0);
         };

@@ -146,7 +146,7 @@ pub fn look_again(sync_root: &Path, came: &CameLast) {
     {
         tracing::debug!(
             reason = crate::engine_bridge::error_category(&error),
-            "after a stop: the files that came last could not be listed"
+            "after a stop: what was looked at could not be noted"
         );
     }
 }
@@ -183,12 +183,13 @@ fn give_end_back(file_id: &str, place: &Path, staged: &Path, hash: &str) -> End 
     let Ok(mut copy) = std::fs::File::open(staged) else {
         return End::Later("read");
     };
-    match tail_is_zero(&mut copy, true) {
+    // A save can end in zeros itself: its last byte that is not zero tells whether anything is missing here.
+    match has_the_last_byte(place, &mut copy) {
         Some(false) => {}
         Some(true) => return End::Fine("ends_in_zeros"),
         None => return End::Later("read"),
     }
-    // LD-0113 Amendment 7: read-only Backups files too; the attribute is set again after `here` is closed.
+    // Read-only Backups files too; the attribute is set again after `here` is closed.
     let _read_only = super::read_only::Lifted::new(place);
     let mut here = match std::fs::OpenOptions::new()
         .read(true)
@@ -220,6 +221,28 @@ fn give_end_back(file_id: &str, place: &Path, staged: &Path, hash: &str) -> End 
         Ok(()) => End::Written,
         Err(_) => End::Later("write"),
     }
+}
+
+/// Whether the file at `place` has the last byte of `copy` that is not zero, where `copy` has it (a copy of zeros alone
+/// has none to miss). `None`: it cannot be read.
+fn has_the_last_byte(place: &Path, copy: &mut std::fs::File) -> Option<bool> {
+    let mut step = zeroize::Zeroizing::new(vec![0u8; STEP]);
+    let mut end = copy.metadata().ok()?.len();
+    while end > 0 {
+        let from = end.saturating_sub(STEP as u64);
+        let part = &mut step[..usize::try_from(end - from).ok()?];
+        copy.seek(SeekFrom::Start(from)).ok()?;
+        copy.read_exact(part).ok()?;
+        if let Some(last) = part.iter().rposition(|byte| *byte != 0) {
+            let mut here = std::fs::File::open(place).ok()?;
+            let mut byte = [0u8; 1];
+            here.seek(SeekFrom::Start(from + last as u64)).ok()?;
+            here.read_exact(&mut byte).ok()?;
+            return Some(byte[0] != 0);
+        }
+        end = from;
+    }
+    Some(true)
 }
 
 /// Everything from `at` on, out of `copy` into `here`, on the disk when this returns.

@@ -106,9 +106,9 @@ impl StateDb {
     pub(crate) fn read_every_page(&self) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let found: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-        // Pages are looked at first and answer with this heading. Any other row is about a rule of a table: no page is
-        // damaged.
-        if found.starts_with("*** in database") {
+        // Pages are looked at first and answer with this heading, then the number of entries of each index. Any other row
+        // is about a rule of a table: nothing is damaged.
+        if found.starts_with("*** in database") || found.starts_with("wrong # of entries in index") {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
                 None,

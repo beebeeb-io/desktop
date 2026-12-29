@@ -107,6 +107,8 @@ pub fn move_corrupt_state_db_aside(state_dir: &std::path::Path) -> Result<StateD
     let note = state_dir.join(DAMAGE_NOTE_FILENAME);
     let opened = crate::state_db::StateDb::open(&path).and_then(|db| {
         db.has_account_data()?;
+        // Every start reads this before the first tick, and refuses without it: no tick would come to note the page.
+        db.owner()?;
         if note.is_file() { db.read_every_page() } else { Ok(()) }
     });
     let error = match opened {
