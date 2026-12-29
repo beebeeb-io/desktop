@@ -710,6 +710,8 @@ impl EngineBridge {
             .as_ref()
             .and_then(|metadata| metadata[super::finder_edit::CONTENT_SHA256_KEY].as_str())
             .map(str::to_string);
+        // Only the system's own hand-over carries that hash.
+        let handed_over = staged_hash.is_some();
         let completed_payload_hash = match (claim.and_then(|c| c.write.as_ref()), payload_path.as_deref()) {
             (None, Some(_)) if sealed_office => None,
             // M13: the hash the copy was staged with, which the upload compared; read again only without one.
@@ -732,7 +734,7 @@ impl EngineBridge {
             },
             // dm-214: a File Provider write whose bytes are the file's place (macOS): the hash of the copy it sent,
             // taken when it was queued, is the agreed content at the version it produces.
-            (Some(_), Some(_)) if !sealed_office && landing_wrote_the_place(true) => staged_hash,
+            (Some(_), Some(_)) if !sealed_office && landing_wrote_the_place(true, handed_over) => staged_hash,
             _ => None,
         };
         let master_key = self.api.master_key();
@@ -758,7 +760,7 @@ impl EngineBridge {
                 // Always the op's payload path, whatever `release` is.
                 completed_payload: payload_path.as_deref(),
                 completed_payload_hash: completed_payload_hash.as_deref(),
-                place_written: landing_wrote_the_place(claim.and_then(|c| c.write.as_ref()).is_some()),
+                place_written: landing_wrote_the_place(claim.and_then(|c| c.write.as_ref()).is_some(), handed_over),
                 finalization: finalization.as_ref(),
                 now: now_secs(),
             },
@@ -1689,8 +1691,34 @@ pub(super) fn sibling_path(path: &str, leaf: &str) -> String {
 }
 
 /// Task 2523 (F2): whether a landing's bytes are the copy in the file's place. A sync-folder upload (no write id) sent
-/// that copy, and a macOS File Provider write is the system's own copy. On Windows and Linux a write-keyed save is the
-/// in-app viewer's, uploaded from a staged copy: the sync folder's copy is not rewritten by it.
-pub(super) fn landing_wrote_the_place(write_keyed: bool) -> bool {
-    !write_keyed || cfg!(target_os = "macos")
+/// that copy. On a Mac a write the system handed over is the system's own copy too. The app's own save is uploaded from a
+/// staged copy on every system: the copy in the file's place is not rewritten by it.
+pub(super) fn landing_wrote_the_place(write_keyed: bool, handed_over: bool) -> bool {
+    landing_wrote_the_place_on(cfg!(target_os = "macos"), write_keyed, handed_over)
+}
+
+fn landing_wrote_the_place_on(mac: bool, write_keyed: bool, handed_over: bool) -> bool {
+    !write_keyed || (mac && handed_over)
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::landing_wrote_the_place_on;
+
+    #[test]
+    fn only_a_handed_over_write_is_the_copy_in_its_place() {
+        for mac in [false, true] {
+            for handed_over in [false, true] {
+                assert!(
+                    landing_wrote_the_place_on(mac, false, handed_over),
+                    "a sync-folder upload sent the copy in its place"
+                );
+                assert_eq!(
+                    landing_wrote_the_place_on(mac, true, handed_over),
+                    mac && handed_over,
+                    "mac {mac}, handed over {handed_over}"
+                );
+            }
+        }
+    }
 }

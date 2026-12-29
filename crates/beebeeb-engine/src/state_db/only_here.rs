@@ -503,4 +503,77 @@ mod tests {
         assert!(!noted(&db));
         assert_eq!(passed_conn(&db.0.lock().unwrap()).unwrap(), BTreeMap::new());
     }
+
+    /// A write-keyed save of [`FILE`] lands as `version`; `place_written`: its bytes are the copy in the file's place.
+    fn lands(db: &StateDb, version: i64, place_written: bool) {
+        let rekey = |op: &PendingOperation, _: &str| -> std::result::Result<Option<String>, StateDbError> {
+            Ok(op.metadata_json.clone())
+        };
+        db.apply_landing(
+            &LandingInput {
+                op_id: "save",
+                claim_id: None,
+                write_id: Some("w-save"),
+                local_file_id: FILE,
+                server_file_id: FILE,
+                target_path: None,
+                parent_id: None,
+                landed_base: Some(version - 1),
+                produced_version: version,
+                produced_object_version_id: "ov-landed",
+                size_bytes: 10,
+                content_type: None,
+                mime_type: None,
+                completed_payload: Some("/staged/save"),
+                completed_payload_hash: None,
+                place_written,
+                finalization: None,
+                now: 30,
+            },
+            &rekey,
+        )
+        .unwrap()
+        .expect("it lands");
+    }
+
+    /// [`FILE`] is noted, its place holds version 8 and its row version 9.
+    fn noted_and_behind(dir: &tempfile::TempDir) -> StateDb {
+        let db = at_eight(dir, FileStatus::Local);
+        let mut contract = db.get_file_contract_state(FILE).unwrap().unwrap();
+        contract.local_base_version = 8;
+        contract.local_hash = Some("eight".into());
+        db.set_file_contract_state(&contract).unwrap();
+        listed(&db, 5, true);
+        holds(&db, 9, "ov-9");
+        assert!(noted(&db));
+        db
+    }
+
+    #[test]
+    fn a_save_from_a_staged_copy_leaves_a_noted_file_noted_while_the_place_is_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = noted_and_behind(&dir);
+
+        lands(&db, 10, false);
+        assert!(noted(&db));
+        let contract = db.get_file_contract_state(FILE).unwrap().unwrap();
+        assert_eq!(contract.current_version, 10);
+        assert_eq!(contract.local_base_version, 8);
+        assert_eq!(contract.local_hash.as_deref(), Some("eight"));
+
+        // A whole fetch brought the place to version 10.
+        db.fetched_from_the_account(FILE, 10).unwrap();
+        assert!(!noted(&db));
+    }
+
+    #[test]
+    fn a_handed_over_write_takes_a_noted_file_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = noted_and_behind(&dir);
+
+        lands(&db, 10, true);
+        assert!(!noted(&db));
+        let contract = db.get_file_contract_state(FILE).unwrap().unwrap();
+        assert_eq!(contract.local_base_version, 10);
+    }
 }
