@@ -283,6 +283,36 @@ impl EngineBridge {
         }
     }
 
+    /// Whether the queued trash `op` waits because something is at its item's place that no scan looked at since: the item
+    /// put back, or a new one. The scan tells the two apart ([`Self::saved_over_a_delete`], [`Self::undo_delete_at`]).
+    pub(super) fn trash_waits_for_a_look(&self, sync_root: &Path, op: &PendingOperation) -> Result<bool, EngineError> {
+        use std::io::ErrorKind;
+        let Some(file_id) = op.file_id.as_deref() else {
+            return Ok(false);
+        };
+        let Some(row) = self.db.get_file(file_id)?.filter(|row| row.status == FileStatus::Trashing) else {
+            return Ok(false);
+        };
+        let Some(place) = entry_place(&self.db, sync_root, &row.file_id, &row.path) else {
+            return Ok(false);
+        };
+        // One look at its metadata: no file is opened here. An error that does not say it is gone counts as something there.
+        if let Err(error) = std::fs::symlink_metadata(&place)
+            && matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename)
+        {
+            self.trash_hold.nothing_there(&op.op_id);
+            return Ok(false);
+        }
+        // Another item has the place: what is there is that one, and the scan knew it.
+        let rel = self.db.disk_path_of(&row.file_id, &row.path)?;
+        let rows = self.db.file_rows_at_disk(rel.trim_matches('/'))?;
+        if rows.iter().any(|row| row.status != FileStatus::Trashing) {
+            self.trash_hold.nothing_there(&op.op_id);
+            return Ok(false);
+        }
+        Ok(self.trash_hold.waits_for_a_look(&op.op_id))
+    }
+
     /// The trashed row the plain file at `path` still is, of the `rows` that hold its path (all of them trashed):
     /// one whose trash waits to be sent, and whose size (and hash, when it has one) the file has. `None`: a new file.
     /// A row of the folder that had this name before is never it.

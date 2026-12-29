@@ -717,6 +717,11 @@ impl EngineBridge {
             },
             None => None,
         };
+        // 0.9.10: something is at the place of this delete again: a scan looks at it first. The op stays as it is, and no try
+        // is counted; the next step asks again.
+        if op.kind == OperationKind::TrashFile && self.trash_waits_for_a_look(sync_root, op)? {
+            return Ok(Start::Skip);
+        }
         // The list is read once per pass, and an upload that lands moves
         // the later ops of its file along (`StateDb::apply_landing`),
         // so run each op as it is NOW: the claim re-reads it, enforces its

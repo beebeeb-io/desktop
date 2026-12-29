@@ -562,3 +562,149 @@ fn local_classify_trashing_row_does_not_hide_a_recreated_file() {
         "a re-created file must not be settled by the Trashing row"
     );
 }
+
+/// 0.9.10: a bridge with one item in `Trashing` at `path`, whose trash is due, a server that accepts it, and the sync
+/// folder (made, and empty).
+#[cfg(not(target_os = "macos"))]
+fn a_due_delete(dir: &Path, path: &str, kind: ItemKind) -> (SyncMockServer, EngineBridge, PathBuf) {
+    let root = dir.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let server = SyncMockServer::start(vec![("200 OK".into(), serde_json::json!({}))]);
+    let bridge = test_bridge_with_api(&dir.join("state.db"), server.base_url.clone(), [9u8; 32]);
+    a_row_at(&bridge, PUT_BACK, path, kind, FileStatus::Trashing);
+    bridge
+        .db
+        .enqueue_operation(&PendingOperation {
+            op_id: "op-back".into(),
+            kind: OperationKind::TrashFile,
+            file_id: Some(PUT_BACK.into()),
+            parent_id: None,
+            target_path: None,
+            metadata_json: Some(serde_json::json!({ "operation": "trash" }).to_string()),
+            payload_path: None,
+            base_version: None,
+            base_object_version_id: None,
+            attempts: 0,
+            max_attempts: 25,
+            next_retry_at: 0,
+            last_error: None,
+            backup_source_key: None,
+            created_at: 100,
+            updated_at: 100,
+        })
+        .unwrap();
+    (server, bridge, root)
+}
+
+#[cfg(not(target_os = "macos"))]
+const PUT_BACK: &str = "d6b89687-3ec2-52ca-8ee7-4f5e8e9a2240";
+
+#[cfg(not(target_os = "macos"))]
+fn a_row_at(bridge: &EngineBridge, id: &str, path: &str, kind: ItemKind, status: FileStatus) {
+    bridge
+        .db
+        .upsert_file_with_contract(
+            &FileEntry {
+                file_id: id.into(),
+                path: path.into(),
+                status,
+                size_bytes: 5,
+                modified_at: 0,
+                content_hash: None,
+                remote_updated_at: 0,
+                parent_id: None,
+                item_kind: kind.clone(),
+            },
+            |contract| contract.item_kind = kind.clone(),
+        )
+        .unwrap();
+}
+
+/// One queue step left the delete as it was, and asked the server nothing.
+#[cfg(not(target_os = "macos"))]
+async fn the_delete_waits(server: &SyncMockServer, bridge: &EngineBridge, root: &Path) {
+    let outcome = bridge.process_due_operations(root, 200).await.unwrap();
+    assert!(outcome.completed_op_ids.is_empty());
+    assert!(outcome.retried_op_ids.is_empty());
+    assert_eq!(bridge.db.get_operation("op-back").unwrap().unwrap().attempts, 0);
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+/// One queue step sent the delete.
+#[cfg(not(target_os = "macos"))]
+async fn the_delete_goes(bridge: &EngineBridge, root: &Path) {
+    let outcome = bridge.process_due_operations(root, 200).await.unwrap();
+    assert_eq!(outcome.completed_op_ids, vec!["op-back".to_string()]);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_delete_waits_until_a_scan_looked_at_what_is_at_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, bridge, root) = a_due_delete(dir.path(), "back.txt", ItemKind::File);
+    std::fs::write(root.join("back.txt"), b"hello").unwrap();
+    bridge.trash_hold.scans_run(true);
+    the_delete_waits(&server, &bridge, &root).await;
+    bridge.trash_hold.look_ended(std::time::Instant::now());
+    the_delete_goes(&bridge, &root).await;
+    let _ = server.finish();
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_scan_that_began_before_does_not_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, bridge, root) = a_due_delete(dir.path(), "back.txt", ItemKind::File);
+    std::fs::write(root.join("back.txt"), b"hello").unwrap();
+    bridge.trash_hold.scans_run(true);
+    let began = std::time::Instant::now();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    the_delete_waits(&server, &bridge, &root).await;
+    bridge.trash_hold.look_ended(began);
+    the_delete_waits(&server, &bridge, &root).await;
+    let _ = server.finish();
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_delete_with_nothing_at_its_place_goes_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, bridge, root) = a_due_delete(dir.path(), "back.txt", ItemKind::File);
+    bridge.trash_hold.scans_run(true);
+    the_delete_goes(&bridge, &root).await;
+    let _ = server.finish();
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_delete_whose_place_another_item_has_goes_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, bridge, root) = a_due_delete(dir.path(), "back.txt", ItemKind::File);
+    let other = "d6b89687-3ec2-52ca-8ee7-4f5e8e9a2241";
+    a_row_at(&bridge, other, "back.txt", ItemKind::File, FileStatus::CloudOnly);
+    std::fs::write(root.join("back.txt"), b"hello").unwrap();
+    bridge.trash_hold.scans_run(true);
+    the_delete_goes(&bridge, &root).await;
+    let _ = server.finish();
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn without_a_scan_a_delete_never_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, bridge, root) = a_due_delete(dir.path(), "back.txt", ItemKind::File);
+    std::fs::write(root.join("back.txt"), b"hello").unwrap();
+    the_delete_goes(&bridge, &root).await;
+    let _ = server.finish();
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_folder_that_is_back_waits_as_well() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, bridge, root) = a_due_delete(dir.path(), "back", ItemKind::Folder);
+    std::fs::create_dir(root.join("back")).unwrap();
+    bridge.trash_hold.scans_run(true);
+    the_delete_waits(&server, &bridge, &root).await;
+    let _ = server.finish();
+}
