@@ -116,6 +116,11 @@ impl ApiClient {
         forget_rate_pause(base_url, token);
     }
 
+    /// Returns once no 429 pause of this client's account is running.
+    pub(crate) async fn pause_is_over(&self) {
+        self.rate_pause.wait().await;
+    }
+
     /// The whole seconds a 429 asked this client to wait (the larger of its `Retry-After` header and its body's
     /// `retry_after`), when `error` is one. A policy refusal always names its wait this way, unless it is a ban
     /// without one.

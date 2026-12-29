@@ -691,7 +691,10 @@ pub(crate) fn read(db: &StateDb, now: i64) -> Result<Snapshot, String> {
             // Without its id: Show in Beebeeb goes to Trash by it.
             LocalActivityKind::MovedToTrash => (None, What::MovedToTrash { place }),
             LocalActivityKind::Restored => (event.file_id, What::PutBack { place }),
-            LocalActivityKind::TakenHome => (event.file_id, What::TakenHome),
+            LocalActivityKind::TakenHome => (
+                event.file_id.map(|id| id_now(db, id, event.rel_path.as_deref())),
+                What::TakenHome,
+            ),
             // No line in the board's history yet: left out, never drawn as something else.
             LocalActivityKind::KeptLocalCopy => continue,
         };
@@ -728,6 +731,17 @@ pub(crate) fn read(db: &StateDb, now: i64) -> Result<Snapshot, String> {
         kept_files,
         ..Snapshot::default()
     })
+}
+
+/// The id an item has now that had the id `id` at `path` before it was sent.
+fn id_now(db: &StateDb, id: String, path: Option<&str>) -> String {
+    if !matches!(db.get_file(&id), Ok(None)) {
+        return id;
+    }
+    if let Ok(Some(landed)) = db.resolve_alias(&id) {
+        return landed;
+    }
+    path.and_then(|path| db.get_file_by_path(path).ok().flatten()).map_or(id, |row| row.file_id)
 }
 
 /// Task 2530: the engine's ways out for a problem row, in the window's words for them.

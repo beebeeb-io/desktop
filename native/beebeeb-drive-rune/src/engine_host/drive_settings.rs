@@ -1378,6 +1378,8 @@ fn run<E: DriveEngine>(
             // Nobody's press: nothing about them is refused in words.
             | Ask::StartNote
             | Ask::StartTold
+            // A press for this computer, not for an account: it counts also when a lock came right after it.
+            | Ask::StartOn
     );
     if !reads && !still_for(engine, &account) {
         // The account that asked has left, or the vault is locked: nothing is changed for whoever is here now.
@@ -1770,7 +1772,12 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         }) = self.inbox.try_recv()
         {
             if generation != self.generation {
-                // Asked before the gate or the account changed: dropped, never drawn.
+                // Asked before the gate or the account changed: dropped, never drawn. Only that opening at login was not
+                // changed is kept: it is of this computer, and `start_note` hides it while the vault is locked.
+                if matches!(answer, Answer::StartNote(Some(OPEN_AT_LOGIN_FAILED))) {
+                    self.start_note = StartNote::Known(Some(OPEN_AT_LOGIN_FAILED));
+                    changed = true;
+                }
                 continue;
             }
             if matches!(answer, Answer::Done) {

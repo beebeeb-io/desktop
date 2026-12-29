@@ -30,8 +30,9 @@ pub(crate) async fn send_picture(
     if !goes_again(&error) {
         return Err(error);
     }
-    // After a 429 the client's own pause holds the second send back as well.
     tokio::time::sleep(AGAIN_AFTER).await;
+    // After a 429 the client's own pause comes first: the question is asked right before the send.
+    api.pause_is_over().await;
     if !still() {
         return Err(error);
     }
