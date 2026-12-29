@@ -277,6 +277,8 @@ pub fn on_unlocked(s: &mut State, tx: &mut Tx) {
     if pending.is_empty() {
         return;
     }
+    // One whose file is not here any more is offered nowhere: it becomes a file.
+    viewers::office_over::drafts_go_home(s, pending.iter().map(|(id, _)| id.clone()).collect());
     let count = pending.len();
     if let Some(ui) = viewers::ui(s) {
         let open = (count == 1 && pending[0].0 == ui.file.id).then(|| ui.file.name.clone());

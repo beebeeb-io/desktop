@@ -130,6 +130,8 @@ pub mod trash_purge_api;
 pub mod versions_api;
 // An open file for the native viewer: its facts, and its content decrypted in memory.
 pub mod viewer_api;
+// What was typed in a file that is not here any more becomes a new file.
+pub mod drafts_home;
 pub mod office_edit_api;
 pub mod office_recovery;
 pub mod office_scratch;

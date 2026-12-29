@@ -982,6 +982,8 @@ pub trait ViewerSource {
     fn recovery_pending(&self) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// The kept editings of `ids` whose file is not here any more become files of the account, by a worker. Default: nothing.
+    fn drafts_go_home(&self, _ids: Vec<String>) {}
     /// How long until this source next reads whether a newer version arrived (DW-1519), while it reads one: the
     /// window asks to be woken then, so the banner comes without a press. `None`: it does not read.
     fn next_check(&self) -> Option<std::time::Duration> {

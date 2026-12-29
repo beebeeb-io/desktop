@@ -107,6 +107,30 @@ fn memory() -> MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// When this run of the app last read the list of shares and what is in each of them.
+static SHARES_READ: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Every share was read to its end now: a file of a share that has no row here is not in it.
+pub(super) fn note_shares_read() {
+    shares_were_read_at(Instant::now());
+}
+
+fn shares_were_read_at(at: Instant) {
+    let mut read = SHARES_READ.lock().unwrap_or_else(PoisonError::into_inner);
+    *read = (*read).max(Some(at));
+}
+
+/// Whether every share was read to its end at `since` or later.
+pub(crate) fn shares_read_since(since: Instant) -> bool {
+    SHARES_READ.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|read| read >= since)
+}
+
+/// [`note_shares_read`] at a moment of a test's own; it is of the whole process, and only ever moves on.
+#[cfg(test)]
+pub(crate) fn set_shares_read_for_test(at: Instant) {
+    shares_were_read_at(at);
+}
+
 /// The own file the last change of `file_id` became in this run of the app.
 pub(crate) fn went_home(file_id: &str) -> Option<String> {
     let memory = memory();

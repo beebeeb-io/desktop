@@ -15,8 +15,9 @@
 //! being typed in); a look, a delete and what a lock seals are on the caller's. Must not: log a name, a path or a byte.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use beebeeb_engine::app::drafts_home::DraftsHome;
 use beebeeb_engine::app::office_recovery::{
     RecoveryEntry, RecoveryRefused, split_after, split_content_id, stamp_draft, text_of,
 };
@@ -518,6 +519,25 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             .unwrap_or_default()
     }
 
+    /// The kept editings of `ids` whose file is not here any more become files, on a worker: it waits until the account's
+    /// lists were read since now, and ends with this session.
+    pub(in crate::engine_host::viewer) fn office_drafts_go_home(&self, ids: Vec<String>) {
+        let (engine, session, since) = (self.engine.clone(), self.engine.session_turn(), Instant::now());
+        let started = std::thread::Builder::new().name("viewer-drafts-home".into()).spawn(move || {
+            let ask = || {
+                let at = chrono::Local::now().format("%H:%M").to_string();
+                (engine.session_turn() == session)
+                    .then(|| engine.drafts_go_home(session, &ids, since, &crate::engine_host::viewer::this_pc(), &at))
+            };
+            if until_home(ask, HOME_ASKED_EVERY) > 0 {
+                engine.wake();
+            }
+        });
+        if started.is_err() {
+            log("viewer: could not start the worker for kept drafts");
+        }
+    }
+
     /// Whether what is typed in `file_id` and not saved is sealed on this PC as it is now (asked while the app is
     /// locked: a quit then may go on). A text editor answers with its own draft, an Office editor with its worker.
     pub(in crate::engine_host::viewer) fn draft_is_safe(&self, file_id: &str) -> bool {
@@ -652,6 +672,26 @@ fn look_soon<T>(mut look: impl FnMut() -> Result<T, RecoveryRefused>) -> Option<
         }
     }
     None
+}
+
+/// How often, and how many times, the drafts without a file are asked about after an unlock. The next unlock asks again.
+const HOME_ASKED_EVERY: Duration = Duration::from_secs(10);
+const HOME_ASKED_AT_MOST: usize = 60;
+
+/// Ask at once and then every `pause`, until the drafts were looked at. `None`: the session is another one, and the asking
+/// ends. How many drafts became files.
+fn until_home(mut ask: impl FnMut() -> Option<DraftsHome>, pause: Duration) -> usize {
+    for asked in 0..HOME_ASKED_AT_MOST {
+        if asked > 0 {
+            std::thread::sleep(pause);
+        }
+        match ask() {
+            Some(DraftsHome::NotYet) => {}
+            Some(DraftsHome::Done(made)) => return made,
+            None => return 0,
+        }
+    }
+    0
 }
 
 /// A file with a blob, as the notice after unlock names it.

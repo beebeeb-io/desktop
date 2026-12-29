@@ -945,6 +945,13 @@ pub(crate) fn recovery_pending(s: &State) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// The kept editings of `ids` whose file is not here any more become files, by a worker of the window's source.
+pub(crate) fn drafts_go_home(s: &State, ids: Vec<String>) {
+    if let Some(source) = super::route_source(s) {
+        source.drafts_go_home(ids);
+    }
+}
+
 /// A `.kit-kbd` as wide as its letters. Keys: `<key>-box`, `<key>`.
 pub(super) fn kbd(key: &str, words: &str, t: &Theme) -> El {
     el().key(format!("{key}-box"))

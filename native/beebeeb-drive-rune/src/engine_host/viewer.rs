@@ -57,6 +57,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use beebeeb_engine::account::SessionGeneration;
+use beebeeb_engine::app::drafts_home::DraftsHome;
 use beebeeb_engine::app::photos_api::ThumbCut;
 use beebeeb_engine::app::viewer_api::{
     LocalCopy, OnThisPc, OpenFileError, OpenFileFacts, OpenedFile, StagedSave, picture_at_half,
@@ -399,6 +400,17 @@ pub trait ViewerEngine: Send + Sync + 'static {
         _file_id: &str,
     ) -> Result<(), beebeeb_engine::app::office_recovery::RecoveryRefused> {
         Ok(())
+    }
+    /// [`Engine::drafts_go_home`]. A worker's. Default: nothing to do.
+    fn drafts_go_home(
+        &self,
+        _session: SessionGeneration,
+        _ids: &[String],
+        _since: std::time::Instant,
+        _device: &str,
+        _hhmm: &str,
+    ) -> DraftsHome {
+        DraftsHome::Done(0)
     }
     /// [`Engine::save_text_copy_for`], for the opening `opening` that answers. A worker's.
     fn save_copy(
@@ -1024,6 +1036,17 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         file_id: &str,
     ) -> Result<(), beebeeb_engine::app::office_recovery::RecoveryRefused> {
         self.engine.follow_landed_snapshot_for(session, file_id)
+    }
+
+    fn drafts_go_home(
+        &self,
+        session: SessionGeneration,
+        ids: &[String],
+        since: std::time::Instant,
+        device: &str,
+        hhmm: &str,
+    ) -> DraftsHome {
+        self.engine.drafts_go_home(session, ids, since, device, hhmm)
     }
 }
 
@@ -2262,6 +2285,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
     fn recovery_pending(&self) -> Vec<(String, String)> {
         let pending = self.office_recovery_pending();
         pending.into_iter().map(|kept| (kept.file_id, kept.at)).collect()
+    }
+
+    fn drafts_go_home(&self, ids: Vec<String>) {
+        self.office_drafts_go_home(ids);
     }
 
     fn save_document(&mut self, file_id: &str, base: u32) -> SaveOutcome {

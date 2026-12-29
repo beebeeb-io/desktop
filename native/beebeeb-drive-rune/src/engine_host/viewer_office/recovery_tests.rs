@@ -486,3 +486,24 @@ fn the_zooms_fit_counts_the_banners_room_only_while_a_banner_shows() {
     ui.office.edit = None;
     assert_eq!(words::room(&ui), 0.0, "no editor, no banner");
 }
+
+/// The drafts without a file are asked about until they were looked at, never for another session, and not for ever.
+#[test]
+fn the_drafts_are_asked_about_until_they_were_looked_at() {
+    let asks = |answer: &dyn Fn(usize) -> Option<DraftsHome>| {
+        let mut asked = 0;
+        let made = until_home(
+            || {
+                asked += 1;
+                answer(asked)
+            },
+            Duration::ZERO,
+        );
+        (asked, made)
+    };
+    let third = |asked: usize| Some(if asked < 3 { DraftsHome::NotYet } else { DraftsHome::Done(2) });
+    assert_eq!(asks(&third), (3, 2));
+    assert_eq!(asks(&|_| Some(DraftsHome::Done(0))), (1, 0), "at once");
+    assert_eq!(asks(&|asked| (asked < 2).then_some(DraftsHome::NotYet)), (2, 0), "another session");
+    assert_eq!(asks(&|_| Some(DraftsHome::NotYet)), (60, 0), "the lists never came");
+}

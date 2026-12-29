@@ -6,7 +6,8 @@
 //! - The engine calls core: every blob is sealed by `beebeeb_core::local_seal` under the account's key, bound to the
 //!   file id (a blob of another account or another file id does not open). No crypto is written here.
 //! - A blob's file name is a hash of the account's local id and the file id: it says nothing about the file. The
-//!   file ids themselves are kept in one more sealed record (`index`), because the blob does not store its own id.
+//!   file ids themselves are kept in one more sealed record (`index`), because the blob does not store its own id. The
+//!   name of the file is sealed with its draft ([`stamp_name`]): with the file's row the name is gone (`drafts_home.rs`).
 //! - A write goes to `<name>.new`, is synced, then renamed over `<name>`: the previous blob stays readable until
 //!   the new one is complete. The index is written before the blob, so a crash leaves at worst an index line without
 //!   a blob (skipped when listing), never a blob nobody can find from a first write that did land.
@@ -105,10 +106,11 @@ pub fn text_of(plain: &[u8]) -> Option<&str> {
 
 /// The kind a snapshot records (1 docx, 2 xlsx, 3 pptx), by the part names in the package's directory (the end of
 /// the file). Core knows these three alone: a text is recorded as 1, and its mark says what it is.
-fn kind_of(package: &[u8]) -> Option<u8> {
-    if text_of(package).is_some() {
+pub(super) fn kind_of(plain: &[u8]) -> Option<u8> {
+    if text_of(plain).is_some() {
         return Some(1);
     }
+    let package = split_content_id(plain).1;
     let tail = &package[package.len().saturating_sub(8 * 1024 * 1024)..];
     let has = |needle: &[u8]| tail.windows(needle.len()).any(|w| w == needle);
     if has(b"word/document.xml") {
@@ -119,6 +121,48 @@ fn kind_of(package: &[u8]) -> Option<u8> {
         Some(3)
     } else {
         None
+    }
+}
+
+/// Marks a blob's plaintext that starts with the name of its file, before every other mark: one byte (1: the file is in
+/// something shared with this account), two bytes of length (big endian), then the name in UTF-8. A blob written before this
+/// field never carries it.
+const NAME_MARK: &[u8; 8] = b"BBRC-NAM";
+/// A longer name is left out.
+const MOST_OF_A_NAME: usize = 1024;
+
+/// The file a draft was typed in, as the draft names it.
+pub(crate) struct DraftOf<'a> {
+    pub name: &'a str,
+    pub shared: bool,
+}
+
+/// `plain` with the name of its file in front of it; as it is when the name is empty or too long.
+fn stamp_name(name: &str, shared: bool, plain: &[u8]) -> Zeroizing<Vec<u8>> {
+    let len = u16::try_from(name.len()).ok().filter(|len| (1..=MOST_OF_A_NAME).contains(&usize::from(*len)));
+    let mut out = Zeroizing::new(Vec::with_capacity(NAME_MARK.len() + 3 + name.len() + plain.len()));
+    if let Some(len) = len {
+        out.extend_from_slice(NAME_MARK);
+        out.push(u8::from(shared));
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+    }
+    out.extend_from_slice(plain);
+    out
+}
+
+/// A blob's plaintext split into the file it names (`None`: it names none, or its mark is not whole) and the rest.
+pub(crate) fn split_name(plain: &[u8]) -> (Option<DraftOf<'_>>, &[u8]) {
+    let marked = || {
+        let (shared, rest) = plain.strip_prefix(NAME_MARK.as_slice())?.split_first()?;
+        let (len, rest) = rest.split_first_chunk::<2>()?;
+        let len = usize::from(u16::from_be_bytes(*len));
+        let (name, rest) = rest.split_at_checked(len).filter(|(name, _)| !name.is_empty())?;
+        Some((DraftOf { name: std::str::from_utf8(name).ok()?, shared: *shared == 1 }, rest))
+    };
+    match marked() {
+        Some((of, rest)) => (Some(of), rest),
+        None => (None, plain),
     }
 }
 
@@ -155,8 +199,9 @@ pub fn stamp_draft(after: Option<&str>, content: Option<u64>, package: &[u8]) ->
 }
 
 /// A blob's plaintext split into the write it was typed after (`None`: it names none, or its mark is not whole) and the
-/// rest.
+/// rest, both without the name of its file.
 pub fn split_after(plain: &[u8]) -> (Option<&str>, &[u8]) {
+    let plain = split_name(plain).1;
     let marked = || {
         let (len, rest) = plain.strip_prefix(AFTER_MARK.as_slice())?.split_first()?;
         let (write, rest) = rest.split_at_checked(usize::from(*len)).filter(|(write, _)| !write.is_empty())?;
@@ -334,10 +379,13 @@ impl<'a> Store<'a> {
         let sealed = fs::read(&blob).map_err(|_| RecoveryRefused::NotFound)?;
         let (meta, plain) =
             open_recovery_snapshot(self.master, file_id, &sealed).map_err(|_| RecoveryRefused::NotFound)?;
-        let (after, rest) = split_after(&plain);
+        let (of, unnamed) = split_name(&plain);
+        let (after, rest) = split_after(unnamed);
         if after != Some(write) {
             return Ok(false);
         }
+        let named = of.map(|of| stamp_name(of.name, of.shared, rest));
+        let rest = named.as_ref().map_or(rest, |named| named.as_slice());
         let meta = SnapshotMeta { base_version: version, saved_at: meta.saved_at, kind: meta.kind };
         let sealed = seal_recovery_snapshot(self.master, file_id, &meta, rest).map_err(|_| RecoveryRefused::Failed)?;
         replace_file(&blob, &sealed, || true).map_err(|_| RecoveryRefused::Failed)?;
@@ -445,7 +493,8 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// WRITES (the disk): the working copy `bytes` of the document `file_id`, edited from version `base`, as this
-    /// document's one blob (the previous blob stays until this one is complete).
+    /// document's one blob (the previous blob stays until this one is complete). The file's name is sealed with it: the one
+    /// its row has, else the one the previous blob has.
     pub fn put_office_snapshot_for(
         &self,
         session: SessionGeneration,
@@ -453,7 +502,33 @@ impl<C: CredentialStores> Engine<C> {
         base: i64,
         bytes: &Zeroizing<Vec<u8>>,
     ) -> Result<(), RecoveryRefused> {
-        self.recovery_store_as(session, true, |s| s.put(file_id, base, bytes))
+        let row = self.name_of_draft(session, file_id);
+        self.recovery_store_as(session, true, |s| {
+            let before = if row.is_none() { s.take(file_id).ok() } else { None };
+            let of = match &row {
+                Some((name, shared)) => Some(DraftOf { name, shared: *shared }),
+                None => before.as_ref().and_then(|plain| split_name(plain).0),
+            };
+            let named = of.map(|of| stamp_name(of.name, of.shared, bytes));
+            // The name never makes a document too large to be kept.
+            match named.filter(|named| named.len() <= MAX_SNAPSHOT_BYTES) {
+                Some(named) => s.put(file_id, base, &named),
+                None => s.put(file_id, base, bytes),
+            }
+        })
+    }
+
+    /// The name of `file_id` and whether it is in something shared with this account, by its row. `None`: it has none, or
+    /// it can not be asked now (a lock of the screen is closing the local state).
+    fn name_of_draft(&self, session: SessionGeneration, file_id: &str) -> Option<(String, bool)> {
+        let state = self.local_state().ok().filter(|state| state.session() == session)?;
+        let read = state.with(|db| {
+            let row = db.get_file(file_id).ok()??;
+            let shared = db.get_file_contract_state(file_id).ok()?.is_some_and(|contract| contract.is_shared());
+            let name = row.path.trim_matches('/').rsplit('/').next().unwrap_or_default().to_string();
+            Some((name, shared))
+        });
+        read.ok()?.filter(|(name, _)| !name.is_empty())
     }
 
     /// The documents of this account that have a blob, those put aside at a switch of account included.
@@ -765,6 +840,53 @@ mod office_recovery_tests {
         }
         assert_eq!(split_after(b"BBRC-AFT\x00rest").0, None);
         assert_eq!(split_after(b"BBRC-AFT\x01\xffrest").0, None);
+    }
+
+    #[test]
+    fn a_draft_carries_the_name_of_its_file() {
+        let (name, long) = ("Plan \u{00E9}.docx", "n".repeat(MOST_OF_A_NAME + 1));
+        for inner in [Zeroizing::new(package(MARKER)), mark_text("typed")] {
+            for (after, content) in [(None, None), (Some("w1"), None), (None, Some(7)), (Some("w1"), Some(7))] {
+                let plain = stamp_draft(after, content, &inner);
+                for shared in [true, false] {
+                    let named = stamp_name(name, shared, &plain);
+                    let (of, rest) = split_name(&named);
+                    assert!(of.is_some_and(|of| of.name == name && of.shared == shared));
+                    assert_eq!(rest, plain.as_slice());
+                    assert_eq!(split_after(&named), split_after(&plain));
+                    assert_eq!(split_content_id(&named), (content, inner.as_slice()));
+                    assert_eq!(text_of(&named), text_of(&inner));
+                    assert_eq!(kind_of(&named), Some(1));
+                }
+                assert!(split_name(&plain).0.is_none(), "an older draft names none");
+                assert_eq!(split_name(&plain).1, plain.as_slice());
+                for left_out in ["", long.as_str()] {
+                    assert_eq!(stamp_name(left_out, true, &plain).as_slice(), plain.as_slice());
+                }
+            }
+        }
+        let whole = stamp_name(name, true, b"");
+        for cut in 0..whole.len() {
+            let (of, rest) = split_name(&whole[..cut]);
+            assert!(of.is_none() && rest == &whole[..cut], "cut short: no mark");
+        }
+        assert!(split_name(b"BBRC-NAM\x01\x00\x00rest").0.is_none(), "no name");
+        assert!(split_name(b"BBRC-NAM\x01\x00\x01\xffrest").0.is_none(), "no text");
+    }
+
+    #[test]
+    fn follow_keeps_the_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let k = key(1);
+        let s = Store::new(tmp.path(), "acct", &k);
+        let typed = stamp_draft(Some("w1"), Some(7), &package(MARKER));
+        s.put(F1, 4, &stamp_name("Plan.docx", true, &typed)).unwrap();
+        assert_eq!(s.follow(F1, "w1", 5), Ok(true));
+        let plain = s.take(F1).unwrap();
+        let (of, rest) = split_name(&plain);
+        assert!(of.is_some_and(|of| of.name == "Plan.docx" && of.shared));
+        assert_eq!(split_after(rest).0, None);
+        assert_eq!(split_content_id(&plain), (Some(7), package(MARKER).as_slice()));
     }
 
     #[test]
