@@ -321,6 +321,7 @@ fn what_changed_a_moment_ago_waits() {
     run(bridge.look_for_own_shared_folders(NOW));
     assert_eq!(comparisons(&seen), 1);
     assert!(bridge.db().owed_share_keys_to_ask(ROOT).unwrap().is_empty());
+    assert!(!bridge.take_noted_for_members());
 
     // The next look is not there yet; the one after what came in has settled compares again.
     run(bridge.look_for_own_shared_folders(NOW + 300));
@@ -330,6 +331,9 @@ fn what_changed_a_moment_ago_waits() {
     let noted = bridge.db().owed_share_keys_to_ask(ROOT).unwrap();
     assert_eq!(noted.len(), 1);
     assert_eq!(noted[0].item, ADDED);
+    // The windows are told once.
+    assert!(bridge.take_noted_for_members());
+    assert!(!bridge.take_noted_for_members());
     // Everything was compared: the folder has its hour again.
     run(bridge.look_for_own_shared_folders(NOW + 2 * LOOK_EVERY + 2));
     assert_eq!(comparisons(&seen), 2);

@@ -1293,6 +1293,8 @@ async fn run(
                             || !tick.conflicts.is_empty()
                             || tick.rebuilt_agreed > 0
                             || shared_roots_changed;
+                        // Something in a folder the account shares is asked about now.
+                        tick_changed |= bridge.take_noted_for_members();
                         #[cfg(target_os = "windows")]
                         {
                             tick_changed |= followed > 0;
