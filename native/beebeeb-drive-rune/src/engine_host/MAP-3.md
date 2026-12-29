@@ -32,6 +32,8 @@ Modules 68–102, sorted by path.
 | `hello.rs` | The Windows Hello prompt as the lock binding asks for it: one seam, so the source that opens the screen lock (`signin::EngineSignInSource::b | HelloResult (5) |
 | `item_preview.rs` | An item's read-only Preview on the real engine ([`EngineItemPreview`], the `ItemPreviewSource` of the running app): the panel over Trash and | — |
 | `item_preview_tests.rs` | An item's read-only Preview on the engine seam (`Readers`, behind `EngineItemPreview`): the two doors. | — |
+| `kept_folders.rs` | The folders with files of the signed-in account that were not sent, for Settings on a Mac (`frames/settings/kept_here.rs`): read from the en | — |
+| `kept_folders_tests.rs` | The lines of the kept folders on a Mac: what is read, shown and dismissed, and for which session (a double records the asks). | — |
 | `launch.rs` | Every process the app starts is started under ONE lock (#460 review F11). | — |
 | `launch_tests.rs` | Every process the app starts holds the launch lock (`launch.rs`, #460 F11): a scan of the crate's own code for a start outside [`launch::spa | — |
 | `launcher.rs` | The starts the window asks for outside Files: the tray's and the menu's Open in File Explorer, a page opened in the browser, the viewer's Op | — |
@@ -39,5 +41,3 @@ Modules 68–102, sorted by path.
 | `lock_log.rs` | The lock's lines in the app's log, for the real-app lane (`scripts/realtest`, which keeps the app's stderr and its file log): what the app l | — |
 | `macos_downloaded.rs` | dm-65: what Beebeeb holds on a Mac, from the File Provider itself. | — |
 | `media.rs` | The player's bytes from the engine. | ImageRefusal (4) |
-| `media_tests.rs` | Slice M7: `EngineViewerSource` playing, against an engine of the test's own (`World`), a real `PlayerHandle` and a helper that is a fake (`F | — |
-| `mod.rs` | The bridge between the engine crate and the native shell's trait system. | EngineSignInSource (13), EngineGlobalSource (2), EngineTraySource (5) |

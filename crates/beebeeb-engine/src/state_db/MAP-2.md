@@ -6,6 +6,7 @@ Modules 41–82, sorted by path.
 
 | Module | Purpose | Public API |
 |---|---|---|
+| `only_here.rs` | What the account's list does not name, or names in an older version, after the account's data was put back from a copy: nobody deleted it. | — |
 | `ops.rs` | The operation queue: enqueue, claim, attempts, pauses, upload resume and aliases (split out of `state_db.rs`). | — |
 | `over_placeholder.rs` | W4: the version a plain file is based on that was put over an online-only file never opened on this PC. | — |
 | `parent_trashed.rs` | 0.9.3: the queued changes whose folder is in the Trash, read from the queue (never from `files`: an account can hold hundreds of thousands o | — |
@@ -27,6 +28,7 @@ Modules 41–82, sorted by path.
 | `send_trouble.rs` | Why a file that has something to send is not sent, for the mark it has in Finder. | — |
 | `server_created.rs` | fa2-photos: the server's `created_at` of a row, kept in `files.server_created_at` (Unix seconds). | — |
 | `settling.rs` | A file an app is still writing (a browser's `.crdownload`, an app's `.tmp`) comes as one save after another, and each save is the whole file. | — |
+| `share_home.rs` | What stays here of a share that ended goes to the account's own top level (`engine_bridge::share_home` decides and orders it). | — |
 | `share_keys.rs` | The items whose key still has to be stored for the members of a shared folder (`owner_keys/publish.rs`), and the ones the person answered "N | — |
 | `share_marks.rs` | v2 B05e: the local "compared" marks for share safety numbers. | — |
 | `share_places.rs` | 0.9.7: two folders others shared with this person whose rows have one place in the container ([`crate::shared_container`]). | — |
@@ -46,5 +48,3 @@ Modules 41–82, sorted by path.
 | `types.rs` | `types` items split out of `state_db.rs`. | — |
 | `types_surface.rs` | `types` items a surface reads (queue summary, selective-sync row, bandwidth point), split out of `types.rs` for the file-size ratchet. | — |
 | `unfinished_copies.rs` | The staged copies whose accept never committed, or whose change left the queue without releasing them: a journal row with `completed = 0` th | — |
-| `unsent.rs` | Task 2409: the changes on this computer that are not sent yet, one row each: the list behind the "Not sent" count. | — |
-| `unsent_before_delete.rs` | 0.9.4: a folder that is deleted for good (the Trash was emptied, or its time ran out) can still hold files whose upload waits here. | — |
