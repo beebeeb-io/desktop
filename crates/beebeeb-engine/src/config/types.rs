@@ -378,6 +378,11 @@ pub struct DesktopConfig {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub kept_copies_of: std::collections::BTreeMap<String, Vec<String>>,
 
+    /// The copies "Keep the other" of 0.8 kept on a Mac, each by its full path, oldest first. Nobody can say whose they
+    /// are: shown by the folder they are in until it is dismissed (config/kept_unsent.rs). Never logged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_conflict_copies: Vec<String>,
+
     // ── Spec 2026-10-06 (macOS Finder setup reconciler) §9 ────────────
     //
     // Truth about Finder comes from macOS on every check. These two keys are only memory: the
@@ -554,6 +559,7 @@ impl Default for DesktopConfig {
             kept_unsent_of: std::collections::BTreeMap::new(),
             kept_unsent_unfinished: Vec::new(),
             kept_copies_of: std::collections::BTreeMap::new(),
+            kept_conflict_copies: Vec::new(),
             finder_signed_out_by_choice: false,
             finder_removal_owed: false,
             finder_turned_off: false,

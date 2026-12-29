@@ -47,12 +47,17 @@ impl DesktopConfig {
             .chain(copies.into_iter().flatten().rev().take(SHOWN_AT_ONCE))
             .map(|folder| (folder.clone(), true))
             .chain(unowned.map(|folder| (folder.clone(), false)))
+            .chain(self.folders_of_older_copies().into_iter().take(SHOWN_AT_ONCE).map(|folder| (folder, false)))
             .collect()
     }
 
     /// `owner` dismissed the line of `folder`; whether the settings changed. Only a folder it is shown. Does not persist.
     pub(crate) fn forget_kept_unsent(&mut self, owner: &Identity, folder: &str) -> bool {
-        if !self.kept_unsent_for(owner).iter().any(|(shown, _)| shown == folder) {
+        let a_copy = owner_tag(owner)
+            .and_then(|tag| self.kept_copies_of.get(&tag))
+            .is_some_and(|copies| copies.iter().any(|copy| copy == folder))
+            || self.folders_of_older_copies().iter().any(|older| older == folder);
+        if !a_copy && !self.kept_unsent_for(owner).iter().any(|(shown, _)| shown == folder) {
             return false;
         }
         if let Some(tag) = owner_tag(owner) {
@@ -67,8 +72,40 @@ impl DesktopConfig {
             }
         }
         self.kept_unsent_folder.take_if(|newest| newest == folder);
+        self.kept_conflict_copies.retain(|copy| event_folder_of(copy).as_deref() != Some(folder));
         true
     }
+
+    /// A folder with what "Keep the other" kept that is `there` no more takes none of the places of the ones that are
+    /// shown. For one read: does not persist.
+    pub(crate) fn leave_out_gone_copies(&mut self, there: impl Fn(&str) -> bool) {
+        self.kept_copies_of.values_mut().for_each(|folders| folders.retain(|folder| there(folder)));
+        self.kept_conflict_copies.retain(|copy| event_folder_of(copy).is_some_and(|folder| there(&folder)));
+    }
+
+    /// The folders of `kept_conflict_copies`, the newest first.
+    fn folders_of_older_copies(&self) -> Vec<String> {
+        let mut folders: Vec<String> = Vec::new();
+        for folder in self.kept_conflict_copies.iter().rev().filter_map(|copy| event_folder_of(copy)) {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        folders
+    }
+}
+
+/// The folder right under "Changes not sent" that `copy` is in.
+fn event_folder_of(copy: &str) -> Option<String> {
+    std::path::Path::new(copy)
+        .ancestors()
+        .filter(|at| {
+            at.parent()
+                .and_then(std::path::Path::file_name)
+                .is_some_and(|name| name == crate::sign_out::kept_names::KEPT_FOLDER_NAME)
+        })
+        .last()
+        .map(|at| at.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -98,6 +135,21 @@ mod tests {
         assert!(config.note_kept_copy(&anna(), "a1".into()), "listed already");
         assert_eq!(shown(&config, &anna()), ["a2", "a1"], "the newest first, each once");
         assert_eq!(shown(&config, &ben()), ["b1"]);
+    }
+
+    /// What 0.8 kept on a Mac is listed by its folder, as nobody's, until it is dismissed.
+    #[test]
+    fn a_copy_of_an_older_version_is_listed_by_its_folder() {
+        let older = |rest: &str| format!("/data/Changes not sent/{rest}");
+        let mut config = DesktopConfig {
+            kept_conflict_copies: vec![older("one/Plans/a.txt"), older("two/b.txt"), older("two/c.txt")],
+            ..DesktopConfig::default()
+        };
+        assert_eq!(config.kept_unsent_for(&anna()), [(older("two"), false), (older("one"), false)]);
+        assert!(config.forget_kept_unsent(&anna(), &older("two")));
+        assert_eq!(config.kept_conflict_copies, [older("one/Plans/a.txt")]);
+        config.leave_out_gone_copies(|_| false);
+        assert!(config.kept_unsent_for(&anna()).is_empty());
     }
 
     #[test]

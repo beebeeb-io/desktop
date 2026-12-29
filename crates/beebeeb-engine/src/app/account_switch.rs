@@ -838,7 +838,10 @@ impl<C: CredentialStores> Engine<C> {
             return Vec::new();
         };
         let mut folders = DesktopConfig::load_for(self.identity)
-            .map(|config| config.kept_unsent_for(&owner))
+            .map(|mut config| {
+                config.leave_out_gone_copies(|folder| Path::new(folder).is_dir());
+                config.kept_unsent_for(&owner)
+            })
             .unwrap_or_default();
         if folders.iter().any(|(_, own)| !own) {
             let alone = self.parked_ids().iter().all(|id| owner.user_id.as_deref() == Some(id.as_str()))

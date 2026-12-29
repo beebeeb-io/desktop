@@ -162,7 +162,7 @@ flowchart TD
 
 ### 10. 0.8.x data on a Mac at the in-place upgrade
 A Mac on 0.8.x may hold all four keys in `desktop.toml`: `kept_unsynced_folder`, `kept_unsent_folder`,
-`kept_unsent_unfinished`, `kept_conflict_copies`. The engine's settings type reads the first three
+`kept_unsent_unfinished`, `kept_conflict_copies`. The engine's settings type reads every one of them
 (`crates/beebeeb-engine/src/config/types.rs`, the `kept_*` fields). The native macOS app must show each non-empty
 one in Settings › Sync and let the person dismiss it (forget, never delete); where a row offers "Show in Finder", it
 reveals only that row's saved folder or listed copy. Rules 7–9.
