@@ -212,7 +212,12 @@ async fn task_2190_fu2_keep_both_queues_the_macs_bytes_as_a_new_file_with_a_uniq
     let done = bridge
         .resolve_parked(&op_id, ParkedChoice::Both, Some(2), &mut keep, "Mac", "10.00")
         .unwrap();
-    let ParkedResolution::KeptBoth { file_id: new_id, name } = done else {
+    let ParkedResolution::KeptBoth {
+        file_id: new_id,
+        name,
+        beside: true,
+    } = done
+    else {
         panic!("not both: {done:?}")
     };
     assert_eq!(name, "notes (Mac, 10.00).txt");
@@ -425,6 +430,7 @@ async fn task_2190_fu2_keep_both_on_a_moved_write_queues_nothing() {
                 ParkedResolution::KeptBoth {
                     file_id: file_id.clone(),
                     name: "notes (Mac, 10.00).txt".to_string(),
+                    beside: true,
                 }
             }
             other => other,
@@ -502,7 +508,7 @@ async fn task_2190_fu2_dropping_a_parked_write_releases_its_copy_in_the_same_tra
         Some(false),
         "precondition: the parked write's copy is unfinished"
     );
-    assert_eq!(bridge.db.drop_parked(&op_id, 2).unwrap(), Some(Some(staged.clone())));
+    assert_eq!(bridge.db.drop_parked(&op_id, 2).unwrap(), Some(vec![staged.clone()]));
     assert_eq!(journal(&bridge), Some(true), "released in the drop's transaction");
     assert!(Path::new(&staged).exists(), "the unlink comes after the commit");
 }

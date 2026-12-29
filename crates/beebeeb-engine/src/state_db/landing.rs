@@ -173,17 +173,18 @@ impl StateDb {
         Ok(Some(version))
     }
     /// Task 2190 (plan §3.2, "Keep the other"): in one transaction, if the op is still decidable at
-    /// `shown`, [`retire_parked_conn`]: the op goes, the system reads the server's version, and the
-    /// staged copy is released in the journal. Returns that copy for the caller to unlink after the
-    /// commit; the caller has already kept the bytes (D1). `None`: not decidable, nothing changed.
+    /// `shown`, [`retire_with_its_chain_conn`]: the op goes with the earlier ones it names, the system reads the
+    /// server's version, and their staged copies are released in the journal. Returns those copies, that of `op_id`
+    /// first, for the caller to unlink after the commit; the caller has already kept the bytes (D1). `None`: not
+    /// decidable, nothing changed.
     /// Task 2530: decidable is the stale base or Keep the other's own classes ([`settleable_at_conn`]).
-    pub fn drop_parked(&self, op_id: &str, shown: i64) -> Result<Option<Option<String>>> {
+    pub fn drop_parked(&self, op_id: &str, shown: i64) -> Result<Option<Vec<String>>> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !settleable_at_conn(&tx, op_id, shown, ParkedSettle::KeepOther)? {
             return Ok(None);
         }
-        let released = retire_parked_conn(&tx, op_id)?;
+        let released = retire_with_its_chain_conn(&tx, op_id, false)?;
         tx.commit()?;
         Ok(Some(released))
     }
@@ -430,8 +431,15 @@ impl StateDb {
         if parked {
             settle_status_after_park_conn(&tx, accept.file_id)?;
         }
+        // The earlier changes the retired one names go with it: their copies are for the caller to unlink too.
+        let mut earlier: Vec<String> = Vec::new();
         let released = match accept.retire_parked {
-            Some(retire) => Some(retire_parked_conn(&tx, retire.op_id)?),
+            Some(retire) => {
+                let mut copies = retire_with_its_chain_conn(&tx, retire.op_id, retire.row_goes)?.into_iter();
+                let first = copies.next();
+                earlier.extend(copies);
+                Some(first)
+            }
             None => None,
         };
         if !replaced.is_empty() && matches!(accept.kind, FinderAcceptKind::Create { .. }) {
@@ -439,6 +447,7 @@ impl StateDb {
             // and the pull passed over the version that refused it.
             Self::request_resnapshot_conn(&tx)?;
         }
+        replaced.extend(earlier);
         tx.commit()?;
         let token = WriteToken { base: b, write_id }.render();
         if let Some(released) = released {

@@ -1004,7 +1004,7 @@ pub struct FinderAccept<'a> {
     pub now: i64,
     /// Task 2190 ("Keep both", review-169 #3): a create that takes a parked write's place. In the
     /// same transaction, the parked op is checked (decidable, its file still at the version shown)
-    /// and retired ([`retire_parked_conn`]); if it is not decidable, nothing is written (`Moved`).
+    /// and retired with the earlier ones it names ([`retire_with_its_chain_conn`]); if it is not decidable, nothing is written (`Moved`).
     pub retire_parked: Option<RetireParked<'a>>,
 }
 
@@ -1013,6 +1013,8 @@ pub struct FinderAccept<'a> {
 pub struct RetireParked<'a> {
     pub op_id: &'a str,
     pub shown_version: i64,
+    /// The row of its file goes right after this: what the sync folder has of the change needs no copy.
+    pub row_goes: bool,
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]

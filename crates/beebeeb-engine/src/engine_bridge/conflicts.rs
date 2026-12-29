@@ -382,12 +382,13 @@ impl EngineBridge {
     ///   If it fails, nothing changed. Then the op goes and the system reads the server's version.
     ///   The staged copy is released only after that commit.
     /// - `Both` (D4): the Mac's bytes are queued as a new file named [`keep_both_name`] beside the
-    ///   original, and the op is retired, in ONE transaction (review-169 #3): if it moved, nothing
+    ///   original (a change the server refused in a shared folder: at the account's own top level,
+    ///   [`place_of_a_copy`]), and the op is retired, in ONE transaction (review-169 #3): if it moved, nothing
     ///   is queued.
     ///
     /// Task 2530: `Remote` and `Both` also settle the parks This PC offers them for
-    /// ([`crate::state_db::ParkedSettle`]: `Remote` a `predecessor_lost` or `permission_denied` write, `Both` a
-    /// `predecessor_lost` one), with every other guard of the stale base; `Local` stays the stale base's only.
+    /// ([`crate::state_db::ParkedSettle`]: `Remote` and `Both` a `predecessor_lost` or `permission_denied`
+    /// write), with every other guard of the stale base; `Local` stays the stale base's only.
     pub fn resolve_parked(
         &self,
         op_id: &str,
@@ -451,22 +452,33 @@ impl EngineBridge {
                     .db
                     .get_file_contract_state(&file_id)?
                     .ok_or_else(|| anyhow::anyhow!("no contract for {file_id}"))?;
-                let (parent_rel, leaf) = match row.path.rsplit_once('/') {
-                    Some((parent, leaf)) => (Some(parent), leaf),
-                    None => (None, row.path.as_str()),
+                let leaf = row.path.trim_matches('/').rsplit('/').next().unwrap_or_default();
+                // A change that rests as refused has the word itself as its last error.
+                let refused = op.last_error.as_deref() == Some(ParkReason::PermissionDenied.as_str());
+                let place = place_of_a_copy(&self.db, &row, &contract, refused)?;
+                let beside = place != CopyPlace::Top;
+                let (parent_id, name, rel_path) = match place {
+                    CopyPlace::Beside { parent_id, parent_path } => {
+                        let taken = self.db.child_names_lowercase(parent_id.as_deref())?;
+                        let name = keep_both_name(leaf, device, hhmm, &taken);
+                        let rel_path = match parent_path {
+                            Some(parent) => format!("{parent}/{name}"),
+                            None => name.clone(),
+                        };
+                        (parent_id, name, rel_path)
+                    }
+                    CopyPlace::Top => {
+                        let name = home_name(leaf, device, hhmm, &self.db.names_at_the_top()?);
+                        (None, name.clone(), name)
+                    }
                 };
-                let taken = self.db.child_names_lowercase(contract.parent_id.as_deref())?;
-                let name = keep_both_name(leaf, device, hhmm, &taken);
                 let target = FinderWriteTarget {
                     file_id: None,
-                    parent_id: contract.parent_id.clone(),
+                    parent_id,
                     filename: name.clone(),
-                    rel_path: Some(match parent_rel {
-                        Some(parent) => format!("{parent}/{name}"),
-                        None => name.clone(),
-                    }),
+                    rel_path: Some(rel_path),
                     kind: FinderWriteItemKind::File,
-                    contents_path: Some(payload.clone()),
+                    contents_path: Some(super::share_home::source_of(&op, &payload)),
                     content_type: contract.content_type.clone(),
                     base_version_identifier: None,
                 };
@@ -475,10 +487,11 @@ impl EngineBridge {
                 let retire = crate::state_db::RetireParked {
                     op_id,
                     shown_version: shown,
+                    row_goes: false,
                 };
                 let Some((written, released)) = self.queue_file_provider_create_retiring(
                     target,
-                    Some(&std::fs::File::open(&payload)?),
+                    Some(&self.contents_of(&op, Path::new(&payload))?),
                     Some(retire),
                 )?
                 else {
@@ -487,7 +500,14 @@ impl EngineBridge {
                 match written.outcome {
                     FinderWriteOutcome::Queued {
                         file_id: Some(new_id), ..
-                    } => (ParkedResolution::KeptBoth { file_id: new_id, name }, released),
+                    } => (
+                        ParkedResolution::KeptBoth {
+                            file_id: new_id,
+                            name,
+                            beside,
+                        },
+                        released.into_iter().collect(),
+                    ),
                     other => {
                         return Err(anyhow::anyhow!("the copy could not be queued as a new file: {other:?}"));
                     }
@@ -495,10 +515,8 @@ impl EngineBridge {
             }
             ParkedChoice::Local => unreachable!("handled above"),
         };
-        // The staged copy was released in the decision's transaction; unlink it now (S6).
-        if let Some(released) = released {
-            crate::staged_payload::remove_or_log(&self.db, Path::new(&released));
-        }
+        // The staged copies were released in the decision's transaction; unlink them now (S6).
+        self.unlink_released(&released);
         Ok(done)
     }
 

@@ -391,13 +391,15 @@ pub(super) const QUEUE_PLACE_SQL: &str = "created_at, rowid";
 /// level takes at least two (`a/`), so no real file nests deeper. A chain that reaches the cap (a cycle in
 /// the rows) is not decidable. The review feed and every decision use this one predicate, so the feed
 /// never offers a choice the decision refuses.
+/// A download and a switch of Available offline are no change of the file.
 pub(super) const DECIDABLE_PARKED_SQL: &str = "this.kind = 'upload_version' AND this.write_id IS NOT NULL
     AND this.last_error_class = 'stale_base' AND this.attempts >= this.max_attempts
     AND this.claim_id IS NULL AND this.base_version IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM upload_resume AS resume
                     WHERE resume.op_id = this.op_id AND resume.completed_version IS NOT NULL)
     AND NOT EXISTS (SELECT 1 FROM operation_queue AS later
-                    WHERE later.file_id = this.file_id AND later.op_id != this.op_id AND later.rowid > this.rowid)
+                    WHERE later.file_id = this.file_id AND later.op_id != this.op_id AND later.rowid > this.rowid
+                      AND later.kind NOT IN ('hydrate_file', 'pin_tree'))
     AND EXISTS (SELECT 1 FROM files AS file
                 WHERE file.file_id = this.file_id AND file.current_version > this.base_version
                   AND file.status != 'trashing')

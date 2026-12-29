@@ -980,37 +980,205 @@ async fn a_file_of_an_ended_share_with_a_change_stays_on_the_pc() {
     drop(pc.server.finish());
 }
 
-/// A share ends while a change of a file in it, made in the app, waits: its bytes are in the staged copy only. It rests
-/// with a way out that keeps them, also after the next refresh and the next start.
+impl Pc {
+    /// A share with the files `ids`, `1.txt` and so on.
+    fn share_with(&self, ids: &[&str]) {
+        self.folder(FIRST, BUDGET, None, FIRST);
+        for (n, id) in ids.iter().enumerate() {
+            self.file(id, &format!("{BUDGET}/{}.txt", n + 1), FIRST, FIRST, FileStatus::Local);
+        }
+    }
+
+    /// The staged copy of the change `op_id`, with `words` in it.
+    fn staged(&self, op_id: &str, words: &str) -> PathBuf {
+        let copy = self.temp.path().join(format!("staged-{op_id}"));
+        std::fs::write(&copy, words).unwrap();
+        let path = copy.to_string_lossy().into_owned();
+        self.bridge.db.track_staged_payload(&path, Some("viewer-edit"), false).unwrap();
+        self.queue(op_id, &format!("file-of-{op_id}"));
+        let set = format!("UPDATE operation_queue SET payload_path = '{path}' WHERE op_id = '{op_id}'");
+        self.bridge.db.test_execute(&set).unwrap();
+        copy
+    }
+
+    /// An edit of `file_id` made in the sync folder.
+    fn edit(&self, op_id: &str, file_id: &str, words: &str) -> PathBuf {
+        let copy = self.staged(op_id, words);
+        let set = format!("UPDATE operation_queue SET file_id = '{file_id}' WHERE op_id = '{op_id}'");
+        self.bridge.db.test_execute(&set).unwrap();
+        copy
+    }
+
+    /// A save of `file_id` made in the app; its write id is `w-` and `op_id`. `after`: the write id it was made on.
+    fn save(&self, op_id: &str, file_id: &str, words: &str, after: Option<&str>) -> PathBuf {
+        let copy = self.edit(op_id, file_id, words);
+        let after = after.map_or("NULL".to_string(), |write_id| format!("'{write_id}'"));
+        let set = format!(
+            "UPDATE operation_queue SET write_id = 'w-{op_id}', write_origin = 'minted', base_version = 1,
+                                        after_write_id = {after} WHERE op_id = '{op_id}'"
+        );
+        self.bridge.db.test_execute(&set).unwrap();
+        copy
+    }
+
+    /// The own files that wait to be sent, by name, each with the words in its staged copy.
+    fn own_files(&self) -> BTreeMap<String, String> {
+        let mut own = BTreeMap::new();
+        for row in self.bridge.db.list_files().unwrap() {
+            let contract = self.bridge.db.get_file_contract_state(&row.file_id).unwrap().unwrap();
+            if contract.namespace != Namespace::MyFiles {
+                continue;
+            }
+            assert_eq!(contract.parent_id, None);
+            for op in self.bridge.db.list_operations_for_file(&row.file_id).unwrap() {
+                let words = std::fs::read_to_string(op.payload_path.unwrap()).unwrap();
+                assert!(own.insert(row.path.clone(), words).is_none(), "one create for each");
+            }
+        }
+        own
+    }
+
+    fn is_gone(&self, op_id: &str) -> bool {
+        self.bridge.db.get_operation(op_id).unwrap().is_none()
+    }
+}
+
+fn words_of(own: &BTreeMap<String, String>) -> Vec<&str> {
+    let mut words: Vec<&str> = own.values().map(String::as_str).collect();
+    words.sort_unstable();
+    words
+}
+
+/// A share ends while a change of a file in it, made in the app, waits: its bytes are in the staged copy only. They become
+/// an own file at the top, and nothing of the share stays.
 #[tokio::test]
-async fn a_change_made_in_the_app_outlives_the_end_of_its_share() {
+async fn a_change_made_in_the_app_goes_to_the_own_files_when_its_share_ends() {
     let pc = Pc::new();
-    pc.folder(FIRST, BUDGET, None, FIRST);
-    pc.file("file-1", &format!("{BUDGET}/1.txt"), FIRST, FIRST, FileStatus::Local);
-    pc.file("file-2", &format!("{BUDGET}/2.txt"), FIRST, FIRST, FileStatus::Local);
-    let copy = pc.temp.path().join("staged");
-    std::fs::write(&copy, b"my words").unwrap();
-    let staged = copy.to_string_lossy().into_owned();
-    pc.bridge.db.track_staged_payload(&staged, Some("viewer-edit"), false).unwrap();
-    pc.queue("save", "file-1");
-    let save = "UPDATE operation_queue SET write_id = 'w-save', write_origin = 'minted', base_version = 1";
-    pc.bridge.db.test_execute(&format!("{save}, payload_path = '{staged}'")).unwrap();
+    pc.share_with(&["home-1", "home-2"]);
+    let copy = pc.save("home-save", "home-1", "my words", None);
+    // "Available offline" and a download come after the save.
+    for kind in ["pin_tree", "hydrate_file"] {
+        let later = format!("INSERT INTO operation_queue (op_id, kind, file_id) VALUES ('{kind}', '{kind}', 'home-1')");
+        pc.bridge.db.test_execute(&later).unwrap();
+    }
 
     pc.shared(&[]);
-    // Each round "Available offline" and a download come after the save: also once it rests.
-    for round in 0..2 {
-        for kind in ["pin_tree", "hydrate_file"] {
-            let later = format!("INSERT INTO operation_queue (op_id, kind, file_id) VALUES ('{kind}-{round}', '{kind}', 'file-1')");
-            pc.bridge.db.test_execute(&later).unwrap();
-        }
+    // The second refresh changes nothing.
+    let mut first = None;
+    for _ in 0..2 {
         pc.refresh().await;
-        assert!(pc.bridge.db.get_file("file-1").unwrap().is_some(), "the changed file keeps its row");
-        assert!(pc.bridge.db.get_file("file-2").unwrap().is_none(), "the other one goes");
-        let exits = pc.bridge.db.park_exits("save").unwrap();
-        assert!(exits.contains(&crate::state_db::ParkExit::KeepOther), "{exits:?}");
+        assert!(pc.bridge.db.get_file("home-1").unwrap().is_none());
+        assert!(pc.bridge.db.get_file("home-2").unwrap().is_none());
+        assert_eq!(pc.own_files(), BTreeMap::from([("1.txt".to_string(), "my words".to_string())]));
+        assert!(pc.is_gone("home-save") && !copy.exists());
+        let new_id = crate::engine_bridge::went_home("home-1").expect("the file it became");
+        assert_eq!(pc.path(&new_id), "1.txt");
+        assert_eq!(beebeeb_core::item_id::item_class(&new_id).unwrap(), beebeeb_core::item_id::ItemClass::Owner);
+        assert_eq!(first.get_or_insert_with(|| new_id.clone()), &new_id);
     }
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_change_of_an_ended_share_gets_the_name_of_a_copy_when_its_own_is_taken() {
+    let pc = Pc::new();
+    pc.share_with(&["taken-1"]);
+    let own = FileEntry {
+        file_id: "taken-own".into(),
+        path: "1.txt".into(),
+        status: FileStatus::Local,
+        size_bytes: 5,
+        modified_at: 1,
+        content_hash: None,
+        remote_updated_at: 1,
+        parent_id: None,
+        item_kind: ItemKind::File,
+    };
+    pc.bridge.db.upsert_file(&own).unwrap();
+    pc.save("taken-save", "taken-1", "my words", None);
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    let files = pc.own_files();
+    assert_eq!(words_of(&files), ["my words"]);
+    let name = files.keys().next().unwrap();
+    assert!(name.starts_with("1 (") && name.ends_with(").txt"), "{name}");
+    assert_eq!(pc.path("taken-own"), "1.txt");
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn two_saves_of_an_ended_share_are_one_file_only_when_the_second_names_the_first() {
+    for named in [true, false] {
+        let pc = Pc::new();
+        let (file, one, two) = (format!("two-{named}"), format!("one-{named}"), format!("second-{named}"));
+        pc.share_with(&[&file]);
+        let first = pc.save(&one, &file, "first words", None);
+        let after = format!("w-{one}");
+        let second = pc.save(&two, &file, "second words", named.then_some(after.as_str()));
+
+        pc.shared(&[]);
+        pc.refresh().await;
+        let files = pc.own_files();
+        let want: &[&str] = if named { &["second words"] } else { &["first words", "second words"] };
+        assert_eq!(words_of(&files), want);
+        assert_eq!(files["1.txt"], "second words", "the newest has the name");
+        assert!(pc.is_gone(&one) && pc.is_gone(&two));
+        assert!(!first.exists() && !second.exists());
+        assert!(pc.bridge.db.get_file(&file).unwrap().is_none());
+        let went = crate::engine_bridge::went_home(&file).unwrap();
+        assert_eq!(pc.path(&went), "1.txt", "the file is the newest one's");
+        drop(pc.server.finish());
+    }
+}
+
+/// A save made in the app and a later edit in the sync folder know nothing of each other: both are kept.
+#[tokio::test]
+async fn a_save_and_a_later_edit_in_the_folder_become_a_file_each() {
+    let pc = Pc::new();
+    pc.share_with(&["both-1"]);
+    pc.save("both-save", "both-1", "from the app", None);
+    pc.edit("both-edit", "both-1", "from the folder");
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!(words_of(&pc.own_files()), ["from the app", "from the folder"]);
+    assert!(pc.is_gone("both-save") && pc.is_gone("both-edit"));
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_change_of_an_ended_share_with_a_damaged_copy_rests_with_its_ways_out() {
+    let pc = Pc::new();
+    pc.share_with(&["damaged-1"]);
+    let copy = pc.save("damaged-save", "damaged-1", "my words", None);
+    pc.bridge.db.set_staged_payload_hash(&copy.to_string_lossy(), &sha256_hex(b"other words")).unwrap();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert!(pc.own_files().is_empty());
+    assert!(pc.bridge.db.get_file("damaged-1").unwrap().is_some());
+    assert_eq!(
+        pc.bridge.db.park_exits("damaged-save").unwrap(),
+        [crate::state_db::ParkExit::KeepBoth, crate::state_db::ParkExit::KeepOther]
+    );
     assert!(pc.bridge.db.engine_start_repair().unwrap().released_payloads.is_empty());
     assert_eq!(std::fs::read(&copy).unwrap(), b"my words");
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_change_of_an_ended_share_that_is_being_sent_is_left_alone() {
+    let pc = Pc::new();
+    pc.share_with(&["sent-1"]);
+    let copy = pc.save("sent-save", "sent-1", "my words", None);
+    pc.bridge.db.test_execute("UPDATE operation_queue SET claim_id = 'claimed'").unwrap();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert!(pc.own_files().is_empty());
+    assert!(pc.bridge.db.get_file("sent-1").unwrap().is_some());
+    assert!(!pc.is_gone("sent-save") && copy.exists());
     drop(pc.server.finish());
 }
 

@@ -99,7 +99,7 @@ fn each_park_reason_lists_its_exits() {
         ("held:held", vec![]),
         ("op-lost", vec![Exit::KeepBoth, Exit::KeepOther]),
         ("op-missing", remove),
-        ("op-refused", vec![Exit::KeepOther]),
+        ("op-refused", vec![Exit::KeepBoth, Exit::KeepOther]),
         ("op-rekey", vec![Exit::TryAgain]),
         ("op-stale", keeps),
         ("op-stale-sync", vec![]),

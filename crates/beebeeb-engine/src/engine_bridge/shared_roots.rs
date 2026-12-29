@@ -1563,7 +1563,7 @@ impl EngineBridge {
             let mut only_staged = self.db.edits_of_ended_shares_to_look_at(&active_shared_root_ids)?;
             only_staged.retain(|(file_id, path)| change_is_not_in_the_folder(&self.db, file_id, path));
             let only_staged: Vec<String> = only_staged.into_iter().map(|(file_id, _)| file_id).collect();
-            let ended = self.db.purge_ended_shares(&active_shared_root_ids, &only_staged, now)?;
+            let ended = self.take_home_and_purge(&active_shared_root_ids, &only_staged, now)?;
             if ended.kept_changes > 0 {
                 tracing::info!(
                     changes = ended.kept_changes,
