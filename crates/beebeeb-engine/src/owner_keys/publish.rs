@@ -417,6 +417,40 @@ impl EngineBridge {
             passes.compare_again(root, now + AGAIN_AFTER_SECS);
         }
     }
+
+    /// After a pull beside a step: the keys the shared folders wait for are maintained and the folders are looked at
+    /// under the tick's own rules. `true`: something was noted for the person to be asked about, and the windows read
+    /// their lists again then, not after the step.
+    pub(crate) async fn maintain_members_after_a_pull_beside(&self, now: i64) -> bool {
+        if self.maintain_owned_keys(now).await.is_err() {
+            tracing::debug!("member keys after a pull beside a step did not complete");
+        }
+        self.take_noted_for_members()
+    }
+}
+
+#[cfg(test)]
+mod beside_tests {
+    use super::*;
+
+    /// A pull beside a step that hangs: a noted item is taken for the windows while the step still runs, and the
+    /// step's end does not ask for it a second time.
+    #[tokio::test]
+    async fn a_noted_item_is_asked_about_while_a_step_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(crate::state_db::StateDb::open(dir.path().join("state.db")).unwrap());
+        let api =
+            std::sync::Arc::new(crate::api_client::ApiClient::new("https://api.beebeeb.io".into(), "token".into(), [17u8; 32]));
+        let bridge = crate::engine_bridge::EngineBridge::new(&crate::identity::TEST, db, api);
+        bridge.member_keys().noted = true;
+        let mut step = std::future::pending::<()>();
+        let noted = tokio::select! {
+            _ = &mut step => unreachable!("the step hangs"),
+            noted = bridge.maintain_members_after_a_pull_beside(0) => noted,
+        };
+        assert!(noted, "noted is taken while the step still hangs");
+        assert!(!bridge.take_noted_for_members(), "asked about once, not again at the step's end");
+    }
 }
 
 /// The key of an own item, only when it opens the item's encrypted name. An item made on this device has the key of

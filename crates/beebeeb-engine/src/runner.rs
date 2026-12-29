@@ -748,6 +748,7 @@ async fn run(
         tracker: tracker.clone(),
         app: app.clone(),
         live: Arc::clone(&live),
+        pulled: Arc::new(AtomicBool::new(false)),
         #[cfg(target_os = "windows")]
         kept: kept_refetch.clone(),
     };
@@ -1044,6 +1045,7 @@ async fn run(
                 let early_placeholders = awaiting_first_list.then(|| crate::windows_cf::EarlyPasses::start(&sync_root));
                 let pulled = sync_tick_outcome(&bridge, &sync_root).await;
                 pulled_this_run = true;
+                beside.pulled.store(true, Ordering::SeqCst);
                 #[cfg(target_os = "windows")]
                 if let Some(early) = early_placeholders {
                     early.stop().await;
