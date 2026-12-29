@@ -773,12 +773,19 @@ fn close(s: &mut State) {
     }
 }
 
+/// What the question says. The document on screen can be at the version it asks about (a restored draft of an older
+/// one): then nothing was saved "while you were editing".
+fn conflict_words(opened: u32, theirs: u32) -> String {
+    if opened < theirs {
+        format!("This file was saved as version {theirs} while you were editing (you opened version {opened}). Office documents can't be diffed line by line \u{2014} choose how to keep your edit.")
+    } else {
+        format!("This file is at version {theirs}, and your changes were made on an earlier version. Office documents can't be diffed line by line \u{2014} choose how to keep your edit.")
+    }
+}
+
 /// DW-1554: saved elsewhere while this document was edited.
 fn conflict(opened: u32, other: &Conflict, t: &Theme) -> El {
-    let words = format!(
-        "This file was saved as version {} while you were editing (you opened version {opened}). Office documents can't be diffed line by line \u{2014} choose how to keep your edit.",
-        other.version
-    );
+    let words = conflict_words(opened, other.version);
     let head = row()
         .key("dlg-head")
         .w_full()
@@ -1904,6 +1911,18 @@ mod tests {
         assert!(ui.office.over.is_none());
         assert_eq!(*saves.borrow(), 1, "Cancel asked nothing of the source");
         assert!(unsaved(&ui));
+    }
+
+    #[test]
+    fn the_question_after_a_restore_names_one_version() {
+        let edited = conflict_words(7, 8);
+        assert!(edited.contains("saved as version 8 while you were editing (you opened version 7)"), "{edited}");
+        let restored = conflict_words(10, 10);
+        assert!(
+            restored.starts_with("This file is at version 10, and your changes were made on an earlier version."),
+            "{restored}"
+        );
+        assert!(!restored.contains("while you were editing"), "{restored}");
     }
 
     #[test]
