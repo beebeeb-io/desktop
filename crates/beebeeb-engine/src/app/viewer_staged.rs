@@ -141,6 +141,7 @@ impl<C: CredentialStores> Engine<C> {
                 uploading: !save.parked && !only_here && self.unsent_save_is_uploading(),
                 only_here,
                 continued,
+                own: save.metadata.as_ref().is_some_and(|metadata| metadata["made_in_app"] == true),
             };
             let read_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
             let kb = bytes.len() as u64 / 1024;

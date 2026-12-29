@@ -479,3 +479,46 @@ fn an_accept_that_writes_nothing_leaves_the_refused_save() {
     assert!(released.is_empty());
     assert_eq!(op_ids(&rig), vec![first]);
 }
+
+#[test]
+fn the_save_that_is_typed_after_is_named_until_it_landed() {
+    let mut rig = rig();
+    let named = |rig: &Rig| rig.engine.viewer_unlanded_save(rig.session, DOC, rig.opening);
+    assert_eq!(named(&rig), None, "nothing saved");
+    let op = save(&rig, "mine", 4);
+    let write = rig.db.held_write(DOC).unwrap().expect("the save's write").write_id;
+    assert_eq!(named(&rig), Some(write.clone()));
+    lock_and_unlock(&mut rig);
+    assert_eq!(named(&rig), Some(write), "a lock changes nothing of it");
+    landed(&rig, &op, 5);
+    rig.engine.edit_facts_for(rig.session, DOC, rig.opening).unwrap();
+    assert_eq!(named(&rig), None);
+}
+
+#[test]
+fn a_draft_typed_after_a_save_names_the_version_it_became() {
+    use crate::app::office_recovery::{RecoveryEntry, split_after, stamp_draft};
+    let rig = rig();
+    let op = save(&rig, "mine", 4);
+    let write = rig.db.held_write(DOC).unwrap().expect("the save's write").write_id;
+    let typed = package("typed");
+    rig.engine
+        .put_office_snapshot_for(rig.session, DOC, 4, &stamp_draft(Some(&write), None, &typed))
+        .unwrap();
+    let entry = || -> RecoveryEntry {
+        let entries = rig.engine.office_snapshots_for(rig.session).unwrap();
+        entries.into_iter().find(|entry| entry.file_id == DOC).expect("the draft")
+    };
+    let kept = entry();
+    rig.engine.follow_landed_snapshot_for(rig.session, DOC).unwrap();
+    assert_eq!(entry(), kept, "the save still waits");
+    assert_eq!(kept.base, 4);
+
+    landed(&rig, &op, 5);
+    rig.engine.follow_landed_snapshot_for(rig.session, DOC).unwrap();
+    let followed = entry();
+    assert_eq!((followed.base, followed.saved_at), (5, kept.saved_at));
+    let plain = rig.engine.take_office_snapshot_for(rig.session, DOC).unwrap();
+    assert_eq!(split_after(&plain), (None, typed.as_slice()));
+    rig.engine.discard_office_snapshot_for(rig.session, DOC).unwrap();
+}

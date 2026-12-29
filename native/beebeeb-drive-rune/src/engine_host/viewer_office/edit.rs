@@ -146,9 +146,9 @@ impl Work {
 
     /// The document was opened from the staged copy of a save that is waiting for its upload, and the opening `epoch`
     /// carries that save on: its landing is told to the window as the landing of a save made here is
-    /// (`office_discard_when_landed`), and the drafts this PC kept before the save was made go now: the save holds
-    /// what they held, and the editor is on the save, so the banner would offer an older state of the document it
-    /// shows.
+    /// (`office_discard_when_landed`). A save made here holds what the drafts this PC kept before it held, and the editor
+    /// is on the save, so those go now: the banner would offer an older state of the document it shows. A save another
+    /// program made, or one it is not known of, holds nothing of them: they stay, now and at its landing.
     pub(super) fn note_unsent_save<E: ViewerEngine>(
         &self,
         engine: &E,
@@ -157,14 +157,17 @@ impl Work {
         epoch: u64,
         staged: &StagedSave,
     ) {
-        discard_blob_before(engine, session, file_id, staged.saved_at);
+        if staged.own {
+            discard_blob_before(engine, session, file_id, staged.saved_at);
+        }
         if let Ok(mut slot) = self.unconfirmed.lock() {
             *slot = Some(Unconfirmed {
                 file_id: file_id.to_string(),
                 base: staged.base,
                 session,
                 epoch,
-                pressed_at: staged.saved_at,
+                // Nothing is kept before 0, so the landing of another program's save drops no draft.
+                pressed_at: if staged.own { staged.saved_at } else { 0 },
                 last_look: Instant::now(),
             });
         }
@@ -643,7 +646,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     }
 
     /// A save of the open document was stored from `version`, or landed as it: what is typed goes on from there, and
-    /// the draft with it. A restored draft's own version counts until then and no longer.
+    /// the draft with it, which names that save while its upload has not landed. A restored draft's own version counts
+    /// until then and no longer.
     fn office_goes_on_from(&mut self, file_id: &str, version: i64) {
         let Some(shown) = self.office.shown.as_mut().filter(|shown| shown.file_id == file_id) else {
             return;
@@ -651,8 +655,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         shown.restored_base = None;
         shown.base = shown.base.max(version);
         let base = shown.base;
+        let after = self.engine.unlanded_save(shown.session, file_id, shown.epoch);
         if let Some(view) = shown.view.as_mut() {
-            view.went_on_from(base);
+            view.went_on_from(base, after);
         }
     }
 

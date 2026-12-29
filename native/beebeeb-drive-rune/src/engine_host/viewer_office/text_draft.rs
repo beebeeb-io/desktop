@@ -132,7 +132,9 @@ pub(crate) struct TextDraft {
 
 impl TextDraft {
     /// The editor opened on `saved` (what a save would not change) with `text` in it, edited from version `base`.
-    /// `restored`: `text` is the draft on this PC.
+    /// `after`: the save `text` goes on from, while its upload is not known to have landed. `restored`: `text` is the
+    /// draft on this PC.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         recovery: Recovery,
         account: Option<String>,
@@ -140,9 +142,11 @@ impl TextDraft {
         saved: &str,
         text: &str,
         base: i64,
+        after: Option<String>,
         restored: bool,
     ) -> TextDraft {
         let mut tap = Tap::new(recovery, file_id, base);
+        tap.based_on(base, after);
         tap.saved(content_id(saved));
         if restored {
             tap.took_over(content_id(text));
@@ -212,11 +216,11 @@ impl TextDraft {
         }
     }
 
-    /// A save of `sent`, an earlier state of the text, was stored: what is typed since goes on from `base`, and the
-    /// draft is written again from there.
-    pub(crate) fn saved(&self, sent: &str, base: i64) {
+    /// A save of `sent`, an earlier state of the text, was stored: what is typed since goes on from `base`, and from the
+    /// save `after` while its upload is not known to have landed. The draft is written again from there.
+    pub(crate) fn saved(&self, sent: &str, base: i64, after: Option<String>) {
         let mut tap = lock(&self.shared.tap);
-        tap.based_on(base);
+        tap.based_on(base, after);
         tap.saved(content_id(sent));
         let mut typed = lock(&self.shared.typed);
         typed.rev += 1;
@@ -377,7 +381,19 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         self.engine.office_install_session_end_hook();
         let recovery = self.text_store(self.engine.session_turn());
         let account = self.engine.account();
-        self.draft = Some(TextDraft::new(recovery, account, file_id, saved, text, i64::from(base), restored));
+        let opening = self.open.as_ref().filter(|open| open.file_id == file_id);
+        let opening = opening.map(|open| (open.session, open.epoch));
+        let after = if restored {
+            let kept = lock(&self.kept_after).take();
+            opening.and_then(|(session, epoch)| {
+                let starts_over = self.engine.restores(session, file_id, epoch, kept.as_deref());
+                kept.filter(|_| !starts_over)
+            })
+        } else {
+            opening.and_then(|(session, epoch)| self.engine.unlanded_save(session, file_id, epoch))
+        };
+        let base = i64::from(base);
+        self.draft = Some(TextDraft::new(recovery, account, file_id, saved, text, base, after, restored));
     }
 
     pub(in crate::engine_host::viewer) fn text_draft_note(&self, text: &str, unsaved: bool) {
@@ -395,6 +411,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     pub(in crate::engine_host::viewer) fn text_draft_set_aside(&mut self) -> String {
         // An unsaved draft stays when its editor goes ([`TextDraft`]'s `Drop`).
         self.draft = None;
+        // What is offered next is what was set aside, over a version its opening holds no save of.
+        *lock(&self.kept_after) = None;
         super::clock_words(std::time::SystemTime::now())
     }
 
@@ -405,6 +423,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         file_id: &str,
         opened: &str,
     ) -> Result<Option<KeptText>, RecoveryRefused> {
+        *lock(&self.kept_after) = None;
         if !self.engine.has_session() {
             return Err(RecoveryRefused::NotSignedIn);
         }
@@ -414,6 +433,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             store.discard(file_id);
             return Ok(None);
         }
+        *lock(&self.kept_after) = kept.as_ref().and_then(|kept| kept.after.clone());
         Ok(kept)
     }
 }

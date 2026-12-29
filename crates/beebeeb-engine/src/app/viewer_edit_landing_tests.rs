@@ -85,7 +85,7 @@ fn queued_save() -> (Arc<TestEngine>, tempfile::TempDir, tempfile::TempDir, Stat
     assert_eq!(engine.save_text_for(session, DOC, "an invented edit", 4, opening), Ok(SaveEnd::Queued { base: 4 }));
     let op = db.list_operations_for_file(DOC).unwrap().remove(0);
     let token = db.held_write(DOC).unwrap().map(|held| held.token().to_string());
-    let queued = QueuedSave { session, epoch: opening, base: 4, op_id: op.op_id, token };
+    let queued = QueuedSave { session, epoch: opening, base: 4, op_id: op.op_id, token, elsewhere: false };
     (engine, dir, root, db, queued)
 }
 

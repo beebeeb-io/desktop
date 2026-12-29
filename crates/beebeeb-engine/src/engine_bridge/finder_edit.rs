@@ -815,6 +815,9 @@ impl EngineBridge {
         // The system's own hand-over; a save made in the app is a whole one and is sent at once.
         if skip_same_content {
             wait_for_an_unfinished_file(&target.filename, &mut prepared.payload);
+        } else {
+            // Saved in this app's own editor: a later open tells it from a save another program made (`viewer_staged`).
+            prepared.payload["made_in_app"] = serde_json::Value::Bool(true);
         }
         let op_id = uuid::Uuid::new_v4().to_string();
         let metadata_json = serde_json::to_string(&prepared.payload)?;

@@ -113,6 +113,8 @@ struct QueuedSave {
     op_id: String,
     /// The write's token (`FpWrite::token`): the landing records the version it became under this write only.
     token: Option<String>,
+    /// Another program made it: the opening took it over from the queue.
+    elsewhere: bool,
 }
 
 /// A save as it outlives a lock: ids and the version it was made from. No key, no byte.
@@ -121,6 +123,8 @@ struct OwnSave {
     op_id: String,
     base: i64,
     token: Option<String>,
+    /// Another program made it: the opening took it over from the queue.
+    elsewhere: bool,
 }
 
 /// What one opening of a file in the viewer saved of it: every save answered [`SaveEnd::Queued`] or
@@ -195,6 +199,7 @@ impl ViewerSavesStore {
                     op_id: save.op_id.clone(),
                     base: save.base,
                     token: save.token.clone(),
+                    elsewhere: save.elsewhere,
                 });
             }
         }
@@ -697,6 +702,7 @@ impl<C: CredentialStores> Engine<C> {
                 base: save.base,
                 op_id: save.op_id.clone(),
                 token: Some(token),
+                elsewhere: !save.metadata.as_ref().is_some_and(|metadata| metadata["made_in_app"] == true),
             },
         )
     }
@@ -758,6 +764,7 @@ impl<C: CredentialStores> Engine<C> {
                 base: own.base,
                 op_id: own.op_id,
                 token: own.token,
+                elsewhere: own.elsewhere,
             })
             .collect();
     }
@@ -822,6 +829,57 @@ impl<C: CredentialStores> Engine<C> {
             saves.carried.clear();
             saves.latest = None;
         });
+    }
+
+    /// The editor of the opening `opening` goes on with a kept draft in the place of what it read. `after`: the write the
+    /// draft was typed after, when it names one. A save another program made, that the opening took over from the queue and
+    /// the draft was not typed after, is not the opening's to go after: `true`, and the opening holds none of its earlier
+    /// saves any more, so its next save waits for that one to be sent and is then a question. Memory only.
+    pub fn viewer_opening_restores(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+        opening: u64,
+        after: Option<&str>,
+    ) -> bool {
+        let store = &self.acct.viewer_saves;
+        let saves = store.saves_of(file_id, opening);
+        let write_of = |save: &OwnSave| {
+            let token = save.token.as_deref().and_then(crate::write_token::parse_token)?;
+            Some(token.write_id)
+        };
+        let seen = after.and_then(|after| saves.iter().position(|save| write_of(save).as_deref() == Some(after)));
+        let unseen = saves
+            .iter()
+            .enumerate()
+            .any(|(at, save)| save.elsewhere && seen.is_none_or(|seen| at > seen));
+        if !unseen {
+            return false;
+        }
+        store.forget_ops(file_id, opening);
+        with_saves(store, file_id, session, opening, |saves| {
+            saves.queued.clear();
+            saves.carried.clear();
+            // Also what became of them: that version is the other program's, and a save over it asks.
+            saves.became.clear();
+            saves.latest = None;
+        });
+        true
+    }
+
+    /// The write of the opening's latest save while its upload has not landed, as far as this opening knows: what is typed
+    /// now is typed after it. Memory only.
+    pub fn viewer_unlanded_save(&self, session: SessionGeneration, file_id: &str, opening: u64) -> Option<String> {
+        record_of(&self.acct.viewer_saves, file_id, session, opening, |saves| {
+            let waits = match &saves.latest {
+                Some(latest) if latest.landed.is_some() => None,
+                Some(latest) => saves.queued.iter().find(|queued| queued.op_id == latest.op_id),
+                // After a lock, until the local state was asked.
+                None => saves.carried.last(),
+            }?;
+            crate::write_token::parse_token(waits.token.as_deref()?).map(|token| token.write_id)
+        })
+        .flatten()
     }
 
     /// The upload of a save that waits in the queue goes on now: sync runs and the link monitor has no failure since
@@ -1010,6 +1068,7 @@ impl<C: CredentialStores> Engine<C> {
             base,
             op_id,
             token: write_token,
+            elsewhere: false,
         };
         // Remembered before the wait: a landing at any moment from here on is told apart as
         // this viewer's own by its read of the version (`EditFacts::own`), also one between the last look below and
@@ -1489,6 +1548,7 @@ mod queued_save_tests {
             base,
             op_id: op.into(),
             token: Some(format!("token-{op}")),
+            elsewhere: false,
         }
     }
 
@@ -1923,6 +1983,7 @@ mod queued_save_tests {
             base: 4,
             op_id: "viewer-op".into(),
             token: Some(token.clone()),
+            elsewhere: false,
         };
         assert_eq!(landed_version(&db, "f", &record()), None, "still queued");
         let ClaimOutcome::Claimed(claimed) = db.claim_operation("viewer-op", 21).unwrap() else {

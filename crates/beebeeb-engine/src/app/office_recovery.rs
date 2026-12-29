@@ -97,7 +97,7 @@ pub fn mark_text(text: &str) -> Zeroizing<Vec<u8>> {
     out
 }
 
-/// The text a blob's plaintext holds, with or without a content id before it. `None`: an Office document's blob.
+/// The text a blob's plaintext holds, with or without the marks before it. `None`: an Office document's blob.
 pub fn text_of(plain: &[u8]) -> Option<&str> {
     let text = split_content_id(plain).1.strip_prefix(TEXT_MARK.as_slice())?;
     std::str::from_utf8(text).ok()
@@ -122,21 +122,55 @@ fn kind_of(package: &[u8]) -> Option<u8> {
     }
 }
 
+/// Marks a blob's plaintext that starts with the write it was typed after: one byte of length, then the write's id, before
+/// the content id. A blob written before this field never carries it.
+const AFTER_MARK: &[u8; 8] = b"BBRC-AFT";
+
 /// Marks a blob's plaintext that starts with the editor's content id (8 bytes, big endian) before the package. A
 /// package starts with a zip signature, so a blob written before this field never carries the mark.
 const CONTENT_MARK: &[u8; 8] = b"BBRC-CID";
 
 /// The draft's plaintext: the editor content id the package was taken at, then the package.
 pub fn stamp_content_id(content: u64, package: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(CONTENT_MARK.len() + 8 + package.len()));
-    out.extend_from_slice(CONTENT_MARK);
-    out.extend_from_slice(&content.to_be_bytes());
+    stamp_draft(None, Some(content), package)
+}
+
+/// The draft's plaintext: the write it was typed after (left out when there is none, or its id is empty or longer than 255
+/// bytes), the editor content id the package was taken at (left out when it is not known), then the package.
+pub fn stamp_draft(after: Option<&str>, content: Option<u64>, package: &[u8]) -> Zeroizing<Vec<u8>> {
+    let after = after.and_then(|write| Some((u8::try_from(write.len()).ok().filter(|len| *len > 0)?, write)));
+    let marks = AFTER_MARK.len() + 1 + after.map_or(0, |(len, _)| usize::from(len)) + CONTENT_MARK.len() + 8;
+    let mut out = Zeroizing::new(Vec::with_capacity(marks + package.len()));
+    if let Some((len, write)) = after {
+        out.extend_from_slice(AFTER_MARK);
+        out.push(len);
+        out.extend_from_slice(write.as_bytes());
+    }
+    if let Some(content) = content {
+        out.extend_from_slice(CONTENT_MARK);
+        out.extend_from_slice(&content.to_be_bytes());
+    }
     out.extend_from_slice(package);
     out
 }
 
+/// A blob's plaintext split into the write it was typed after (`None`: it names none, or its mark is not whole) and the
+/// rest.
+pub fn split_after(plain: &[u8]) -> (Option<&str>, &[u8]) {
+    let marked = || {
+        let (len, rest) = plain.strip_prefix(AFTER_MARK.as_slice())?.split_first()?;
+        let (write, rest) = rest.split_at_checked(usize::from(*len)).filter(|(write, _)| !write.is_empty())?;
+        Some((std::str::from_utf8(write).ok()?, rest))
+    };
+    match marked() {
+        Some((write, rest)) => (Some(write), rest),
+        None => (None, plain),
+    }
+}
+
 /// A blob's plaintext split into its content id (`None`: an old blob, no field) and the package.
 pub fn split_content_id(plain: &[u8]) -> (Option<u64>, &[u8]) {
+    let plain = split_after(plain).1;
     match plain.strip_prefix(CONTENT_MARK.as_slice()).and_then(|rest| rest.split_first_chunk::<8>()) {
         Some((id, package)) => (Some(u64::from_be_bytes(*id)), package),
         None => (None, plain),
@@ -292,6 +326,24 @@ impl<'a> Store<'a> {
             .map_err(|_| RecoveryRefused::NotFound)
     }
 
+    /// The draft of `file_id` was typed after the save `write`, which became `version`: it names that version from now on,
+    /// with the time it had, and no write. `false`: another draft is here by now, and nothing is changed.
+    pub(crate) fn follow(&self, file_id: &str, write: &str, version: i64) -> Result<bool, RecoveryRefused> {
+        let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        let blob = self.blob_path(file_id);
+        let sealed = fs::read(&blob).map_err(|_| RecoveryRefused::NotFound)?;
+        let (meta, plain) =
+            open_recovery_snapshot(self.master, file_id, &sealed).map_err(|_| RecoveryRefused::NotFound)?;
+        let (after, rest) = split_after(&plain);
+        if after != Some(write) {
+            return Ok(false);
+        }
+        let meta = SnapshotMeta { base_version: version, saved_at: meta.saved_at, kind: meta.kind };
+        let sealed = seal_recovery_snapshot(self.master, file_id, &meta, rest).map_err(|_| RecoveryRefused::Failed)?;
+        replace_file(&blob, &sealed, || true).map_err(|_| RecoveryRefused::Failed)?;
+        Ok(true)
+    }
+
     pub(crate) fn discard(&self, file_id: &str) -> Result<(), RecoveryRefused> {
         let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
         let blob = self.blob_path(file_id);
@@ -422,6 +474,35 @@ impl<C: CredentialStores> Engine<C> {
         file_id: &str,
     ) -> Result<Zeroizing<Vec<u8>>, RecoveryRefused> {
         self.recovery_store(session, |s| s.take(file_id))
+    }
+
+    /// WRITES (the disk), a worker's, as a file is opened: a draft that was typed after a save whose upload has landed since
+    /// names the version that save became. A draft that names no save, one whose save still waits or is not known any
+    /// more, and one written again meanwhile stay as they are.
+    pub fn follow_landed_snapshot_for(&self, session: SessionGeneration, file_id: &str) -> Result<(), RecoveryRefused> {
+        let entries = self.office_snapshots_for(session)?;
+        let Some(entry) = entries.into_iter().find(|entry| entry.file_id == file_id) else {
+            return Ok(());
+        };
+        let plain = self.take_office_snapshot_for(session, file_id)?;
+        let Some(write) = split_after(&plain).0 else {
+            return Ok(());
+        };
+        // The local state is let go before the store is written.
+        let landed = {
+            let state = self.local_state().map_err(|_| RecoveryRefused::NotSignedIn)?;
+            if state.session() != session {
+                return Err(RecoveryRefused::NotSignedIn);
+            }
+            state
+                .with(|db| db.landed_write_version(write))
+                .map_err(|_| RecoveryRefused::NotSignedIn)?
+                .map_err(|_| RecoveryRefused::Failed)?
+        };
+        match landed.filter(|version| *version > entry.base) {
+            Some(version) => self.recovery_store(session, |s| s.follow(file_id, write, version)).map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     /// WRITES (the disk): delete the document's blob.
@@ -653,6 +734,52 @@ mod office_recovery_tests {
             let data = fs::read(&file).unwrap();
             assert!(!data.windows(8).any(|w| w == TEXT_MARK), "sealed, the mark with it");
         }
+    }
+
+    #[test]
+    fn a_draft_names_the_write_it_was_typed_after() {
+        let packages = [Zeroizing::new(package(MARKER)), mark_text("typed")];
+        for inner in &packages {
+            let both = stamp_draft(Some("w1"), Some(7), inner);
+            assert_eq!(split_after(&both).0, Some("w1"));
+            assert_eq!(split_content_id(&both), (Some(7), inner.as_slice()));
+            let write = stamp_draft(Some("w1"), None, inner);
+            assert_eq!(split_after(&write), (Some("w1"), inner.as_slice()));
+            assert_eq!(split_content_id(&write), (None, inner.as_slice()));
+            let content = stamp_draft(None, Some(7), inner);
+            assert_eq!(split_after(&content), (None, content.as_slice()));
+            assert_eq!(split_content_id(&content), (Some(7), inner.as_slice()));
+            assert_eq!(stamp_draft(None, None, inner).as_slice(), inner.as_slice());
+            for plain in [&both, &write, &content] {
+                assert_eq!(text_of(plain), text_of(inner));
+                assert_eq!(kind_of(plain), Some(1));
+            }
+            // An id that does not fit its length byte, and an empty one, are left out.
+            for write in ["", &"w".repeat(256)] {
+                assert_eq!(stamp_draft(Some(write), None, inner).as_slice(), inner.as_slice());
+            }
+        }
+        let whole = stamp_draft(Some("w1"), None, b"");
+        for cut in 0..whole.len() {
+            assert_eq!(split_after(&whole[..cut]), (None, &whole[..cut]), "cut short: no mark");
+        }
+        assert_eq!(split_after(b"BBRC-AFT\x00rest").0, None);
+        assert_eq!(split_after(b"BBRC-AFT\x01\xffrest").0, None);
+    }
+
+    #[test]
+    fn follow_leaves_a_draft_that_was_written_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let k = key(1);
+        let s = Store::new(tmp.path(), "acct", &k);
+        s.put(F1, 4, &stamp_draft(Some("w2"), None, &package(MARKER))).unwrap();
+        let before = fs::read(s.blob_path(F1)).unwrap();
+        assert_eq!(s.follow(F1, "w1", 5), Ok(false));
+        assert_eq!(fs::read(s.blob_path(F1)).unwrap(), before);
+        assert_eq!(s.follow(F1, "w2", 5), Ok(true));
+        assert_eq!(s.list()[0].base, 5);
+        assert_eq!(&**s.take(F1).unwrap(), package(MARKER).as_slice());
+        assert_eq!(s.follow(F2, "w1", 5), Err(RecoveryRefused::NotFound));
     }
 
     #[test]

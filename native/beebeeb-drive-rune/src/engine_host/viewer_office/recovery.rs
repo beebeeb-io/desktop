@@ -3,7 +3,7 @@
 //! given back after an app crash. Child of `viewer_office.rs`.
 //!
 //! - **Keep:** [`Recovery::keep`] stores a snapshot's bytes (sealed by the engine under the account's key, bound to the
-//!   file id) over the file's previous blob. [`Recovery::offer`] says when a file's blob is from; [`Recovery::restore`]
+//!   file id) over the file's previous blob. [`Recovery::offer`] says when a file's blob is from; [`Recovery::open_kept`]
 //!   hands the bytes back (the blob stays until a save or a discard, so a crash after a restore loses nothing);
 //!   [`Recovery::pending`] lists the account's blobs (the notice after unlock).
 //! - **Delete:** a save ([`Recovery::saved`]), a discard ([`Recovery::discard`]) and sign-out (the engine wipes the
@@ -17,7 +17,9 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
-use beebeeb_engine::app::office_recovery::{RecoveryEntry, RecoveryRefused, split_content_id, stamp_content_id, text_of};
+use beebeeb_engine::app::office_recovery::{
+    RecoveryEntry, RecoveryRefused, split_after, split_content_id, stamp_draft, text_of,
+};
 use beebeeb_engine::app::{CredentialStores, Engine};
 
 use super::*;
@@ -94,9 +96,11 @@ pub(crate) type Aside = Box<dyn FnOnce(&Zeroizing<Vec<u8>>) -> bool + Send>;
 
 /// What a draft is stamped with now. `stamped`: content id 0 is the document as it was opened, so a draft that names an
 /// id can be compared with it. Not after a save, a restore or a restart of the helper.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Mark {
     base: i64,
+    /// The save this was typed after, while its upload is not known to have landed.
+    after: Option<String>,
     stamped: bool,
 }
 
@@ -166,6 +170,7 @@ struct Next {
 
 struct Handed {
     base: i64,
+    after: Option<String>,
     content: Option<u64>,
     bytes: Zeroizing<Vec<u8>>,
 }
@@ -197,7 +202,9 @@ impl Gate {
         };
         let Some(handed) = handed else { return false };
         if !door.shut() {
-            door.kept |= seal_soon(|| recovery.keep_at(file_id, handed.base, handed.content, &handed.bytes));
+            door.kept |= seal_soon(|| {
+                recovery.keep_at(file_id, handed.base, handed.after.as_deref(), handed.content, &handed.bytes)
+            });
         }
         true
     }
@@ -226,7 +233,7 @@ impl Tap {
         Tap {
             recovery,
             file_id: file_id.to_string(),
-            mark: Arc::new(Mutex::new(Mark { base, stamped: true })),
+            mark: Arc::new(Mutex::new(Mark { base, after: None, stamped: true })),
             clean: Some(0),
             last: None,
             dropped: false,
@@ -244,7 +251,7 @@ impl Tap {
     }
 
     fn mark(&self) -> Mark {
-        *mark_of(&self.mark)
+        mark_of(&self.mark).clone()
     }
 
     /// The door a lock and a quit seal through: `file_id`'s blob, for the session the store is bound to then, with the
@@ -260,8 +267,9 @@ impl Tap {
             if door.shut() {
                 return true;
             }
-            let mark = *mark_of(&mark);
-            let kept = seal_soon(|| recovery.keep_at(&file_id, mark.base, content.filter(|_| mark.stamped), bytes));
+            let mark = mark_of(&mark).clone();
+            let content = content.filter(|_| mark.stamped);
+            let kept = seal_soon(|| recovery.keep_at(&file_id, mark.base, mark.after.as_deref(), content, bytes));
             if kept {
                 door.kept = true;
                 // What the window handed over before is older than this.
@@ -285,8 +293,8 @@ impl Tap {
             if door.muted {
                 return true;
             }
-            let mark = *mark_of(&mark);
-            let kept = seal_soon(|| recovery.keep_at(&file_id, mark.base, None, bytes));
+            let mark = mark_of(&mark).clone();
+            let kept = seal_soon(|| recovery.keep_at(&file_id, mark.base, mark.after.as_deref(), None, bytes));
             if kept {
                 door.kept = false;
                 // What the window handed over before is not newer than this.
@@ -324,10 +332,14 @@ impl Tap {
         }
     }
 
-    /// The edits go on from version `base` (a save of an earlier state of them was stored). `true`: that is another
-    /// version than before.
-    pub(crate) fn based_on(&mut self, base: i64) -> bool {
-        std::mem::replace(&mut mark_of(&self.mark).base, base) != base
+    /// The edits go on from version `base` (a save of an earlier state of them was stored), and from the save `after`
+    /// while its upload is not known to have landed. `true`: either is another than before.
+    pub(crate) fn based_on(&mut self, base: i64, after: Option<String>) -> bool {
+        let mut mark = mark_of(&self.mark);
+        let moved = mark.base != base || mark.after != after;
+        mark.base = base;
+        mark.after = after;
+        moved
     }
 
     /// The editor holds content no save holds.
@@ -379,7 +391,7 @@ impl Tap {
         // The content id stamps the draft only while content 0 is the opened version ([`Mark`]).
         let mark = self.mark();
         let content = self.last.filter(|_| mark.stamped);
-        let kept = self.recovery.keep_at(&self.file_id, mark.base, content, bytes);
+        let kept = self.recovery.keep_at(&self.file_id, mark.base, mark.after.as_deref(), content, bytes);
         door.kept |= kept;
         kept
     }
@@ -401,6 +413,7 @@ impl Tap {
             let mut next = self.gate.next();
             next.handed = Some(Handed {
                 base: mark.base,
+                after: mark.after,
                 content: self.last.filter(|_| mark.stamped),
                 bytes,
             });
@@ -574,19 +587,26 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let Some(kind) = shown.edit else {
             return false;
         };
-        let (Some(offer), Some(bytes)) = (store.offer(file_id), store.restore(file_id)) else {
+        let (Some(offer), Some((after, bytes))) = (store.offer(file_id), store.open_kept(file_id)) else {
             return false;
         };
         // The restored edits come from the blob's version: a save is sent from it, so a newer server version answers
         // Conflict instead of being overwritten.
         let blob_base = store.base_of(file_id).unwrap_or(shown.base);
-        shown.restored_base = (blob_base != shown.base).then_some(blob_base);
+        // A waiting save another program made, which the draft was not typed after, is not this document's any more: the
+        // next Save waits for it and then asks.
+        let starts_over = self.engine.restores(session, file_id, shown.epoch, after.as_deref());
+        shown.restored_base = (starts_over || blob_base != shown.base).then_some(blob_base);
+        if starts_over {
+            shown.staged = None;
+            self.office.work.forget_unconfirmed();
+        }
         let waker = self.engine.clone();
         let wake: crate::engine_host::office_host::Wake = Arc::new(move || waker.wake());
         let scratch = self.engine.office_scratch(session);
         let mut view = (self.office.edit_opener)(&shown.helper, kind, bytes, wake, scratch);
         view.set_kept(shown.kept);
-        view.set_recovery_restored(store, file_id, blob_base);
+        view.set_recovery_restored(store, file_id, blob_base, after.filter(|_| !starts_over));
         view.push_answer(EditAnswer::Restored {
             at: offer.at,
             content: None,
@@ -603,6 +623,8 @@ pub(crate) struct KeptText {
     pub(crate) text: Zeroizing<String>,
     /// The version it was typed on.
     pub(crate) base: i64,
+    /// The save it was typed after, when its upload was not known to have landed.
+    pub(crate) after: Option<String>,
     /// The draft's time of day, "14:32".
     pub(crate) at: String,
 }
@@ -679,18 +701,25 @@ impl Recovery {
     /// session refused); the document goes on, only the safety net is missing.
     #[cfg(test)]
     pub(crate) fn keep(&self, file_id: &str, base: i64, bytes: &Zeroizing<Vec<u8>>) -> bool {
-        self.keep_at(file_id, base, None, bytes)
+        self.keep_at(file_id, base, None, None, bytes)
     }
 
-    /// As [`Recovery::keep`], with the editor content id the snapshot was taken at (`None`: not known).
-    pub(crate) fn keep_at(&self, file_id: &str, base: i64, content: Option<u64>, bytes: &Zeroizing<Vec<u8>>) -> bool {
-        match content {
-            Some(content) => self
-                .blobs
-                .put(self.session(), file_id, base, &stamp_content_id(content, bytes)),
-            None => self.blobs.put(self.session(), file_id, base, bytes),
+    /// As [`Recovery::keep`], with the save the snapshot was typed after (`None`: none that waits) and the editor content
+    /// id it was taken at (`None`: not known).
+    pub(crate) fn keep_at(
+        &self,
+        file_id: &str,
+        base: i64,
+        after: Option<&str>,
+        content: Option<u64>,
+        bytes: &Zeroizing<Vec<u8>>,
+    ) -> bool {
+        if after.is_none() && content.is_none() {
+            return self.blobs.put(self.session(), file_id, base, bytes).is_ok();
         }
-        .is_ok()
+        self.blobs
+            .put(self.session(), file_id, base, &stamp_draft(after, content, bytes))
+            .is_ok()
     }
 
     /// A draft without a content id (written before the id existed) whose package bytes equal `opened`, the bytes
@@ -714,7 +743,7 @@ impl Recovery {
         let recovery = self.shared();
         let file_id = file_id.to_string();
         Arc::new(move |bytes, content| {
-            seal_soon(|| recovery.keep_at(&file_id, base, content.filter(|_| stamped), bytes))
+            seal_soon(|| recovery.keep_at(&file_id, base, None, content.filter(|_| stamped), bytes))
         })
     }
 
@@ -768,6 +797,7 @@ impl Recovery {
         Ok(text_of(&plain).map(|text| KeptText {
             text: Zeroizing::new(text.to_string()),
             base: entry.base,
+            after: split_after(&plain).0.map(str::to_string),
             at: clock(entry.saved_at),
         }))
     }
@@ -781,16 +811,26 @@ impl Recovery {
             .map(|entry| entry.base)
     }
 
-    /// The bytes of the file's blob. The blob stays until [`Recovery::saved`] or [`Recovery::discard`].
-    pub(crate) fn restore(&self, file_id: &str) -> Option<Zeroizing<Vec<u8>>> {
+    /// The file's blob: the save it was typed after, when it names one, and the package without a mark. The blob stays
+    /// until a save or [`Recovery::discard`].
+    pub(crate) fn open_kept(&self, file_id: &str) -> Option<(Option<String>, Zeroizing<Vec<u8>>)> {
         let plain = self.blobs.take(self.session(), file_id).ok()?;
         if text_of(&plain).is_some() {
             return None;
         }
-        match split_content_id(&plain) {
-            (None, _) => Some(plain),
-            (Some(_), package) => Some(Zeroizing::new(package.to_vec())),
+        let after = split_after(&plain).0.map(str::to_string);
+        let package = split_content_id(&plain).1;
+        if package.len() == plain.len() {
+            return Some((after, plain));
         }
+        let package = Zeroizing::new(package.to_vec());
+        Some((after, package))
+    }
+
+    /// The package of the file's blob ([`Recovery::open_kept`]).
+    #[cfg(test)]
+    pub(crate) fn restore(&self, file_id: &str) -> Option<Zeroizing<Vec<u8>>> {
+        self.open_kept(file_id).map(|(_, bytes)| bytes)
     }
 
     /// Delete the file's blob (Discard).
@@ -884,7 +924,7 @@ mod content_id_tests {
     #[test]
     fn a_draft_at_the_opened_content_shows_no_band_and_is_dropped() {
         let (fake, r) = store();
-        assert!(r.keep_at("f", 4, Some(0), &bytes("same")));
+        assert!(r.keep_at("f", 4, None, Some(0), &bytes("same")));
         assert!(r.offer_against("f", Some((4, 0))).is_none());
         assert!(fake.0.lock().unwrap().is_empty());
     }
@@ -892,11 +932,11 @@ mod content_id_tests {
     #[test]
     fn a_differing_draft_shows_the_band_and_restores_without_the_stamp() {
         let (fake, r) = store();
-        assert!(r.keep_at("f", 4, Some(7), &bytes("typed")));
+        assert!(r.keep_at("f", 4, None, Some(7), &bytes("typed")));
         assert!(r.offer_against("f", Some((4, 0))).is_some());
         assert_eq!(r.restore("f").unwrap().as_slice(), b"typed");
         // Another base version: not the opened document either.
-        assert!(r.keep_at("g", 3, Some(0), &bytes("older")));
+        assert!(r.keep_at("g", 3, None, Some(0), &bytes("older")));
         assert!(r.offer_against("g", Some((4, 0))).is_some());
         assert_eq!(fake.0.lock().unwrap().len(), 2);
     }
@@ -932,7 +972,7 @@ mod content_id_tests {
         assert!(!r.drop_if_same("g", b"same"));
         assert!(r.offer_against("g", Some((4, 0))).is_some());
         // A stamped draft is judged by its content id, not by bytes.
-        assert!(r.keep_at("h", 4, Some(7), &bytes("same")));
+        assert!(r.keep_at("h", 4, None, Some(7), &bytes("same")));
         assert!(!r.drop_if_same("h", b"same"));
     }
 

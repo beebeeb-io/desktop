@@ -1164,11 +1164,19 @@ impl OfficeView {
     }
 
     /// As `set_recovery`, for a session opened on the restored draft (no saved content id holds it).
-    pub(crate) fn set_recovery_restored(&mut self, recovery: recovery::Recovery, file_id: &str, base: i64) {
+    /// `after`: the save the draft was typed after, while its upload is not known to have landed.
+    pub(crate) fn set_recovery_restored(
+        &mut self,
+        recovery: recovery::Recovery,
+        file_id: &str,
+        base: i64,
+        after: Option<String>,
+    ) {
         self.set_recovery(recovery, file_id, base);
         // The offer is answered with this session.
         self.offer.set(Some(false));
         if let Some(tap) = &mut self.tap {
+            tap.based_on(base, after);
             // The flush stamps nothing either: the draft's ids mean nothing against a saved version.
             tap.not_clean();
         }
@@ -1718,13 +1726,14 @@ impl OfficeView {
         }
     }
 
-    /// What is typed goes on from version `base` ([`recovery::Tap::based_on`]). Typed past the last save: a fresh snapshot
-    /// is asked, so the draft on this PC names that version too.
-    pub(crate) fn went_on_from(&mut self, base: i64) {
+    /// What is typed goes on from version `base`, and from the save `after` while its upload is not known to have landed
+    /// ([`recovery::Tap::based_on`]). Typed past the last save: a fresh snapshot is asked, so the draft on this PC names
+    /// them too.
+    pub(crate) fn went_on_from(&mut self, base: i64, after: Option<String>) {
         let Some(tap) = &mut self.tap else {
             return;
         };
-        if !(tap.based_on(base) && tap.typed_on()) || self.offer_waits() || !self.can_edit() {
+        if !(tap.based_on(base, after) && tap.typed_on()) || self.offer_waits() || !self.can_edit() {
             return;
         }
         if let Some(host) = self.host.get_mut() {

@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::office_recovery::{RecoveryEntry, RecoveryRefused};
-use beebeeb_engine::app::viewer_api::{LocalCopy, OpenFileError, OpenFileFacts, OpenedFile};
+use beebeeb_engine::app::viewer_api::{
+    LocalCopy, OnThisPc, OpenFileError, OpenFileFacts, OpenedFile, OpenedLocalCopy, StagedSave,
+};
 use beebeeb_engine::app::viewer_edit_api::{EditFacts, EditRefused, NewCopy, SaveEnd};
 use beebeeb_office_protocol::check;
 use beebeeb_office_protocol::office::{
@@ -398,6 +400,12 @@ struct EngineState {
     copied_under: Vec<u64>,
     /// Every file came in through a file request.
     received: bool,
+    /// The copy on this PC is the staged copy of a save that waits for its upload.
+    staged: Option<StagedSave>,
+    /// The opening's latest save whose upload has not landed (`ViewerEngine::unlanded_save`).
+    unlanded: Option<String>,
+    /// A restored draft was not typed after the waiting save another program made (`ViewerEngine::restores`).
+    restores: bool,
 }
 
 struct TestEngine {
@@ -434,6 +442,9 @@ impl TestEngine {
                 discarded: Vec::new(),
                 copied_under: Vec::new(),
                 received: false,
+                staged: None,
+                unlanded: None,
+                restores: false,
             }),
         })
     }
@@ -516,13 +527,16 @@ impl ViewerEngine for TestEngine {
 
     fn facts(&self, file_id: &str) -> Result<OpenFileFacts, OpenFileError> {
         let (name, size) = self.size_of(file_id).ok_or(OpenFileError::NotFound)?;
+        let unsent = {
+            let s = self.s();
+            s.staged.is_some() || (s.new_unreadable && file_id.starts_with("new"))
+        };
         Ok(OpenFileFacts {
             session: self.session_turn(),
             name,
             folders: Vec::new(),
             size,
-            on_this_pc: (self.s().new_unreadable && file_id.starts_with("new"))
-                .then_some(beebeeb_engine::app::viewer_api::OnThisPc::NotSentYet),
+            on_this_pc: unsent.then_some(OnThisPc::NotSentYet),
             unsettled_here: false,
         })
     }
@@ -552,6 +566,16 @@ impl ViewerEngine for TestEngine {
     fn local(&self, file_id: &str, _max_bytes: u64, _cancel: &AtomicBool) -> Result<LocalCopy, OpenFileError> {
         if self.s().new_unreadable && file_id.starts_with("new") {
             return Err(OpenFileError::CopyNotReadable);
+        }
+        let staged = self.s().staged;
+        if let Some(staged) = staged {
+            let (_, size) = self.size_of(file_id).ok_or(OpenFileError::NotFound)?;
+            return Ok(LocalCopy::Opened(OpenedLocalCopy {
+                session: self.session_turn(),
+                bytes: Zeroizing::new(vec![0; size as usize]),
+                copy: OnThisPc::NotSentYet,
+                staged: Some(staged),
+            }));
         }
         Ok(LocalCopy::NotHere)
     }
@@ -610,6 +634,14 @@ impl ViewerEngine for TestEngine {
 
     fn save_landed(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<i64> {
         self.s().landed
+    }
+
+    fn unlanded_save(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<String> {
+        self.s().unlanded.clone()
+    }
+
+    fn restores(&self, _session: SessionGeneration, _file_id: &str, _opening: u64, _after: Option<&str>) -> bool {
+        self.s().restores
     }
 
     /// The engine's rule in short: a save from a version older than the file's is a conflict and stores nothing.
@@ -2723,6 +2755,41 @@ fn a_restore_saves_from_the_blobs_version_so_a_newer_one_conflicts() {
         "the newer version is not overwritten: {settled:?}"
     );
     assert!(e.engine.s().stored.is_empty());
+}
+
+/// A document that opened on a save another program made, not sent yet: the draft of what was typed here stays and is
+/// offered. Restored, the window has nothing of that save any more, and the next Save goes from the draft's version.
+#[test]
+fn a_restore_over_another_programs_waiting_save_saves_from_the_drafts_version() {
+    let engine = TestEngine::new(&[("f1", "Invented.docx", 64)]);
+    {
+        let mut s = engine.s();
+        s.blobs.insert("f1".into(), (86_400 * 100, 3, b"KEPT".to_vec()));
+        s.staged = Some(StagedSave {
+            base: 3,
+            // Made after the draft was.
+            saved_at: 86_400 * 200,
+            uploading: false,
+            only_here: false,
+            continued: true,
+            own: false,
+        });
+        s.unlanded = Some("w".into());
+        s.restores = true;
+    }
+    let mut e = editor_over(engine, "Invented.docx");
+    assert!(e.source.office_unsent_save("f1").is_some(), "opened on the waiting save");
+    assert!(e.source.office_recovery("f1").is_some(), "what was typed here is offered");
+    assert!(e.source.office_restore("f1"));
+    assert!(e.source.office_unsent_save("f1").is_none(), "that save is not this document's");
+    e.fake.set(open_state(OfficeKind::Docx));
+    e.source.poll("f1");
+    // The window may know a later version by now: the draft's own counts.
+    assert!(matches!(e.source.save_document("f1", 4), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK restored", 4);
+    until_settled(&mut e.source, "f1", || {});
+    assert_eq!(e.engine.s().stored, vec![("f1".to_string(), b"PK restored".to_vec(), 3)]);
 }
 
 /// "Save as a new version anyway" answers the question about a restored draft's version once: the save after it goes on

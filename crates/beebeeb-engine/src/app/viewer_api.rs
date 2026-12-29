@@ -312,6 +312,9 @@ pub struct StagedSave {
     /// is that opening's own ([`super::viewer_edit_api::EditFacts::own`]). `false`: read for no opening, or the save
     /// is held back (parked), and a save after it is refused until it is settled.
     pub continued: bool,
+    /// The save was made in this app's own editor. `false`: another program made it, or it is not known (a save an
+    /// earlier version of the app queued, a new file's own upload).
+    pub own: bool,
 }
 
 /// What reading the copy on this computer came to.

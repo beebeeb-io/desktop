@@ -117,6 +117,7 @@ fn a_save_waiting_for_its_upload_is_what_the_next_open_reads_and_it_says_so() {
     let staged = copy.staged.expect("read from the staged copy");
     assert_eq!(staged.base, 4, "made from the version the local state holds");
     assert!(staged.continued, "the opening carries the save on");
+    assert!(staged.own, "made in this app's editor");
     assert!(
         !staged.uploading,
         "sync does not run here: the upload waits for the connection"
@@ -363,13 +364,9 @@ fn a_parked_save_is_read_but_not_carried_on() {
     );
 }
 
-/// A change made in another app on a Mac reaches the engine as a File Provider write with its own staged copy: the same
-/// rule reads it (a file the engine's own folder holds no copy of).
-#[test]
-fn a_file_provider_save_waiting_for_its_upload_is_read_too() {
-    let fake = fake("staged-finder");
-    let engine = engine_at(&fake.api.base);
-    let (_dir, _root, db) = note_at(&engine, &fake, 4);
+/// Another program's save of the note, made from version 4, waits in the queue as the op `finder-op`. The answer keeps
+/// its staged copy.
+fn finder_save(db: &StateDb) -> tempfile::TempDir {
     let staging = tempfile::tempdir().unwrap();
     let staged_copy = staging.path().join("finder-write");
     std::fs::write(&staged_copy, b"saved in another app, not sent yet").unwrap();
@@ -397,10 +394,72 @@ fn a_file_provider_save_waiting_for_its_upload_is_read_too() {
         )
         .unwrap();
     assert!(matches!(accepted, AcceptOutcome::Queued { .. }));
+    staging
+}
+
+/// A change made in another app on a Mac reaches the engine as a File Provider write with its own staged copy: the same
+/// rule reads it (a file the engine's own folder holds no copy of).
+#[test]
+fn a_file_provider_save_waiting_for_its_upload_is_read_too() {
+    let fake = fake("staged-finder");
+    let engine = engine_at(&fake.api.base);
+    let (_dir, _root, db) = note_at(&engine, &fake, 4);
+    let _staging = finder_save(&db);
     let copy = opened(local(&engine, NOTE, NO_LIMIT));
     assert_eq!(copy.bytes.as_slice(), b"saved in another app, not sent yet");
     assert_eq!(copy.copy, OnThisPc::NotSentYet);
     assert!(copy.staged.is_some_and(|staged| staged.base == 4 && !staged.continued));
+}
+
+/// A draft typed on version 4 is restored over another program's save: the opening does not send it behind that save.
+/// The save waits until the other one is sent, and is a question then.
+#[test]
+fn a_draft_is_not_sent_behind_another_programs_save() {
+    let fake = fake("staged-draft-elsewhere");
+    let engine = engine_at(&fake.api.base);
+    let (_dir, _root, db) = note_at(&engine, &fake, 4);
+    let _staging = finder_save(&db);
+    let session = engine.acct.session_generation();
+    let opening = engine.viewer_opening(session, NOTE);
+    let staged = opened(open_for(&engine, opening)).staged.expect("read from the staged copy");
+    assert!(staged.continued && !staged.own);
+
+    assert!(engine.viewer_opening_restores(session, NOTE, opening, None));
+    let typed = package("word/INVENTED-TYPED.xml");
+    assert_eq!(save(&engine, &typed, 4, opening), Err(EditRefused::EarlierChangeNotSent));
+
+    // The other program's save lands as version 5.
+    db.test_execute(
+        "INSERT INTO landed_writes (write_id, file_id, version, landed_at)
+         SELECT write_id, file_id, 5, 9999999999 FROM operation_queue WHERE op_id = 'finder-op'",
+    )
+    .unwrap();
+    db.test_execute("DELETE FROM operation_queue WHERE op_id = 'finder-op'").unwrap();
+    set_current_version(&db, NOTE, 5);
+    assert_eq!(
+        save(&engine, &typed, 4, opening),
+        Ok(SaveEnd::Conflict { theirs: 5, refused: None })
+    );
+}
+
+/// What was typed on another program's save names that save, so restoring it leaves the opening as it is: its save goes
+/// after the other one.
+#[test]
+fn what_was_typed_on_another_programs_save_goes_after_it() {
+    let fake = fake("staged-draft-after-elsewhere");
+    let engine = engine_at(&fake.api.base);
+    let (_dir, _root, db) = note_at(&engine, &fake, 4);
+    let _staging = finder_save(&db);
+    let session = engine.acct.session_generation();
+    let opening = engine.viewer_opening(session, NOTE);
+    assert!(opened(open_for(&engine, opening)).staged.is_some_and(|staged| staged.continued));
+    let after = engine.viewer_unlanded_save(session, NOTE, opening);
+    assert!(after.is_some());
+    assert!(!engine.viewer_opening_restores(session, NOTE, opening, after.as_deref()));
+    assert_eq!(
+        save(&engine, &package("word/INVENTED-TYPED.xml"), 4, opening),
+        Ok(SaveEnd::Queued { base: 4 })
+    );
 }
 
 /// The media stream asks for the copy by its place in the engine's own folder and the proof of a download asks for the
