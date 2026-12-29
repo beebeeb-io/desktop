@@ -1508,7 +1508,8 @@ pub struct AccountOnThisPc {
     pub current: bool,
 }
 
-/// Why a switch, an "Add another account" or a sign-out of a parked account did nothing.
+/// Why a switch, an "Add another account" or a sign-out of a parked account was not done. Only [`Self::StoreHalfway`]
+/// comes after something was removed or moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchRefused {
     /// No such account is signed in on this PC (or its parked session is gone).
@@ -1521,6 +1522,8 @@ pub enum SwitchRefused {
     CurrentUnknown,
     /// The credential store refused; what was there stays.
     Store,
+    /// The credential store stopped answering part way: something was removed or moved, and the next start finishes it.
+    StoreHalfway,
 }
 
 impl SwitchRefused {
@@ -1532,6 +1535,7 @@ impl SwitchRefused {
             Self::EngineStillRunning => "engine still running",
             Self::CurrentUnknown => "current unknown",
             Self::Store => "store",
+            Self::StoreHalfway => "store unfinished",
         }
     }
 
@@ -1543,6 +1547,7 @@ impl SwitchRefused {
             Self::EngineStillRunning => "Beebeeb could not stop syncing in time. Try again in a moment.",
             Self::CurrentUnknown => "Beebeeb is still checking this account. Try again in a moment.",
             Self::Store => concat!("Beebeeb could not reach ", device_word!(), "'s credential store. Nothing was changed."),
+            Self::StoreHalfway => concat!("Beebeeb could not finish this, because ", device_word!(), "'s credential store did not answer. Quit and reopen Beebeeb, then try again."),
         }
     }
 }
@@ -1618,7 +1623,9 @@ impl<C: CredentialStores> Engine<C> {
         let moved = self.runtime.block_on(async {
             let _step = self.session_ending_step().await;
             self.leave_current_session().await?;
+            // The account in use has left by now.
             self.take_parked_session(user_id)
+                .map_err(|why| if why == SwitchRefused::Store { SwitchRefused::StoreHalfway } else { why })
         });
         if let Err(why) = moved {
             self.publish();
@@ -1632,18 +1639,27 @@ impl<C: CredentialStores> Engine<C> {
     /// parked session and its key slot are forgotten. The current account and every other one stay as they are.
     /// The current account signs out through the plain sign-out.
     ///
-    /// Once its session token is gone the account is signed out, also when the store kept something else of it: that
-    /// is noted, and the next start removes it (`unfinished_sign_out`).
+    /// The session token goes first, and nothing else is touched while it cannot be removed: the account then still
+    /// waits with its key and its session. Once the token is gone the account is signed out, also when the store kept
+    /// something else of it: that is noted, and the next start removes it (`unfinished_sign_out`).
     pub fn sign_out_parked_account(&self, user_id: &str) -> Result<(), SwitchRefused> {
+        let user_id = user_id.trim();
         let store = self.parked_store(user_id).ok_or(SwitchRefused::NotOnThisPc)?;
         let token = store.load_session_token().map_err(|_| SwitchRefused::Store)?;
         // Noted before anything is removed, so the next start finishes a sign-out that stopped part way. While the token is
         // still there, the next start only drops the note.
-        let noted = self.note_account_to_forget(user_id.trim());
-        let cleared = clear_parked(&store);
-        let mut vault = self.vault();
-        let forgotten = vault.forget_account_key(user_id.trim());
-        // Also when the store refused: a token that left the slot could not be ended later.
+        let noted = self.note_account_to_forget(user_id);
+        // The token first and alone: while it is there the account still waits, and then it keeps its key and its session.
+        let removed = store.delete_session_token();
+        let gone = match store.load_session_token() {
+            Ok(Some(_)) => {
+                self.drop_account_to_forget(user_id);
+                return Err(SwitchRefused::Store);
+            }
+            Ok(None) => true,
+            Err(_) => removed.is_ok(),
+        };
+        // Also when the store no longer says whether the token is gone: one that left the slot could not be ended later.
         if let Some(token) = token {
             // Recorded as owed before this returns; the server is asked by a task of its own (task 1886).
             self.runtime.block_on(async {
@@ -1655,11 +1671,19 @@ impl<C: CredentialStores> Engine<C> {
                 );
             });
         }
-        let kept_something = cleared.is_err() || forgotten.is_err();
-        if kept_something && !(matches!(store.load_session_token(), Ok(None)) && noted) {
-            return Err(SwitchRefused::Store);
+        if !gone {
+            // The key and the lock settings stay: the next start takes them when the token is gone, else drops the note.
+            self.publish();
+            return Err(SwitchRefused::StoreHalfway);
         }
-        self.unlist_parked(user_id.trim());
+        let cleared = clear_parked(&store);
+        let forgotten = self.vault().forget_account_key(user_id);
+        let kept_something = cleared.is_err() || forgotten.is_err();
+        if kept_something && !(noted || self.note_account_to_forget(user_id)) {
+            self.publish();
+            return Err(SwitchRefused::StoreHalfway);
+        }
+        self.unlist_parked(user_id);
         self.forget_kept_marks_of(user_id);
         self.wipe_office_recovery_aside(user_id);
         if kept_something {
@@ -1667,7 +1691,7 @@ impl<C: CredentialStores> Engine<C> {
                 "account switch: the credential store kept something of a signed-out account; the next start removes it"
             );
         } else {
-            self.drop_account_to_forget(user_id.trim());
+            self.drop_account_to_forget(user_id);
             tracing::info!("account switch: an account signed in on this PC was signed out");
         }
         self.publish();
@@ -1683,7 +1707,8 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// The current session out of the install slot and memory, kept whole in its parked slot; its key kept in its R4
-    /// slot. Under the session step. A refusal leaves the install slot as it was.
+    /// slot. Under the session step. A refusal leaves the install slot as it was, except `StoreHalfway`: the session
+    /// was already leaving it.
     async fn leave_current_session(&self) -> Result<(), SwitchRefused> {
         if self.office_unsaved_count() > 0 {
             return Err(SwitchRefused::UnsavedEdits);
@@ -1735,7 +1760,7 @@ impl<C: CredentialStores> Engine<C> {
         self.remember_session_user_id(None);
         self.acct.auth_health.note_result(None);
         self.set_auth_present(false);
-        cleared.map_err(|_| SwitchRefused::Store)
+        cleared.map_err(|_| SwitchRefused::StoreHalfway)
     }
 
     /// The working key still tagged `user_id`'s goes from the install slot once its kept copy reads back. A key left

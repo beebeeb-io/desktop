@@ -243,6 +243,15 @@ fn another_app(products: &[(ProductKind, ProductState)]) -> bool {
         .any(|(kind, state)| *kind != ProductKind::Drive && *state == ProductState::SignedIn)
 }
 
+/// A Mac deletes an app without asking it, so the sign-in stays behind. Windows asks when Beebeeb is uninstalled.
+fn deleting_is_no_sign_out() -> Option<&'static str> {
+    cfg!(target_os = "macos").then_some(concat!(
+        "Deleting the app does not sign you out on ",
+        beebeeb_engine::device_word!(),
+        ". Sign out first if you give the Mac to someone else."
+    ))
+}
+
 /// The last group: sign out of Drive, sign out of all apps (with another app signed in), and Delete.
 fn leaving(source: &dyn AccountSource, products: &[(ProductKind, ProductState)], t: &Theme) -> Option<El> {
     let facts = source.security_facts();
@@ -296,7 +305,8 @@ fn leaving(source: &dyn AccountSource, products: &[(ProductKind, ProductState)],
             }),
         );
     }
-    (!rows.is_empty()).then(|| group("group-account-leaving", Some("Sign out and delete"), rows, None, t))
+    let note = if facts.can_sign_out { deleting_is_no_sign_out() } else { None };
+    (!rows.is_empty()).then(|| group("group-account-leaving", Some("Sign out and delete"), rows, note, t))
 }
 
 fn try_again(t: &Theme) -> El {
