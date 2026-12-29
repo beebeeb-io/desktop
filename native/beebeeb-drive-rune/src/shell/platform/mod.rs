@@ -107,8 +107,12 @@ pub enum TrayEvent {
     ShutdownCancelled,
     /// Something outside asked the app to close (`taskkill` without /F, Restart Manager).
     CloseRequested,
-    /// The operating system's session was locked (Win+L, or Windows' own lock): the away lock's event.
+    /// The operating system's session was locked (Win+L, Windows' own lock, or a Mac's locked screen): the away lock's
+    /// event.
     SessionLocked,
+    /// The display went to sleep, or the computer is about to (a Mac says both): the person left it. Locks only with
+    /// "Immediately".
+    ScreenOff,
     /// The PC woke from sleep or hibernation: how long it was away, its time without input before it slept and the
     /// sleep itself (the away lock's event; a wake's own key press is input, so the idle count alone would miss it).
     Resumed { away: std::time::Duration },
@@ -263,6 +267,9 @@ pub trait Platform: Send + Sync {
     fn adopt_autostart(&self) -> Result<bool, PlatformError> {
         Ok(false)
     }
+    /// macOS: while the login item is on, the system does not open the app a second time after a login by itself.
+    /// Called once the event loop runs. Nothing elsewhere.
+    fn leave_reopening_to_the_login_item(&self) {}
     /// Called once the flyout's native window exists, still hidden: keeps it out of the
     /// taskbar and Alt+Tab where the OS needs telling.
     fn adopt_flyout_window(&self, _window: &rune::WindowHandle) {}

@@ -633,6 +633,19 @@ fn sync_sidebar(s: &mut State) {
     s.shell.sidebar_seen = s.sidebar_section;
 }
 
+/// The session moved the route by itself (a sign-out, another account, a link that waited for the unlock): the sidebar
+/// marks the page that shows. A press that waits for this poll is left to it.
+fn follow_the_route(s: &mut State) -> bool {
+    let Some(shown) = sidebar_for(s.shell.app.route().section) else {
+        return false;
+    };
+    if s.sidebar_section != s.shell.sidebar_seen || s.sidebar_section == shown {
+        return false;
+    }
+    sync_sidebar(s);
+    true
+}
+
 /// The one way a frame changes what the window shows: a click on a section, a folder, the
 /// back chevron, the gear.
 pub fn dispatch(s: &mut State, event: Event) -> Outcome {
@@ -871,6 +884,7 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // (Only while a first run shows: whose it is.)
     let first_run_of = s.setup.is_some().then(|| s.shell.app.account().map(str::to_string));
     changed |= s.shell.refresh();
+    changed |= follow_the_route(s);
     let first_run_shows = s.shell.app.gate() == super::app::GateState::FirstRun;
     if s.shell.app.gate() == gate_before && s.setup_source.is_some() {
         // Another account under the same gate: the first run is the new session's, from its first step. And a
@@ -1720,13 +1734,21 @@ pub fn on_tray(s: &mut State, event: TrayEvent, tx: &mut Tx) {
                 quit_now(tx);
             }
         }
-        // Windows locked this session: the engine decides whether the app locks (app lock on).
+        // The system locked this session: the engine decides whether the app locks (app lock on).
         TrayEvent::SessionLocked => {
             note_last_letters(s);
             let shell = &mut s.shell;
             shell
                 .away
                 .event(Away::SessionLocked, &shell.actions, shell.wiring.main.as_ref());
+        }
+        // The display went off, or the computer goes to sleep: the person left, which locks only with "Immediately".
+        TrayEvent::ScreenOff => {
+            note_last_letters(s);
+            let shell = &mut s.shell;
+            shell
+                .away
+                .event(Away::LeftTheApp, &shell.actions, shell.wiring.main.as_ref());
         }
         // The PC woke: how long it was away goes to the engine as idle time, before the wake's own
         // key press can count as input (a review finding).
@@ -2021,6 +2043,14 @@ pub(super) fn quit_finished() {
 /// forward. True: Rune's default would bring back "the window hidden last", which can be the
 /// flyout.
 pub fn on_reopen(s: &mut State, _has_visible: bool, _tx: &mut Tx) -> bool {
+    // Said once per run: a window right after a login is then told from one the login itself brought.
+    #[cfg(target_os = "macos")]
+    {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::SeqCst) {
+            log("start: the system asked for the window");
+        }
+    }
     s.shell.open_main();
     true
 }

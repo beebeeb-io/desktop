@@ -10,8 +10,9 @@
 //!   time could lock next; the poll arms ONE wake for then (`Tx::wake_after`, which polls a hidden window too), never
 //!   a timer thread, and never more often than [`LOOK_AT_MOST_EVERY`] apart, so a delay changed in Settings (or app
 //!   lock turned on) is followed within that, without a restart.
-//! - **Events.** Windows' session lock (the tray's [`TrayEvent::SessionLocked`]) and the main window closing to the
-//!   tray are said to the engine at once; it decides whether they lock. So is a wake from sleep
+//! - **Events.** Windows' session lock or a Mac's locked screen (the tray's [`TrayEvent::SessionLocked`]), and the main
+//!   window closing to the tray or a Mac's display going off ([`TrayEvent::ScreenOff`]), are said to the engine at
+//!   once; it decides whether they lock. So is a wake from sleep
 //!   ([`TrayEvent::Resumed`]), as idle time: the PC's time without input before it slept plus the sleep, measured by
 //!   the tray at the suspend and the resume, so the wake's own key press cannot hide it.
 //! - **A gap.** Windows may not send the suspend broadcast (a Modern Standby PC sends it only to a window that
@@ -50,6 +51,7 @@
 //!
 //! [`Platform::idle_for`]: super::platform::Platform::idle_for
 //! [`TrayEvent::SessionLocked`]: super::platform::TrayEvent::SessionLocked
+//! [`TrayEvent::ScreenOff`]: super::platform::TrayEvent::ScreenOff
 //! [`TrayEvent::Resumed`]: super::platform::TrayEvent::Resumed
 //! [`ShellActions::screen_open`]: super::actions::ShellActions::screen_open
 

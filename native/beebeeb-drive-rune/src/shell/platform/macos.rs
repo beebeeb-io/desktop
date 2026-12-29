@@ -16,6 +16,8 @@ mod autostart;
 mod control_socket;
 #[path = "macos_fp/mod.rs"]
 pub(crate) mod macos_fp;
+#[path = "macos_screen_lock.rs"]
+mod screen_lock;
 #[path = "macos_tray.rs"]
 mod tray;
 
@@ -26,6 +28,7 @@ impl Platform for MacPlatform {
         "macos"
     }
     fn create_tray(&self, model: &TrayModel, on_event: TrayHandler) -> Result<Box<dyn TrayIcon>, PlatformError> {
+        screen_lock::watch(on_event.clone());
         tray::create_tray(model, on_event)
     }
     fn adopt_flyout_window(&self, window: &rune::WindowHandle) {
@@ -48,6 +51,9 @@ impl Platform for MacPlatform {
     }
     fn adopt_autostart(&self) -> Result<bool, PlatformError> {
         autostart::adopt_autostart()
+    }
+    fn leave_reopening_to_the_login_item(&self) {
+        autostart::leave_reopening_to_the_login_item();
     }
     fn can_print_key_sheet(&self) -> bool {
         true

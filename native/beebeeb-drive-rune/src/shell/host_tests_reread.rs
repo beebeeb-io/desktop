@@ -705,3 +705,45 @@ fn a_lock_at_the_top_of_files_returns_to_the_top() {
     gate(&engine, &mut rt, GateState::Ready);
     shows_the_top(&rt);
 }
+
+/// A press on "Shared" in the sidebar, taken by the window's poll.
+fn press_shared(rt: &mut Runtime<State>) {
+    rt.update(|s, _| s.sidebar_section = SidebarSection::Shared);
+    settle(rt);
+    marks(rt, SidebarSection::Shared, Section::Shared);
+}
+
+/// The sidebar marks `sidebar`, and the window shows `section`.
+fn marks(rt: &Runtime<State>, sidebar: SidebarSection, section: Section) {
+    assert_eq!(rt.state.sidebar_section, sidebar);
+    assert_eq!(rt.state.shell.app.route().section, section);
+}
+
+#[test]
+fn after_a_sign_out_the_sidebar_marks_files_and_shared_opens_again() {
+    let (engine, mut rt) = window_in(&Tree::default(), None);
+    press_shared(&mut rt);
+    gate(&engine, &mut rt, GateState::SignedOut);
+    gate(&engine, &mut rt, GateState::Ready);
+    marks(&rt, SidebarSection::Files, Section::Files);
+    press_shared(&mut rt);
+}
+
+#[test]
+fn a_lock_keeps_the_marked_page() {
+    let (engine, mut rt) = window_in(&Tree::default(), None);
+    press_shared(&mut rt);
+    gate(&engine, &mut rt, GateState::Locked);
+    gate(&engine, &mut rt, GateState::Ready);
+    marks(&rt, SidebarSection::Shared, Section::Shared);
+}
+
+#[test]
+fn another_account_gets_files_marked() {
+    let (engine, mut rt) = window_in(&Tree::default(), None);
+    press_shared(&mut rt);
+    gate(&engine, &mut rt, GateState::Locked);
+    engine.set_account("user-b");
+    gate(&engine, &mut rt, GateState::Ready);
+    marks(&rt, SidebarSection::Files, Section::Files);
+}

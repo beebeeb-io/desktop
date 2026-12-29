@@ -84,3 +84,17 @@ fn a_legacy_agent_is_found_in_the_given_folder_only() {
     assert!(legacy_agent_in(&dir).is_some());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn reopening_is_asked_and_taken_back_in_pairs() {
+    let left = AtomicBool::new(false);
+    for (on, call) in [
+        (false, None),
+        (true, Some(true)),
+        (true, None),
+        (false, Some(false)),
+        (false, None),
+    ] {
+        assert_eq!(change(&left, on), call);
+    }
+}

@@ -265,6 +265,10 @@ fn with_app_lock_off_nothing_locks_neither_idle_nor_the_os_lock() {
         LockState::Open,
         "app lock off: nothing ever locks"
     );
+    let before = away(&mut live.rt).answered;
+    live.rt.update(|s, tx| host::on_tray(s, TrayEvent::ScreenOff, tx));
+    answers(&mut live, before + 1);
+    assert_eq!(live.engine.lock_state(), LockState::Open, "nor the display going off");
 }
 
 #[test]
@@ -397,6 +401,26 @@ fn leaving_the_app_locks_only_with_immediately() {
         .unwrap();
     away(&mut live.rt).event(Away::LeftTheApp, &actions, None);
     until(&mut live, "leaving did not lock", |live| {
+        live.engine.lock_state() == LockState::ScreenLocked
+    });
+}
+
+#[test]
+fn the_display_going_off_locks_only_with_immediately() {
+    let mut live = live();
+    let before = away(&mut live.rt).answered;
+    live.rt.update(|s, tx| host::on_tray(s, TrayEvent::ScreenOff, tx));
+    answers(&mut live, before + 1);
+    assert_eq!(
+        live.engine.lock_state(),
+        LockState::Open,
+        "five minutes: they go on counting"
+    );
+    live.engine
+        .set_lock_after_for(live.engine.session_turn(), LockAfter::Immediately, None)
+        .unwrap();
+    live.rt.update(|s, tx| host::on_tray(s, TrayEvent::ScreenOff, tx));
+    until(&mut live, "the display going off did not lock", |live| {
         live.engine.lock_state() == LockState::ScreenLocked
     });
 }
