@@ -73,9 +73,7 @@ impl<C: CredentialStores> Engine<C> {
             };
             made += 1;
             // A draft written again meanwhile holds other words: it stays.
-            if self.take_office_snapshot_for(session, id).is_ok_and(|now| *now == *plain) {
-                let _ = self.discard_office_snapshot_for(session, id);
-            }
+            let _ = self.discard_office_snapshot_if_same(session, id, &plain);
             if of.is_some_and(|of| of.shared)
                 && let Ok(state) = self.local_state_for_changes()
                 && state.session() == session

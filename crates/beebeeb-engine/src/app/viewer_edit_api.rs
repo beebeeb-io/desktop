@@ -446,6 +446,9 @@ fn settle_carried(
             (save, fate)
         })
         .collect();
+    // In the order they were stored, also one that was noted after the others were asked about.
+    let order = store.ops_of(file_id, epoch);
+    let place = |op_id: &str| order.iter().position(|op| op == op_id).unwrap_or(usize::MAX);
     with_saves(store, file_id, session, epoch, |saves| {
         let mut waiting = Vec::new();
         for (save, fate) in looked {
@@ -466,7 +469,9 @@ fn settle_carried(
                 _ => continue,
             };
             // The window waits for the last save made before the lock, unless this opening has made one since.
-            if save.op_id == last && saves.latest.is_none() {
+            if save.op_id == last
+                && saves.latest.as_ref().is_none_or(|latest| place(&latest.op_id) < place(&save.op_id))
+            {
                 saves.latest = Some(LatestSave {
                     op_id: save.op_id.clone(),
                     landed,
@@ -476,7 +481,8 @@ fn settle_carried(
                 waiting.push(save);
             }
         }
-        saves.queued.splice(0..0, waiting);
+        saves.queued.extend(waiting);
+        saves.queued.sort_by_key(|queued| place(&queued.op_id));
     });
 }
 
@@ -1214,6 +1220,11 @@ impl<C: CredentialStores> Engine<C> {
         while self.is_syncing() && Instant::now() < deadline {
             use viewer_edit_landing::{look_with_head, Fate};
             match state.with(|db| look_with_head(db, file_id, &queued, base, head)) {
+                // The server refused it before: it is not sent by itself.
+                Err(_) | Ok(Err(_)) if parked_stale => {
+                    forget();
+                    return Err(EditRefused::Failed);
+                }
                 // Stored: only what became of it cannot be asked any more.
                 Err(_) | Ok(Err(_)) => return Ok(SaveEnd::Queued { base }),
                 Ok(Ok(Fate::Landed(version))) => {
@@ -1559,19 +1570,21 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Result<NewCopy, EditRefused> {
         let name = target.filename.clone();
         let held = anonymous_file(bytes).ok_or(EditRefused::Failed)?;
-        let outcome = state
-            .with_shared(|db| {
-                let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
-                let mut bridge = EngineBridge::new(self.identity, db, api);
-                if let Some((file_id, op_ids)) = replaces {
-                    bridge = bridge.with_superseded(file_id, op_ids);
-                }
+        // Kept outside the step: a session that moves on right after the file was queued does not take its answer.
+        let mut queued = None;
+        let _ = state.with_shared(|db| {
+            let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
+            let mut bridge = EngineBridge::new(self.identity, db, api);
+            if let Some((file_id, op_ids)) = replaces {
+                bridge = bridge.with_superseded(file_id, op_ids);
+            }
+            queued = Some(
                 bridge
                     .queue_file_provider_create_from(target, Some(&held))
-                    .map(|write| write.outcome)
-            })
-            .map_err(|_| EditRefused::NotSignedIn)?
-            .map_err(|_| EditRefused::Failed)?;
+                    .map(|write| write.outcome),
+            );
+        });
+        let outcome = queued.ok_or(EditRefused::NotSignedIn)?.map_err(|_| EditRefused::Failed)?;
         match outcome {
             FinderWriteOutcome::Queued { file_id: Some(id), .. } => {
                 let only_here = matches!(state.with(|db| db.is_new_in_share(&id)), Ok(Ok(true)));

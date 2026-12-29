@@ -831,6 +831,8 @@ pub(crate) enum Keeping {
     Uploading,
     /// The last save is kept on this PC only, and nothing sends it.
     OnlyHere,
+    /// The last save is a new file in Files: the one that is open can not be changed any more.
+    InFiles,
     /// The last save found a newer version; the question is open (DW-1554).
     Conflict,
     /// The editor did not start: the file is shown by nothing here (DW-1556).
@@ -863,7 +865,7 @@ fn status_at(file: &OpenFile, doc: Option<&WordDoc>, keeping: Keeping, saved_at:
         (
             super::source::Body::Doc(d),
             None,
-            Keeping::Saved | Keeping::Queued | Keeping::Uploading | Keeping::OnlyHere | Keeping::Unsaved | Keeping::Saving | Keeping::Conflict,
+            Keeping::Saved | Keeping::Queued | Keeping::Uploading | Keeping::OnlyHere | Keeping::InFiles | Keeping::Unsaved | Keeping::Saving | Keeping::Conflict,
         ) => Some(d),
         _ => None,
     };
@@ -919,6 +921,7 @@ fn status_at(file: &OpenFile, doc: Option<&WordDoc>, keeping: Keeping, saved_at:
         (Keeping::Queued, _) => crate::frames::office::edit::save::QUEUED_STATUS.to_string(),
         (Keeping::Uploading, _) => crate::frames::office::edit::save::UPLOADING_TOAST.to_string(),
         (Keeping::OnlyHere, _) => crate::frames::office::edit::save::ONLY_HERE_TOAST.to_string(),
+        (Keeping::InFiles, _) => crate::frames::office::edit::save::IN_FILES_STATUS.to_string(),
         (Keeping::Conflict, _) => "not saved \u{00B7} conflict".to_string(),
         (Keeping::NoEditor, _) | (Keeping::Saved, None) => "read-only for now".to_string(),
     };

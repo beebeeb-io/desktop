@@ -394,6 +394,20 @@ impl<'a> Store<'a> {
 
     pub(crate) fn discard(&self, file_id: &str) -> Result<(), RecoveryRefused> {
         let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        self.remove(file_id)
+    }
+
+    /// [`Self::discard`], only while the blob still holds `plain`: a draft written meanwhile stays.
+    pub(crate) fn discard_if_same(&self, file_id: &str, plain: &[u8]) -> Result<(), RecoveryRefused> {
+        let _one = WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        if self.take(file_id)?.as_slice() != plain {
+            return Ok(());
+        }
+        self.remove(file_id)
+    }
+
+    /// The blob and its line in the index go. The caller holds [`WRITE`].
+    fn remove(&self, file_id: &str) -> Result<(), RecoveryRefused> {
         let blob = self.blob_path(file_id);
         for path in [blob.clone(), PathBuf::from(format!("{}{NEW_SUFFIX}", blob.display()))] {
             match fs::remove_file(&path) {
@@ -583,6 +597,16 @@ impl<C: CredentialStores> Engine<C> {
     /// WRITES (the disk): delete the document's blob.
     pub fn discard_office_snapshot_for(&self, session: SessionGeneration, file_id: &str) -> Result<(), RecoveryRefused> {
         self.recovery_store(session, |s| s.discard(file_id))
+    }
+
+    /// WRITES (the disk): delete the document's blob, only while it still holds `plain`.
+    pub(super) fn discard_office_snapshot_if_same(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+        plain: &[u8],
+    ) -> Result<(), RecoveryRefused> {
+        self.recovery_store(session, |s| s.discard_if_same(file_id, plain))
     }
 
     /// WRITES (the disk), before the session of `user_id` leaves for another account's: its blobs wait for it. `Err`:
