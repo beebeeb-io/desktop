@@ -139,8 +139,8 @@ impl StateDb {
         Ok(went)
     }
 
-    /// The new folder called `name` at the own top level that was not sent yet and has nothing in it.
-    pub fn empty_new_folder_at_the_top(&self, name: &str) -> Result<Option<String>> {
+    /// The new folder called `name` at the own top level that was not sent yet and has nothing in it, and is not in `given`.
+    pub fn empty_new_folder_at_the_top(&self, name: &str, given: &[&str]) -> Result<Option<String>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let mut stmt = conn.prepare_cached(
             "SELECT item.file_id, item.path FROM operation_queue AS q CROSS JOIN files AS item ON item.file_id = q.file_id
@@ -153,7 +153,7 @@ impl StateDb {
         let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
         for row in rows {
             let (file_id, path) = row?;
-            if path_leaf(&path).to_lowercase() == name.to_lowercase() {
+            if path_leaf(&path).to_lowercase() == name.to_lowercase() && !given.contains(&file_id.as_str()) {
                 return Ok(Some(file_id));
             }
         }

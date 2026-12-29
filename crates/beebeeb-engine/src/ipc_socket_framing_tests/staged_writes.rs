@@ -304,9 +304,9 @@ fn a_create_still_in_flight_when_the_socket_stops_keeps_its_copy_until_the_engin
     // that detached work has read it, or the create fails after the fact.
     let mut fx = IpcFixture::start_staged(|_| {});
     let copy = staged_copy(&fx, b"in flight");
+    let mut client = fx.rt.block_on(connect_and_ask_once(&fx));
     let (release, holder) = hold_database(&fx);
     fx.rt.block_on(async {
-        let mut client = fx.connect().await;
         client
             .write_all(&create_request(
                 "late.txt",
@@ -356,9 +356,9 @@ fn a_staged_copy_swapped_for_a_symlink_after_validation_uploads_what_was_handed_
     let copy = staged_copy(&fx, b"handed over");
     let secret = fx.staging_parent().join("not-handed-over.txt");
     std::fs::write(&secret, b"never handed over").unwrap();
+    let mut client = fx.rt.block_on(connect_and_ask_once(&fx));
     let (release, holder) = hold_database(&fx);
     let reply = fx.rt.block_on(async {
-        let mut client = fx.connect().await;
         client
             .write_all(&create_request(
                 "swapped.txt",

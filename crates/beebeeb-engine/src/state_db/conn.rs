@@ -619,7 +619,8 @@ pub(super) fn set_file_contract_state_conn<C: std::ops::Deref<Target = Connectio
         return Ok(());
     };
     // As in `upsert_file_conn`: a full list says of nearly every row what is here already. The time of the last look
-    // (`last_sync_at`) is written with a change only: nothing reads it, and alone it would write every row of the account.
+    // (`last_sync_at`) is written with a change only: alone it would write every row of the account. A landing changes the
+    // version with it (`came_here_last` reads it).
     if (FileContractState {
         last_sync_at: old.last_sync_at,
         ..state.clone()

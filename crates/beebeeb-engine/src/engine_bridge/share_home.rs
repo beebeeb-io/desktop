@@ -211,7 +211,9 @@ impl EngineBridge {
             let leaf = item.path.trim_matches('/').rsplit('/').next().unwrap_or_default();
             let (parent_id, name, path) = if !item.is_dir && files_of[folder_id] > MOST_LOOSE {
                 if !groups.contains_key(folder_id) {
-                    let group = self.group_folder(folder_id, &device, &hhmm, &mut taken).unwrap_or_else(|error| {
+                    // Two folders of one name get two: files of one name in both would meet in one.
+                    let given: Vec<&str> = groups.values().flatten().map(|(id, _)| id.as_str()).collect();
+                    let group = self.group_folder(folder_id, &given, &device, &hhmm, &mut taken).unwrap_or_else(|error| {
                         say_new_items_are_kept(crate::engine_bridge::error_category(error.as_ref()));
                         None
                     });
@@ -255,11 +257,12 @@ impl EngineBridge {
         Ok(went)
     }
 
-    /// The new folder at the top for the files of `folder_id`, called after it: the empty one an earlier refresh made, else
-    /// one made now. Its id and its path; `None`: it could not be queued now.
+    /// The new folder at the top for the files of `folder_id`, called after it: the empty one an earlier refresh made (none of
+    /// `given`, those of this refresh), else one made now. Its id and its path; `None`: it could not be queued now.
     fn group_folder(
         &self,
         folder_id: &str,
+        given: &[&str],
         device: &str,
         hhmm: &str,
         taken: &mut HashSet<String>,
@@ -268,7 +271,7 @@ impl EngineBridge {
             return Ok(None);
         };
         let leaf = folder.path.trim_matches('/').rsplit('/').next().unwrap_or_default();
-        if let Some(id) = self.db.empty_new_folder_at_the_top(leaf)? && let Some(row) = self.db.get_file(&id)? {
+        if let Some(id) = self.db.empty_new_folder_at_the_top(leaf, given)? && let Some(row) = self.db.get_file(&id)? {
             return Ok(Some((id, row.path.trim_matches('/').to_string())));
         }
         let name = home_name(leaf, device, hhmm, taken);

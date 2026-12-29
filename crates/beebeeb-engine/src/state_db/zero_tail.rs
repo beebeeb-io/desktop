@@ -254,6 +254,7 @@ mod tests {
         let landed_at = |id: &str, at: i64| {
             let mut contract = db.get_file_contract_state(id).unwrap().unwrap();
             contract.last_sync_at = at;
+            contract.current_version += 1;
             db.set_file_contract_state(&contract).unwrap();
         };
         for id in ["fetched_a", "fetched_b", "landed", "older", "online"] {

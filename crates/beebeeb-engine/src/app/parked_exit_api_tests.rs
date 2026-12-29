@@ -197,7 +197,7 @@ fn park_a_second(rig: &Rig) {
     let staged = rig.staged.with_file_name("staged-copy-2");
     std::fs::write(&staged, THIS_PC).unwrap();
     rig.engine
-        .local_state()
+        .local_state_for_changes()
         .unwrap()
         .with(|db| {
             db.upsert_file(&FileEntry {
@@ -311,7 +311,7 @@ fn in_a_shared_folder(rig: &Rig) {
         contract.permission_bits = PERMISSION_READ;
     };
     rig.engine
-        .local_state()
+        .local_state_for_changes()
         .unwrap()
         .with(|db| {
             let mut row = db.get_file(FILE).unwrap().unwrap();

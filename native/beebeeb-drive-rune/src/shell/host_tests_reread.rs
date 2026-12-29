@@ -732,6 +732,9 @@ fn after_a_sign_out_the_sidebar_marks_files_and_shared_opens_again() {
 #[test]
 fn a_lock_keeps_the_marked_page() {
     let (engine, mut rt) = window_in(&Tree::default(), None);
+    // The first-time guide would go on after the unlock, on its own page.
+    rt.update(|s, _| crate::frames::signin::setup::guide::skip(s));
+    settle(&mut rt);
     press_shared(&mut rt);
     gate(&engine, &mut rt, GateState::Locked);
     gate(&engine, &mut rt, GateState::Ready);
