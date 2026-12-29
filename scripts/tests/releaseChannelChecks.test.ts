@@ -68,6 +68,14 @@ describe('validateReleaseNotes', () => {
     expect(errors[0]).toContain('exact release version 0.8.30')
   })
 
+  test('0.9.10 notes do not satisfy 0.9.1, and the other way round', () => {
+    for (const [written, wanted] of [['0.9.10', '0.9.1'], ['0.9.1', '0.9.10']]) {
+      const errors = validateReleaseNotes(notes(written, CHANNEL_AWARE_WINDOWS_INSTALL_UPDATE), wanted, 'alpha')
+      expect(errors).toHaveLength(1)
+      expect(errors[0]).toContain(`exact release version ${wanted}`)
+    }
+  })
+
   test('rejects non-semver versions and unknown channels', () => {
     const errors = validateReleaseNotes(notes('0.9.0-beta', CHANNEL_AWARE_WINDOWS_INSTALL_UPDATE), '0.9.0-beta', 'nightly')
     expect(errors.some((e) => e.includes('plain semver'))).toBe(true)

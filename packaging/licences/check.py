@@ -61,7 +61,7 @@ def check(root: Path, staged: Path | None, version: str | None) -> list[str]:
             if f"{url}/tree/{rev}" not in text:
                 bad.append(f"the notice does not offer the source of {url} at {rev} ({rel})")
     if version:
-        if f"release-version: {version}" not in text:
+        if not re.search(rf"(?m)^release-version: {re.escape(version)}\r?$", text):
             bad.append(f"the notice is for another release than {version}")
     for rel, needle in (("packaging/windows/installer.nsi", NAME), ("packaging/windows/build-installer.ps1", NAME)):
         f = root / rel

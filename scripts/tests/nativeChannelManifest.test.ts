@@ -99,6 +99,8 @@ describe('native channel manifest', () => {
     const refused = (text: string, version = '0.9.4', existingRelease = false) => () => shortNotes(text, version, { existingRelease })
     expect(refused('# 0.9.4', '0.9.4', true)).toThrow('no')
     expect(refused(page('0.9.3', '- one'))).toThrow('written for 0.9.3')
+    expect(refused(page('0.9.10', '- one'), '0.9.1')).toThrow('written for 0.9.10')
+    expect(shortNotes(page('0.9.10', '- one'), '0.9.10')).toBe('- one\n')
     expect(refused(page('0.9.4', ''))).toThrow('empty')
     expect(refused(page('0.9.4', Array(13).fill('- x').join('\n')))).toThrow('13 lines')
     expect(shortNotes(page('0.9.4', Array(12).fill('- x').join('\n')), '0.9.4').split('\n').length).toBe(13)

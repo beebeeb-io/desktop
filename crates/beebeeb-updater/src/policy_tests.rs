@@ -44,6 +44,25 @@ fn offers_a_signed_newer_release() {
 }
 
 #[test]
+fn ten_comes_after_nine() {
+    let key = TestKey::generate();
+    let verdict = |installed, offered| run(&key, installed, None, &honest(offered)).map(|checked| checked.verdict);
+
+    let Ok(Verdict::Upgrade(offer)) = verdict("0.9.9", "0.9.10") else {
+        panic!("expected an upgrade to 0.9.10")
+    };
+    assert_eq!(
+        (offer.version, offer.downgrade, offer.file_name.as_str()),
+        (version("0.9.10"), false, "Beebeeb_0.9.10_x64-setup.exe")
+    );
+    assert_eq!(verdict("0.9.10", "0.9.10"), Ok(Verdict::UpToDate));
+    let Ok(Verdict::Downgrade(offer)) = verdict("0.9.10", "0.9.9") else {
+        panic!("expected a downgrade to 0.9.9")
+    };
+    assert!(offer.downgrade);
+}
+
+#[test]
 fn the_installed_version_is_up_to_date() {
     let key = TestKey::generate();
     assert_eq!(
