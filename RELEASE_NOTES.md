@@ -1,6 +1,6 @@
-# Beebeeb Desktop 0.9.10 - your place is kept
+# Beebeeb Desktop 0.9.11 - faster, even while a large file goes up
 
-0.9.10 is the tenth alpha of the native Beebeeb Drive app. When a folder is not shared with you any more, what you had not sent yet is in Files. A sheet, a document and a presentation stand where you were after a lock, and the list shows your photos themselves. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
+0.9.11 is the eleventh alpha of the native Beebeeb Drive app. Large files go up faster, and what other people and your phone add arrives while a large file goes up. A large file of a backup goes on after a restart, a text stands where you were after a lock, and a new document can be made in a folder you just made, also without a connection. A Mac in Low Power Mode pauses the sync, Account says when keys of other accounts are here, and a large account asks less of your computer. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
 
 **Known limitations:**
 - **Shared with me in Finder (Mac):** you can open and copy what is there, but not change it: no renaming, moving, deleting or adding in Finder yet. A copy you make in Finder is locked at first; turn that off under Get Info.
@@ -14,6 +14,51 @@
 
 ### What's New
 
+- **Large files go up faster.** A file of 64 MB and more is sent straight to storage where the server offers it.
+- **While a large file goes up,** what other people and your phone add still arrives, also right after a start.
+- **A large file of a backup** goes on where it was after a restart.
+- **After a lock,** a text stands where you were, in the editor or the reader.
+- **A new document** can be made in a folder you just made, also without a connection.
+- **On a Mac in Low Power Mode,** the sync pauses, with "Sync anyway".
+- **Account says when keys of other accounts are here,** with "Remove..." beside them.
+- **A large account asks less of your computer:** keeping a large folder offline, a change in a large shared folder, and a change to a folder look at less of the account.
+- **A folder another device made or renamed** costs a moment of work in a large account.
+- **Small pictures:** an unlock with a large photo library reads less, and "Make missing thumbnails" without a connection stops and says so.
+- **A slide tool that the editor cannot do** leaves the strip as it was, and says so.
+
+### Bug Fixes / Hardening
+
+- **A delete of a file you put back** waits while another program holds it open, so the file keeps its versions.
+- **A folder deleted for good while a program is in it** is gone here and in the account.
+- **What the app saved** is right in Finder while it waits and after it is sent, and a file saved while another program held it open is whole after a power cut.
+- **A second Save of a file from an ended share** goes into the same file in Files.
+- **Finder** never takes the place of an earlier list after one was made again, and a start after a damaged list shows its window at once.
+- **A start at login on a Mac** says what is so, and is read again when the app comes to the front.
+- **A log line for a start** stands as it was written.
+- Repairs in keeping files, saving, signing in and sharing.
+
+### Verification
+
+- Counts and by-hand steps to be filled in after the one test: <!-- lead: counts of the one test -->
+- Not measured yet: how much the app reads and how much memory it holds in a very large account.
+- Not verified: Linux on real hardware.
+
+### Install / Update
+
+This release is published to the alpha channel first. Windows installs following that channel receive it through the in-app updater; stable installs receive it only once it is promoted to stable.
+
+For Macs that still have Beebeeb 0.9.2 or older:
+
+On macOS the in-app update cannot install: download the `.dmg` from this release and drag Beebeeb into Applications to replace the installed version.
+
+For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
+
+## The version before: 0.9.10
+
+0.9.10 kept your place over a lock and showed your photos in the list. What it could not do yet is on its own release page; what still applies is in the list above.
+
+### What's New in 0.9.10
+
 - **A folder that is not shared with you any more:** what you changed or made there and had not sent yet is in Files. A notice says so, and Sync history has a line for each.
 - **After a lock,** a sheet, a document and a presentation stand where you were: the same sheet and cell, the same page, the same slide.
 - **The list and the details show the photo itself.** A video has its first picture.
@@ -23,7 +68,7 @@
 - **A start at login (Mac)** shows only the b, and "Immediately" locks Beebeeb with the screen.
 - **Folders with kept files** are listed in Settings, on Windows and on a Mac.
 
-### Bug Fixes / Hardening
+### Bug Fixes / Hardening in 0.9.10
 
 - **The sidebar (Mac)** marks the page that is open.
 - **Version history** of a file in a backup has no Restore, wherever you open it.
@@ -32,7 +77,7 @@
 - Repairs in keeping files, saving, signing in and sharing.
 - Behind the screen the hourly check of your folder stays short while one file waits for its name.
 
-### Verification
+### Verification in 0.9.10
 
 - Tests on macOS, on the final code: the sync engine's library 4433 pass / 0 fail (`test result: ok. 4433 passed`), with its other tests 4567 pass / 0 fail, app 4688 pass / 0 fail, the Finder extension's part 146 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4623 pass / 0 fail, app 4438 pass / 0 fail. On Windows: sync engine 4493 pass / 0 fail.
 - By hand on a Mac, with two test accounts: a 3.1 GB upload over the update from 0.9.9, whole on the other side; a share that ended while the app was offline or stopped, with a changed sheet, a new document, new folders and a document open with words not saved; saving, locking and saving again; the cell you were in after a lock; words offered again after another program had saved the file; a start at login; "Immediately" and a locked screen; a file added elsewhere while the app restarted, in Finder; the folder with kept files in Settings, for its own account only. Every step was right.
@@ -42,81 +87,37 @@
 - Not measured yet: how much the app reads and how much memory it holds in a very large account.
 - Not verified: Linux on real hardware.
 
-### Install / Update
-
-This release is published to the alpha channel first. Windows installs following that channel receive it through the in-app updater; stable installs receive it only once it is promoted to stable.
-
-Coming from 0.8.25 on Windows:
-
-- All your Windows PCs need this update, so update each one. A Windows PC that still has 0.8.25 can no longer send changes to files that this version saved.
-- Was Beebeeb installed for all users of a PC? Windows asks for an administrator's permission, and this version is installed for you only. Other people on that PC no longer have Beebeeb until they install it themselves. Their files in Beebeeb stay.
-
-For Macs that still have Beebeeb 0.9.2 or older:
-
-On macOS the in-app update cannot install: download the `.dmg` from this release and drag Beebeeb into Applications to replace the installed version.
-
-For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
-
-## The version before: 0.9.9
-
-0.9.9 made the app quieter, above all in a very large account. What it could not do yet is on its own release page; what still applies is in the list above.
-
-### What's New in 0.9.9
-
-- **In a very large account** the app is quiet: when nothing changes, it reads much less of its own list.
-- **Less memory, and a later start is ready sooner (Windows).**
-- **"Discard my changes" keeps your words** until you close the file, with Restore beside them.
-- **After a lock,** a save you made just before it is known as yours: the next Save goes on without a question. Files shows the folder you were in.
-- **A folder shared with you** stands under Shared when you open it.
-- **Sync history** says "Put back from Trash" for what came back.
-
-### Bug Fixes / Hardening in 0.9.9
-
-- **Messages at the bottom** such as "Saved as version 2" or "Copied" go by themselves.
-- **A name typed at once** in New document or New text file is whole.
-- **Green marks after the Recycle Bin (Windows):** a downloaded file you put back gets its mark again.
-- **Sizes and dates (Mac)** are written the way of your region, and the shortcuts page shows the zoom keys as signs.
-- Repairs in keeping files, saving, signing in and sharing.
-- Behind the screen the app does less work at rest and after a change.
-
-### Verification in 0.9.9
-
-- Tests on macOS, on the final code: the sync engine's library 4346 pass / 0 fail (`test result: ok. 4346 passed`), with its other tests 4480 pass / 0 fail, app 4633 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4530 pass / 0 fail, app 4385 pass / 0 fail. On Windows: sync engine 4392 pass / 0 fail, two of them at the second try.
-- By hand on a Mac, with two test accounts: saving, locking and saving again; the last copy of a file the account does not have; an own folder named as the shared one after signing out and in; a change in a share that ended; a name typed at once. Every step was right, some after a repair that is in this version.
-
-- By hand on Windows 11, with test accounts: a 600 MB upload over the update from 0.9.8, whole on the other side; a sheet saved, locked at once and saved again, also when it was closed and opened in between; words in an open cell and in a text over a lock; another device's version taken and the own words back with Restore; files and folders deleted, moved and put back from the Recycle Bin; changes made while the app was closed, stopped or offline; sharing from the app; a share that ended with a change not sent yet; signing out and in.
-- Not measured yet: how much the app reads and how much memory it holds in a very large account.
-- Read and compiled, not tried by hand: the other points under What's New and Bug Fixes / Hardening.
-- Not verified: Linux on real hardware.
-
-<!-- app-notes 0.9.10
-- All your PCs need this update: update each one.
-- A folder no longer shared with you: what you had not sent is in Files.
-- After a lock, sheets, documents and presentations keep your place.
-- The list and the details show the photo itself.
-- What another device adds to a shared folder is asked about after ten minutes.
-- Files says once when Beebeeb does not open at login.
-- A tool that can't be done in a document says so.
-- Mac: a start at login shows only the b.
-- Mac: "Immediately" locks with the screen.
-- Folders with kept files are listed in Settings.
+<!-- app-notes 0.9.11
+- Large files go up faster, straight to storage where it is offered.
+- While a large file goes up, what others and your phone add arrives.
+- A large file of a backup goes on where it was after a restart.
+- After a lock, a text stands where you were.
+- A new document can be made in a folder you just made, also offline.
+- Mac: Low Power Mode pauses the sync, with "Sync anyway".
+- Account says when keys of other accounts are here, with Remove.
+- A large account asks less of your computer.
+- A delete waits while another program holds a file you put back.
+- Finder shows a saved file right, also after a list was made again.
+- A start at login on a Mac says what is so.
 - Repairs in keeping files, saving, signing in and sharing.
 -->
 
 <!-- changelog
-title: Desktop 0.9.10: your place is kept
-date: 2026-12-29
+title: Desktop 0.9.11: faster, even while a large file goes up
+date: 2026-12-30
 tags: desktop
-release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.10
-summary: The tenth alpha of the native app: your place is kept over a lock, the list shows your photos, and what you had not sent to a folder no longer shared with you is in Files.
+release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.11
+summary: The eleventh alpha of the native app: large files go up faster, what others add arrives while one goes up, and a large account asks less of your computer.
 new:
-- What you had not sent to a folder that is no longer shared with you is in Files
-- The list and the details panel show the photo itself
-- Files says once when Beebeeb does not open at login
-- A tool that can't be done in a document says so
+- A new document can be made in a folder you just made, also offline
+- Account says when keys of other accounts are here, with Remove
+- On a Mac, Low Power Mode pauses the sync, with "Sync anyway"
+- A slide tool that the editor cannot do leaves the strip as it was
 improved:
-- Sheets, documents and presentations stand where you were after a lock
-- What another device adds to a shared folder is asked about after ten minutes
-- On a Mac, a start at login shows only the b, and "Immediately" locks with the screen
+- Large files go up faster, straight to storage where it is offered
+- While a large file goes up, what others and your phone add arrives
+- A large file of a backup goes on where it was after a restart
+- After a lock, a text stands where you were, in the editor or the reader
+- A large account asks less of your computer
 note: Alpha channel only.
 -->
