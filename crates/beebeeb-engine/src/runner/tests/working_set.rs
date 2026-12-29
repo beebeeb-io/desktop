@@ -75,7 +75,7 @@ fn task_2190_a_commands_undelivered_signal_is_carried_by_the_next_tick() {
         &source[from..from + source[from..].find("\n}\n").expect("the end of the fn")]
     };
     assert!(body("signal_working_set_owing").contains("owed.take_command_debt();"));
-    assert!(body("signal_owed_debt_after_a_failed_tick").contains("owed_working_set_signal.take_command_debt();"));
+    assert!(body("signal_the_owed_debt").contains("owed_working_set_signal.take_command_debt();"));
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn a_failed_tick_pays_a_pending_debt_with_one_signal() {
     let mut owed = OwedWorkingSetSignal::owing(vec!["reset-1".to_string()]);
     let before = SIGNALS_ASKED.with(|asked| asked.get());
     crate::file_provider_port::with_busy_gate(|| {
-        signal_owed_debt_after_a_failed_tick(&mut owed, &db);
+        signal_the_owed_debt(&mut owed, &db);
     });
     assert_eq!(SIGNALS_ASKED.with(|asked| asked.get()) - before, 1, "one signal");
     // What a test beside this one owes joins the same debt.
@@ -185,7 +185,7 @@ fn a_failed_tick_with_nothing_owed_sends_no_signal() {
     let mut owed = OwedWorkingSetSignal::default();
     let before = SIGNALS_ASKED.with(|asked| asked.get());
     crate::file_provider_port::with_busy_gate(|| {
-        signal_owed_debt_after_a_failed_tick(&mut owed, &db);
+        signal_the_owed_debt(&mut owed, &db);
     });
     assert_eq!(SIGNALS_ASKED.with(|asked| asked.get()) - before, 0, "no signal");
     assert_eq!(owed.merged_with(&[]), Vec::<String>::new());
@@ -222,7 +222,8 @@ fn a_working_set_signal_that_meets_a_busy_gate_reports_the_drop_and_the_debt_car
 
 /// The tick loop signals through the owing wrapper only, at six named sites: revoked shared content, what the refresh
 /// of shared items logged (macOS), the queue step's one signal, a queue step that failed (the tick's remote applies),
-/// a failed tick that owes a debt, and the first listing's changes (in the tick, paying the debt like the others). A
+/// a failed or paused tick that owes a debt, and the first listing's changes (in the tick, paying the debt like the
+/// others). A
 /// seventh call fails here, so no signal bypasses the debt. The queue step's two sites are in
 /// `queue_step`, which has two callers: the tick, and the send phase's wake while a sign-out's phase is armed
 /// (spec 2026-10-10 §6.2), which passes no remote applies. A third caller fails here too. A failed tick reaches
@@ -281,18 +282,24 @@ fn every_working_set_signal_in_the_tick_loop_goes_through_the_owed_wrapper() {
     ] {
         assert_eq!(squeezed.matches(&squeeze(call)).count(), count, "the call {call}");
     }
-    // The fourth site's helper is called once, from the failed tick's arm of `run`.
+    // The owed debt's helper is called twice: from the failed tick's arm of `run` and from the paused branch.
     assert_eq!(
-        squeezed.matches("signal_owed_debt_after_a_failed_tick(").count(),
-        2,
-        "its definition and one call"
+        squeezed.matches("signal_the_owed_debt(").count(),
+        3,
+        "its definition and two calls"
     );
     let start = source
         .find("async fn run(\n    identity: &'static crate::identity::EngineIdentity,\n    app: Host")
         .expect("run exists");
     let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
     let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("`run` holds {needle}"));
-    let call = at("signal_owed_debt_after_a_failed_tick(&mut owed_working_set_signal, &db);");
+    let pays = "signal_the_owed_debt(&mut owed_working_set_signal, &db);";
+    let paused = at(pays);
+    assert!(
+        at("if mode.is_paused() {") < paused && paused < at("// Native completion is local work"),
+        "in the paused branch"
+    );
+    let call = body.rfind(pays).unwrap_or_else(|| panic!("`run` holds {pays}"));
     assert!(
         at("\"sync tick failed\"") < call && call < at("refresh_status_ui_snapshot(&db, RunMode::Running, true)"),
         "in the failed tick's arm"

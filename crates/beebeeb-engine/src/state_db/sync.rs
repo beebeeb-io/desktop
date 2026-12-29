@@ -716,18 +716,8 @@ impl StateDb {
     /// cannot lose data (the anchor only advances when it re-polls from nil).
     pub fn list_file_changes_paged(&self, since_anchor: Option<&[u8]>, limit: usize) -> Result<Option<ChangePage>> {
         let limit = limit.max(1);
+        let since = anchor_number(since_anchor)?;
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let since: i64 = match since_anchor {
-            None => 0,
-            Some(bytes) => std::str::from_utf8(bytes)
-                .ok()
-                .and_then(|text| text.parse::<i64>().ok())
-                .ok_or_else(|| {
-                    rusqlite::Error::InvalidParameterName(
-                        "fp sync anchor is not a recognisable cursor (expired)".into(),
-                    )
-                })?,
-        };
         let tip_now: i64 = conn.query_row("SELECT COALESCE((SELECT MAX(seq) FROM fp_changes), 0)", [], |row| {
             row.get(0)
         })?;
@@ -772,6 +762,49 @@ impl StateDb {
         // Full page: there may be more — resume from the last delivered seq.
         let next = changes.last().map(|change| change.seq).unwrap_or(since);
         Ok(Some((changes, Some(anchor_bytes(next)))))
+    }
+    /// [`Self::list_file_changes_paged`] for the working set, the one question by which Finder follows the account. Where it
+    /// asks from is how far it read: noted, so the sweep keeps what came after, and a start sees whether something waits. An
+    /// anchor from before a dropped line is expired: only a new listing can tell what that line said.
+    pub fn list_working_set_changes(&self, since_anchor: Option<&[u8]>, limit: usize) -> Result<Option<ChangePage>> {
+        // Read first: a sweep between the two steps can only give "expired", never a hole.
+        let page = self.list_file_changes_paged(since_anchor, limit)?;
+        let since = anchor_number(since_anchor)?;
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let dropped_to: i64 = conn
+            .prepare_cached("SELECT dropped_to FROM fp_sync_anchor WHERE domain_id = '__default__'")?
+            .query_row([], |row| row.get(0))
+            .optional()?
+            .unwrap_or(0);
+        if since < dropped_to {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "fp changes after this anchor are gone (expired)".into(),
+            ));
+        }
+        conn.prepare_cached(
+            "UPDATE fp_sync_anchor SET read_to = ?1 WHERE domain_id = '__default__' AND read_to IS NOT ?1",
+        )?
+        .execute(params![since])?;
+        Ok(page)
+    }
+    /// Whether the change log holds a line Finder has not asked past yet.
+    pub fn finder_has_unread_changes(&self) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT COALESCE((SELECT MAX(seq) FROM fp_changes), 0)
+                    > COALESCE((SELECT read_to FROM fp_sync_anchor WHERE domain_id = '__default__'), 0)",
+            [],
+            |row| row.get(0),
+        )
+    }
+    /// Every anchor handed out before now is expired: Finder lists again, once.
+    pub fn finder_lists_anew(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "UPDATE fp_sync_anchor SET dropped_to = last_anchor WHERE domain_id = '__default__'",
+            [],
+        )?;
+        Ok(())
     }
     /// Fix-all 2, item 12: the newest change in the working-set log (0: none). An edit that tells Finder takes it before
     /// it writes, and reads only what it logged after ([`Self::fp_signal_parents`]).
@@ -838,23 +871,41 @@ impl StateDb {
         tx.commit()?;
         Ok(ids.len())
     }
-    /// Delete consumed change rows recorded before `before_epoch` (the sweep
-    /// runs on a delay so a slow replica can still page through recent
-    /// history). NEVER touches `fp_sync_anchor`: the replica's cursor position
-    /// must survive even after the changes it points past are gone.
+    /// Drop the change rows that are older than `before_epoch` and that Finder read past
+    /// ([`Self::list_working_set_changes`]); one it has not read stays, up to [`UNREAD_LINES_KEPT`] of them. The newest
+    /// line dropped is noted (`dropped_to`), so an anchor from before it is expired. NEVER touches `last_anchor`: the
+    /// replica's cursor position must survive even after the changes it points past are gone.
     ///
     /// Asked after every signal: it reads the log from its oldest row to the first one that stays, never the whole of
     /// it (a row per item of the account after a first list), and that list goes in parts, a part per signal.
     #[cfg(any(target_os = "macos", test, feature = "test-support"))]
     pub fn sweep_file_changes(&self, before_epoch: i64) -> Result<usize> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.prepare_cached(
-            "DELETE FROM fp_changes
-              WHERE id < MIN(COALESCE((SELECT id FROM fp_changes WHERE recorded_at >= ?1 ORDER BY id LIMIT 1),
-                                      9223372036854775807),
-                             (SELECT id FROM fp_changes ORDER BY id LIMIT 1) + 20000)",
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let newest_to_go: Option<i64> = tx
+            .prepare_cached(
+                "SELECT (SELECT id FROM fp_changes
+                          WHERE id < MIN(COALESCE((SELECT id FROM fp_changes WHERE recorded_at >= ?1 ORDER BY id LIMIT 1),
+                                                  9223372036854775807),
+                                         (SELECT id FROM fp_changes ORDER BY id LIMIT 1) + 20000,
+                                         MAX(COALESCE((SELECT read_to FROM fp_sync_anchor
+                                                        WHERE domain_id = '__default__'), 0) + 1,
+                                             (SELECT id FROM fp_changes ORDER BY id DESC LIMIT 1) - ?2))
+                          ORDER BY id DESC LIMIT 1)",
+            )?
+            .query_row(params![before_epoch, UNREAD_LINES_KEPT], |row| row.get(0))?;
+        let Some(newest_to_go) = newest_to_go else {
+            return Ok(0);
+        };
+        let dropped = tx
+            .prepare_cached("DELETE FROM fp_changes WHERE id <= ?1")?
+            .execute(params![newest_to_go])?;
+        tx.prepare_cached(
+            "UPDATE fp_sync_anchor SET dropped_to = MAX(dropped_to, ?1) WHERE domain_id = '__default__'",
         )?
-        .execute(params![before_epoch])
+        .execute(params![newest_to_go])?;
+        tx.commit()?;
+        Ok(dropped)
     }
     /// The persistent anchor cursor (per domain; one default domain today).
     /// `currentSyncAnchor` is served from here after extension process death.
@@ -1097,6 +1148,24 @@ impl StateDb {
         }
         tx.commit()?;
         Ok(ops.len())
+    }
+}
+
+/// The most lines that wait for a Finder that does not ask (turned off in System Settings). Past this the oldest go, and
+/// Finder lists again when it is back.
+#[cfg(any(target_os = "macos", test, feature = "test-support"))]
+const UNREAD_LINES_KEPT: i64 = 100_000;
+
+/// The number an anchor stands for; none is the beginning of the log.
+fn anchor_number(since_anchor: Option<&[u8]>) -> Result<i64> {
+    match since_anchor {
+        None => Ok(0),
+        Some(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.parse::<i64>().ok())
+            .ok_or_else(|| {
+                rusqlite::Error::InvalidParameterName("fp sync anchor is not a recognisable cursor (expired)".into())
+            }),
     }
 }
 

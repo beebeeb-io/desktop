@@ -19,6 +19,10 @@ pub enum IpcRequest {
         /// Requested page size; clamped to `[1, 100]`.
         #[serde(default)]
         limit: Option<u32>,
+        /// The extension asks for the working set, the changes Finder follows: how far it read is noted. Absent for a
+        /// folder's own question and for an extension of an earlier version.
+        #[serde(default)]
+        working_set: bool,
     },
     /// Task 1697: the replica's `currentSyncAnchor` — served from the
     /// daemon's persistent cursor so it survives extension process death.

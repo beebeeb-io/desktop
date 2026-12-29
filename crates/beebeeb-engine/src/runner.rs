@@ -657,6 +657,12 @@ async fn run(
     let mut first_tick_logged = false;
     // Whether this run asked for the other devices' changes once.
     let mut pulled_this_run = false;
+    // What was logged while the app stopped, or by this start itself, has had no signal either: one, when Finder has not
+    // read to the end of the log. What cannot be read counts as unread.
+    let mut reset_item_ids = reset_item_ids;
+    if cfg!(target_os = "macos") && db.finder_has_unread_changes().unwrap_or(true) {
+        reset_item_ids.push(OWED_SIGNAL_UNKNOWN_ID.to_string());
+    }
     let mut owed_working_set_signal = OwedWorkingSetSignal::owing(reset_item_ids);
     let mut search_index = crate::desktop_search::IncrementalLocalIndex::new();
     // Fix-all 2 item 16: the push of the search index keeps its place in `state.db`, so the request cap or a restart
@@ -925,6 +931,7 @@ async fn run(
                             app.wake();
                         }
                     }
+                    signal_the_owed_debt(&mut owed_working_set_signal, &db);
                     continue;
                 }
 
@@ -1479,7 +1486,7 @@ async fn run(
                         // a delivered signal pays the debt: what it told is not owed here. A
                         // pending debt (the startup resets, or a signal a busy gate dropped) is
                         // paid here.
-                        signal_owed_debt_after_a_failed_tick(&mut owed_working_set_signal, &db);
+                        signal_the_owed_debt(&mut owed_working_set_signal, &db);
                         // Windows breadcrumb flyout: surface the tick failure as
                         // an Error state in the flyout too.
                         #[cfg(target_os = "windows")]
@@ -1675,12 +1682,12 @@ thread_local! {
     static SIGNALS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A failed tick reaches none of the signal sites after the tick, so it pays a pending debt here. Only the
-/// shared-roots signal runs earlier in the same iteration, and a delivered signal pays the debt, so at most
+/// A failed tick and a paused one reach none of the signal sites after the tick, so they pay a pending debt here.
+/// Only the shared-roots signal runs earlier in the same iteration, and a delivered signal pays the debt, so at most
 /// one signal is delivered per tick. The signal is local and needs no network: without it, an offline start
 /// kept the startup resets (and a signal a busy gate dropped) from the system until the network came back.
 /// Nothing owed, nothing sent.
-fn signal_owed_debt_after_a_failed_tick(owed_working_set_signal: &mut OwedWorkingSetSignal, db: &StateDb) {
+fn signal_the_owed_debt(owed_working_set_signal: &mut OwedWorkingSetSignal, db: &StateDb) {
     owed_working_set_signal.take_command_debt();
     if owed_working_set_signal.is_owing() {
         signal_working_set_owing(owed_working_set_signal, db, "owed_debt", &[]);

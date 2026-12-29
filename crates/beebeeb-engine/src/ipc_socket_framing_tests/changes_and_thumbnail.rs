@@ -48,6 +48,24 @@ fn list_changes_from_the_fresh_anchor_delivers_nothing_and_keeps_the_anchor() {
 }
 
 #[test]
+fn only_the_working_sets_question_is_noted() {
+    let fx = IpcFixture::start(|_| {});
+    fx.rt.block_on(seed_two_changes(&fx));
+    let newest = String::from_utf8(fx.db.fp_last_anchor().unwrap().expect("two changes")).unwrap();
+    fx.rt.block_on(async {
+        let folder = send_one(&fx, list_changes_request(Some(&newest))).await;
+        assert!(folder.get("FileProviderChanges").is_some(), "got {folder}");
+        assert!(
+            fx.db.finder_has_unread_changes().unwrap(),
+            "a folder's question says nothing of what Finder read"
+        );
+        let working_set = send_one(&fx, working_set_request(Some(&newest))).await;
+        assert!(working_set.get("FileProviderChanges").is_some(), "got {working_set}");
+        assert!(!fx.db.finder_has_unread_changes().unwrap(), "read to the end");
+    });
+}
+
+#[test]
 fn list_changes_pages_with_resume_tokens_without_losing_or_repeating() {
     let fx = IpcFixture::start(|_| {});
     fx.rt.block_on(async {

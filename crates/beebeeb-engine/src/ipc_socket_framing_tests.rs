@@ -451,6 +451,17 @@ fn list_changes_request(since_anchor: Option<&str>) -> Vec<u8> {
     line
 }
 
+/// The same question for the working set, the one Finder follows the account by.
+fn working_set_request(since_anchor: Option<&str>) -> Vec<u8> {
+    let mut body = serde_json::json!({ "working_set": true });
+    if let Some(anchor) = since_anchor {
+        body["since_anchor"] = serde_json::json!(anchor);
+    }
+    let mut line = serde_json::to_vec(&serde_json::json!({ "ListChanges": body })).unwrap();
+    line.push(b'\n');
+    line
+}
+
 async fn seed_two_changes(fx: &IpcFixture) {
     // The upserts record their own Created changes now (task 1697 wiring).
     fx.db.upsert_file(&fp_item("fp-a", "/a.txt", ItemKind::File)).unwrap();

@@ -183,6 +183,7 @@ fn every_request_of_the_finder_extension_is_read() {
     for request in [
         r#"{"GetFileStatus":{"file_id":"f"}}"#,
         r#"{"ListChanges":{"limit":100,"since_anchor":"41"}}"#,
+        r#"{"ListChanges":{"limit":100,"since_anchor":"41","working_set":true}}"#,
         r#"{"ListChanges":{"limit":100}}"#,
         r#"{"GetSyncAnchor":{}}"#,
         r#"{"ReportMaterialized":{"container_ids":["f"]}}"#,

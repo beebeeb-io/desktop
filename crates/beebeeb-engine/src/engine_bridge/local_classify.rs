@@ -782,7 +782,6 @@ impl EngineBridge {
     }
 
     /// Whether a rebuilt `state.db` still owes [`Self::check_after_rebuild`]. A marker that cannot be read: no.
-    #[cfg(target_os = "windows")]
     pub(crate) fn rebuilt_check_owed(&self) -> bool {
         crate::state_paths::beebeeb_state_dir_for(self.identity)
             .is_ok_and(|dir| matches!(crate::local_state::RebuiltCheck::read(&dir), Ok(Some(_))))

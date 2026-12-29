@@ -345,6 +345,9 @@ impl StateDb {
         ensure_column(conn, "files", "last_sync_at", "INTEGER NOT NULL DEFAULT 0")?;
         // 0.9.4: the change is of what is kept on this Mac (`FpChangeKind::stored`). NULL on every other row.
         ensure_column(conn, "fp_changes", "kept", "INTEGER")?;
+        // How far Finder read the change log (NULL: it never asked), and the newest line that was ever dropped from it.
+        ensure_column(conn, "fp_sync_anchor", "read_to", "INTEGER")?;
+        ensure_column(conn, "fp_sync_anchor", "dropped_to", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "operation_queue", "last_error_class", "TEXT")?;
         ensure_column(conn, "operation_queue", "paused_reason", "TEXT")?;
         // Task 0811: additive backup-origin tag. Existing rows migrate to NULL

@@ -524,6 +524,9 @@ fn change_log_is_per_domain_and_sweeps_only_old_rows() {
     let anchor = anchor.unwrap();
     // Sweeping everything older than now prunes the consumed change but
     // must never touch the anchor row (the replica's cursor survives).
+    // Finder asked from the newest line, so it read them all.
+    db.list_working_set_changes(db.fp_last_anchor().unwrap().as_deref(), 1)
+        .unwrap();
     db.sweep_file_changes(2_000_000_000).unwrap();
     let (changes, anchor_after) = db.list_file_changes(Some(&anchor)).unwrap().unwrap();
     assert!(
@@ -666,6 +669,8 @@ fn change_log_sweep_deletes_rows_older_than_cutoff_and_keeps_the_boundary() {
         old_rows > 0 && edge_rows > 0,
         "both files must have backdated change rows"
     );
+    db.list_working_set_changes(db.fp_last_anchor().unwrap().as_deref(), 1)
+        .unwrap();
     let deleted = db.sweep_file_changes(cutoff).unwrap();
     assert_eq!(
         deleted as i64, old_rows,
@@ -1261,6 +1266,8 @@ fn dm41_anchor_ahead_of_the_tip_is_expired() {
     assert!(err.to_string().contains("expired"), "got {err}");
     // The current anchor is still fine, and so is a swept log.
     assert!(db.list_file_changes_paged(Some(&tip), 100).is_ok());
+    db.list_working_set_changes(db.fp_last_anchor().unwrap().as_deref(), 1)
+        .unwrap();
     db.sweep_file_changes(i64::MAX).unwrap();
     assert!(
         db.list_file_changes_paged(Some(&tip), 100).is_ok(),
@@ -1285,7 +1292,11 @@ fn dm41_first_listing_writes_one_change_per_cloud_only_file() {
         })
         .unwrap();
     }
-    let sweep_all = |db: &StateDb| db.sweep_file_changes(i64::MAX).unwrap();
+    let sweep_all = |db: &StateDb| {
+        db.list_working_set_changes(db.fp_last_anchor().unwrap().as_deref(), 1)
+            .unwrap();
+        db.sweep_file_changes(i64::MAX).unwrap()
+    };
     sweep_all(&db);
     assert_eq!(db.record_first_listing_changes().unwrap(), 3);
     assert_eq!(db.record_first_listing_changes().unwrap(), 0, "idempotent");
@@ -1460,4 +1471,114 @@ fn a_queued_create_is_seen_for_the_item_and_its_folder() {
     assert!(db.has_queued_create_for("f-1", Some("p-1")).unwrap());
     assert!(db.has_queued_create_for("p-1", None).unwrap());
     assert!(!db.has_queued_create_for("f-1", None).unwrap());
+}
+
+/// The numbers of the lines in the change log, oldest first.
+fn logged_lines(db: &StateDb) -> Vec<i64> {
+    let conn = db.0.lock().expect("state_db mutex poisoned");
+    let mut stmt = conn.prepare("SELECT id FROM fp_changes ORDER BY id").unwrap();
+    stmt.query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+/// Every line is from long ago.
+fn age_the_log(db: &StateDb) {
+    db.0.lock()
+        .expect("state_db mutex poisoned")
+        .execute("UPDATE fp_changes SET recorded_at = 1", [])
+        .unwrap();
+}
+
+fn finder_asks_from(db: &StateDb, line: i64) -> rusqlite::Result<()> {
+    db.list_working_set_changes(Some(line.to_string().as_bytes()), 100)
+        .map(|_| ())
+}
+
+#[test]
+fn a_line_finder_has_not_read_outlives_the_week() {
+    let db = StateDb::open(":memory:").unwrap();
+    seed_child(&db, "f-1", "/a.txt", ItemKind::File);
+    seed_child(&db, "f-2", "/b.txt", ItemKind::File);
+    age_the_log(&db);
+    let lines = logged_lines(&db);
+    assert!(lines.len() > 1, "{lines:?}");
+    assert_eq!(db.sweep_file_changes(i64::MAX).unwrap(), 0, "Finder never asked");
+    finder_asks_from(&db, lines[0]).unwrap();
+    assert_eq!(db.sweep_file_changes(i64::MAX).unwrap(), 1);
+    assert_eq!(logged_lines(&db), lines[1..], "only what it read goes");
+}
+
+#[test]
+fn an_anchor_from_before_a_dropped_line_is_expired() {
+    let db = StateDb::open(":memory:").unwrap();
+    seed_child(&db, "f-1", "/a.txt", ItemKind::File);
+    seed_child(&db, "f-2", "/b.txt", ItemKind::File);
+    age_the_log(&db);
+    let lines = logged_lines(&db);
+    let (oldest, newest) = (lines[0], *lines.last().unwrap());
+    finder_asks_from(&db, newest).unwrap();
+    db.sweep_file_changes(i64::MAX).unwrap();
+    assert!(logged_lines(&db).is_empty(), "all read, all swept");
+    let err = finder_asks_from(&db, oldest).unwrap_err();
+    assert!(err.to_string().contains("(expired)"), "got {err}");
+    assert!(finder_asks_from(&db, newest).is_ok(), "nothing after it is gone");
+    assert!(
+        db.list_file_changes_paged(Some(oldest.to_string().as_bytes()), 100)
+            .is_ok(),
+        "a folder's own question is answered with what is left"
+    );
+}
+
+#[test]
+fn at_most_a_hundred_thousand_unread_lines_wait() {
+    let db = StateDb::open(":memory:").unwrap();
+    seed_child(&db, "f-1", "/a.txt", ItemKind::File);
+    db.0.lock()
+        .expect("state_db mutex poisoned")
+        .execute_batch(
+            "INSERT INTO fp_changes (seq, file_id, kind, recorded_at)
+               WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100010)
+               SELECT 0, 'f-1', 'modified', 1 FROM n;
+             UPDATE fp_changes SET seq = id, recorded_at = 1;
+             UPDATE fp_sync_anchor SET last_anchor = (SELECT MAX(id) FROM fp_changes);",
+        )
+        .unwrap();
+    let newest = *logged_lines(&db).last().unwrap();
+    assert!(db.sweep_file_changes(i64::MAX).unwrap() > 0);
+    assert_eq!(logged_lines(&db)[0], newest - 100_000);
+    let err = finder_asks_from(&db, 1).unwrap_err();
+    assert!(err.to_string().contains("(expired)"), "got {err}");
+}
+
+#[test]
+fn finder_has_unread_changes_until_it_asked_past_the_newest() {
+    let db = StateDb::open(":memory:").unwrap();
+    assert!(!db.finder_has_unread_changes().unwrap(), "an empty log");
+    seed_child(&db, "f-1", "/a.txt", ItemKind::File);
+    seed_child(&db, "f-2", "/b.txt", ItemKind::File);
+    assert!(db.finder_has_unread_changes().unwrap(), "it never asked");
+    let lines = logged_lines(&db);
+    finder_asks_from(&db, lines[0]).unwrap();
+    assert!(db.finder_has_unread_changes().unwrap(), "asked from an older line");
+    finder_asks_from(&db, *lines.last().unwrap()).unwrap();
+    assert!(!db.finder_has_unread_changes().unwrap(), "asked from the newest");
+    db.record_file_change("f-1", FpChangeKind::Modified, None).unwrap();
+    assert!(db.finder_has_unread_changes().unwrap(), "the next change");
+}
+
+#[test]
+fn finder_lists_anew_expires_what_was_handed_out_before() {
+    let db = StateDb::open(":memory:").unwrap();
+    seed_child(&db, "f-1", "/a.txt", ItemKind::File);
+    seed_child(&db, "f-2", "/b.txt", ItemKind::File);
+    let lines = logged_lines(&db);
+    db.finder_lists_anew().unwrap();
+    let err = finder_asks_from(&db, lines[0]).unwrap_err();
+    assert!(err.to_string().contains("(expired)"), "got {err}");
+    assert!(
+        finder_asks_from(&db, *lines.last().unwrap()).is_ok(),
+        "the anchor Finder gets next is good"
+    );
 }
