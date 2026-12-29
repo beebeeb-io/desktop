@@ -192,7 +192,10 @@ fn pass_over_all(db: &StateDb, sync_root: &std::path::Path, memo: &mut PlacedMem
     if let Err(e) = db.files_touched_upto().and_then(|upto| db.forget_touched(upto)) {
         tracing::debug!(error = %e, "placeholder passes: the written rows are looked at once more");
     }
-    let placed = super::refresh_placeholders(db, sync_root, memo, None);
+    // One list of every row for both halves: the refresh looks at its online-only rows; the reconcile gets the
+    // same list, with what was written meanwhile read again and put in its place.
+    let rows = db.file_overview_rows();
+    let placed = super::refresh_placeholders(db, sync_root, memo, None, rows.as_deref().ok());
     // A lock waits for the caller's hold on the engine (`super::revoke_callbacks`): the second pass does not begin then.
     if super::REVOCATION_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
         let outcome = PassOutcome {
@@ -203,7 +206,10 @@ fn pass_over_all(db: &StateDb, sync_root: &std::path::Path, memo: &mut PlacedMem
         };
         return (outcome, 0);
     }
-    let reconciled = super::reconcile_placeholder_state(db, sync_root);
+    let reconciled = match rows {
+        Ok(rows) => reconcile_rows_after(db, sync_root, rows),
+        Err(_) => super::reconcile_placeholder_state_over(db, sync_root, None),
+    };
     let counts = reconciled.counts;
     if placed.whole && rows_were_read(&counts) {
         memo.is_whole = true;
@@ -218,6 +224,76 @@ fn pass_over_all(db: &StateDb, sync_root: &std::path::Path, memo: &mut PlacedMem
         rows: counts.rows.max(placed.rows),
     };
     (outcome, reconciled.deltas.len())
+}
+
+/// The rows the refresh read, with the ones written meanwhile read again and put in their place. `None`: `files_touched`
+/// cannot say which were written, so every row is read again.
+fn rows_for_reconcile(db: &StateDb, mut rows: Vec<(FileEntry, bool)>) -> Option<Vec<(FileEntry, bool)>> {
+    let touched = match db.files_touched() {
+        Ok(Some(touched)) => touched,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::debug!(error = %e, "placeholder passes: the rows written meanwhile could not be read; every row is read again");
+            return None;
+        }
+    };
+    if touched.ids.is_empty() {
+        return Some(rows);
+    }
+    let fresh = match db.overview_rows_of(&touched.ids) {
+        Ok(fresh) => fresh,
+        Err(e) => {
+            tracing::debug!(error = %e, "placeholder passes: the written rows could not be read again; every row is read again");
+            return None;
+        }
+    };
+    let written: std::collections::HashSet<&str> = touched.ids.iter().map(String::as_str).collect();
+    let mut fresh_by_id: std::collections::HashMap<String, (FileEntry, bool)> =
+        fresh.into_iter().map(|row| (row.0.file_id.clone(), row)).collect();
+    let mut at = 0;
+    while at < rows.len() {
+        let file_id = rows[at].0.file_id.clone();
+        if written.contains(file_id.as_str()) {
+            if let Some(now) = fresh_by_id.remove(&file_id) {
+                rows[at] = now;
+                at += 1;
+            } else {
+                rows.remove(at);
+            }
+        } else {
+            at += 1;
+        }
+    }
+    // A row written meanwhile that the first list did not have.
+    rows.extend(fresh_by_id.into_values());
+    Some(rows)
+}
+
+/// The reconcile over `rows`, after [`rows_for_reconcile`] read again what was written since they were read.
+fn reconcile_rows_after(
+    db: &StateDb,
+    sync_root: &std::path::Path,
+    rows: Vec<(FileEntry, bool)>,
+) -> crate::os_state_reconcile::ReconcilePlan {
+    super::reconcile_placeholder_state_over(db, sync_root, rows_for_reconcile(db, rows))
+}
+
+/// Every folder the pass made was among its rows with everything below it: its own row was in the rows and not on
+/// disk when they were chosen, and every row below such a folder was among them.
+fn whole_around(around: &RowsAround, placed: &PopulateStats) -> bool {
+    if placed.folders_made == 0 {
+        return true;
+    }
+    let made = around
+        .rows
+        .iter()
+        .filter(|(row, _)| row.is_dir() && around.made_folders.contains(row.path.trim_matches('/')))
+        .count();
+    made >= placed.folders_made
+        && around
+            .whole_folders
+            .iter()
+            .all(|folder| around.rows.iter().any(|(row, _)| &row.file_id == folder))
 }
 
 /// Whether a reconcile over every row got to read them: one that did not has an error and no row.
@@ -235,8 +311,8 @@ fn pass_around(
 ) -> Option<(PassOutcome, usize)> {
     // Until this pass has left nothing, whoever asks next gets a pass over everything.
     memo.is_whole = false;
-    let placed = super::refresh_placeholders(db, sync_root, memo, Some(around));
-    if placed.folders_made > 0 {
+    let placed = super::refresh_placeholders(db, sync_root, memo, Some(around), None);
+    if !whole_around(around, &placed) {
         return None;
     }
     let mut left = left_by(&placed);
@@ -283,6 +359,10 @@ pub(super) struct RowsAround {
     folders: std::collections::BTreeSet<Option<String>>,
     /// The rows at the named paths and the ones that were written.
     ids: Vec<String>,
+    /// Folders whose rows and all below them are among `rows`.
+    whole_folders: std::collections::HashSet<String>,
+    /// Online-only folder rows whose folder was not on disk when the rows were chosen.
+    made_folders: std::collections::HashSet<String>,
     rows: Vec<(FileEntry, bool)>,
 }
 
@@ -324,6 +404,9 @@ fn rows_around(
         None
     })
 }
+
+const AROUND_ROW_LIMIT: usize = 5_000;
+const MOVED_PLACES_AROUND_LIMIT: usize = 1_000;
 
 fn find_rows_around(
     db: &StateDb,
@@ -376,49 +459,134 @@ fn find_rows_around(
             ids.push(row.file_id);
         }
     }
-    let rows = rows_of(db, &folders, &ids)?;
-    // What is in a folder that was written can have a new place.
-    let folder_was_written = {
-        let written: std::collections::HashSet<&str> = touched.ids.iter().map(String::as_str).collect();
-        rows.iter().any(|(row, _)| {
-            row.is_dir() && row.status != FileStatus::Trashing && written.contains(row.file_id.as_str())
-        })
-    };
-    if folder_was_written {
-        return Ok(None);
-    }
     // After the rows, as in a pass over everything: what waits to be moved needs all rows to be judged.
-    if db.placeable_before_the_walk()?.is_some() || db.any_moved_place()? || !RenamedHere::read(db).ids.is_empty() {
+    if db.placeable_before_the_walk()?.is_some() || !RenamedHere::read(db).ids.is_empty() {
         return Ok(None);
     }
-    if !folders_are_there(sync_root, &rows) {
+    if db.any_entry_to_find()? {
+        return Ok(None);
+    }
+    if db.any_moved_place()? {
+        let lines = db.moved_entries()?;
+        if lines.len() > MOVED_PLACES_AROUND_LIMIT {
+            return Ok(None);
+        }
+        // Every line knows where its entry is: its row is one of the rows looked at.
+        for (file_id, _, _) in lines {
+            ids.push(file_id);
+        }
+    }
+    let mut rows = rows_of(db, &folders, &ids)?;
+    if rows.len() > AROUND_ROW_LIMIT {
+        return Ok(None);
+    }
+    // A folder whose row was written: its rows and all below it are added, folder by folder, a parent before what is in
+    // it. More rows than the limit: everything is looked at.
+    let written: std::collections::HashSet<&str> = touched.ids.iter().map(String::as_str).collect();
+    let mut queue = std::collections::VecDeque::new();
+    for (row, _) in &rows {
+        if row.is_dir() && row.status != FileStatus::Trashing && written.contains(row.file_id.as_str()) {
+            queue.push_back(row.file_id.clone());
+        }
+    }
+    let mut expanded = std::collections::HashSet::new();
+    let mut whole_folders = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<String> = rows.iter().map(|(row, _)| row.file_id.clone()).collect();
+    while let Some(folder) = queue.pop_front() {
+        if !expanded.insert(folder.clone()) {
+            continue;
+        }
+        folders.insert(Some(folder.clone()));
+        whole_folders.insert(folder.clone());
+        let children = db.overview_rows_in(Some(&folder))?;
+        for (row, pinned) in children {
+            let is_new = seen.insert(row.file_id.clone());
+            let is_folder = row.is_dir() && row.status != FileStatus::Trashing;
+            if is_new {
+                if rows.len() >= AROUND_ROW_LIMIT {
+                    return Ok(None);
+                }
+                rows.push((row.clone(), pinned));
+                ids.push(row.file_id.clone());
+            }
+            if is_folder && expanded.insert(row.file_id.clone()) {
+                queue.push_back(row.file_id);
+            }
+        }
+    }
+    let (there, made_folders) = folders_are_there(sync_root, &rows);
+    if !there {
         return Ok(None);
     }
     Ok(Some(RowsAround {
         touched,
         folders,
         ids,
+        whole_folders,
+        made_folders,
         rows,
     }))
 }
 
 /// Whether the folder of each row is on disk. A pass that finds none makes one: a plain folder where a placeholder
 /// belongs. With all rows the folder's own row comes first.
-fn folders_are_there(sync_root: &std::path::Path, rows: &[(FileEntry, bool)]) -> bool {
-    let mut is_there: std::collections::HashMap<&str, bool> = Default::default();
-    rows.iter()
+fn folders_are_there(
+    sync_root: &std::path::Path,
+    rows: &[(FileEntry, bool)],
+) -> (bool, std::collections::HashSet<String>) {
+    let folder_rows: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter(|(row, _)| row.is_dir() && row.status == FileStatus::CloudOnly)
         .map(|(row, _)| row.path.trim_matches('/'))
         .filter(|rel| !rel.is_empty())
-        .all(|rel| {
-            let above = rel.rsplit_once('/').map_or("", |(above, _)| above);
-            *is_there.entry(above).or_insert_with(|| {
-                if above.is_empty() {
-                    return sync_root.is_dir();
-                }
-                // A folder Windows has no place for is never on disk, and nothing is made in it.
-                crate::stored_path::path_under(sync_root, above).is_none_or(|dir| dir.is_dir())
-            })
-        })
+        .collect();
+    fn placeable<'a>(
+        sync_root: &std::path::Path,
+        folder_rows: &std::collections::HashSet<&'a str>,
+        is_there: &mut std::collections::HashMap<&'a str, (bool, bool)>,
+        rel: &'a str,
+    ) -> (bool, bool) {
+        if rel.is_empty() {
+            return (sync_root.is_dir(), false);
+        }
+        if let Some(&known) = is_there.get(rel) {
+            return known;
+        }
+        let known = match crate::stored_path::path_under(sync_root, rel) {
+            // A folder Windows has no place for is never on disk, and nothing is made in it.
+            None => (true, false),
+            Some(dir) if dir.is_dir() => (true, false),
+            // Its own row, online only, is among the rows and is made first.
+            Some(_) if folder_rows.contains(rel) => {
+                let above = rel.rsplit_once('/').map_or("", |(above, _)| above);
+                let (above_ok, _) = placeable(sync_root, folder_rows, is_there, above);
+                (above_ok, above_ok)
+            }
+            Some(_) => (false, false),
+        };
+        is_there.insert(rel, known);
+        known
+    }
+    let mut is_there: std::collections::HashMap<&str, (bool, bool)> = Default::default();
+    let mut made = std::collections::HashSet::new();
+    let mut ok = true;
+    for rel in rows
+        .iter()
+        .map(|(row, _)| row.path.trim_matches('/'))
+        .filter(|rel| !rel.is_empty())
+    {
+        if rel.rsplit_once('/').is_none() && folder_rows.contains(rel) {
+            let (there, _) = placeable(sync_root, &folder_rows, &mut is_there, rel);
+            let on_disk = crate::stored_path::path_under(sync_root, rel).is_some_and(|dir| dir.is_dir());
+            if there && !on_disk {
+                made.insert(rel.to_string());
+            }
+        }
+        let above = rel.rsplit_once('/').map_or("", |(above, _)| above);
+        let (there, _) = placeable(sync_root, &folder_rows, &mut is_there, above);
+        ok &= there;
+    }
+    (ok, made)
 }
 
 /// `path` as rows have it, empty for the sync folder itself. `None`: it is not in the sync folder, or no row can have it.
@@ -483,12 +651,32 @@ pub(super) fn populate_placeholders(
     populate_placeholders_in(db, sync_root, memo, Mode::Full)
 }
 
+/// [`populate_placeholders`] over rows already read (`None`: read them here).
+pub(super) fn populate_placeholders_from(
+    db: &crate::state_db::StateDb,
+    sync_root: &std::path::Path,
+    memo: &mut PlacedMemo,
+    rows: Option<&[(FileEntry, bool)]>,
+) -> PopulateStats {
+    populate_placeholders_with_rows(db, sync_root, memo, Mode::Full, rows)
+}
+
 /// [`populate_placeholders`] in `mode`.
 pub(super) fn populate_placeholders_in(
     db: &crate::state_db::StateDb,
     sync_root: &std::path::Path,
     memo: &mut PlacedMemo,
     mode: Mode,
+) -> PopulateStats {
+    populate_placeholders_with_rows(db, sync_root, memo, mode, None)
+}
+
+fn populate_placeholders_with_rows(
+    db: &crate::state_db::StateDb,
+    sync_root: &std::path::Path,
+    memo: &mut PlacedMemo,
+    mode: Mode,
+    rows: Option<&[(FileEntry, bool)]>,
 ) -> PopulateStats {
     if memo.root != sync_root {
         *memo = PlacedMemo {
@@ -503,7 +691,7 @@ pub(super) fn populate_placeholders_in(
     // synced before gets no new entry until the first walk ended (at most 15 minutes). Its end wakes the tick's pass. An
     // item that came in since the start has none yet, and gets it at once: a file saved under its name would be held.
     match db.placeable_before_the_walk() {
-        Ok(only) => populate_only(db, sync_root, memo, mode, only),
+        Ok(only) => populate_only_with_rows(db, sync_root, memo, mode, only, rows),
         Err(e) => {
             tracing::warn!(error = %e, "could not read which items came in since the start; no placeholder is made this pass");
             PopulateStats {
@@ -522,17 +710,36 @@ fn populate_only(
     mode: Mode,
     only: Option<std::collections::HashSet<String>>,
 ) -> PopulateStats {
+    populate_only_with_rows(db, sync_root, memo, mode, only, None)
+}
+
+/// [`populate_only`] over `rows` read already (`None`: read the online-only ones here).
+fn populate_only_with_rows(
+    db: &StateDb,
+    sync_root: &std::path::Path,
+    memo: &mut PlacedMemo,
+    mode: Mode,
+    only: Option<std::collections::HashSet<String>>,
+    rows: Option<&[(FileEntry, bool)]>,
+) -> PopulateStats {
     let started = std::time::Instant::now();
     let mut stats = PopulateStats::default();
     if only.as_ref().is_some_and(|new| new.is_empty()) {
         return stats;
     }
-    let mut entries = match db.list_by_status(crate::state_db::FileStatus::CloudOnly) {
-        Ok(entries) => entries,
-        Err(e) => {
-            tracing::warn!(error = %e, "could not list cloud-only files for placeholder seeding");
-            return stats;
-        }
+    let mut entries: Vec<FileEntry> = match rows {
+        Some(rows) => rows
+            .iter()
+            .filter(|(entry, _)| entry.status == crate::state_db::FileStatus::CloudOnly)
+            .map(|(entry, _)| entry.clone())
+            .collect(),
+        None => match db.list_by_status(crate::state_db::FileStatus::CloudOnly) {
+            Ok(entries) => entries,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not list cloud-only files for placeholder seeding");
+                return stats;
+            }
+        },
     };
     if let Some(new) = &only {
         entries.retain(|entry| new.contains(&entry.file_id));
@@ -589,11 +796,20 @@ pub(super) fn populate_around(
         rows: entries.len(),
         ..Default::default()
     };
-    // `rows_around`: nothing waits to be moved, and the first walk has ended.
+    let moved = match Moved::read(db) {
+        Ok(moved) => moved,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read which items wait to be moved; no placeholder is made this pass");
+            stats.name_check_errors = 1;
+            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            return stats;
+        }
+    };
+    // `rows_around`: the first walk has ended, and every line that waits knows where its entry is.
     let how = How {
         mode: Mode::Full,
         walk_owed: false,
-        moved: None,
+        moved: moved.as_ref(),
     };
     let done = place_rows(db, sync_root, memo, how, &mut entries, &mut stats);
     for file_id in entries.iter().map(|entry| &entry.file_id).chain(&around.touched.ids) {

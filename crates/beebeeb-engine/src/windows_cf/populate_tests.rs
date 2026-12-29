@@ -396,9 +396,10 @@ fn a_path_no_row_can_answer_for_asks_for_everything() {
     assert_eq!(ids(rows(&r.root)), ["d", "top.txt"]);
     assert_eq!(ids(rows(&r.root.join("d"))), ["d", "d/a.txt", "top.txt"]);
 
-    // A folder that was written: what is in it can have a new place.
+    // A folder whose row was written: its rows and all below it are among the rows, a parent before what is in it.
     r.db.set_status("d", FileStatus::Local).unwrap();
-    assert!(rows(&r.root.join("top.txt")).is_none());
+    let found = ids(rows(&r.root.join("top.txt")));
+    assert_eq!(found, ["d", "d/a.txt", "top.txt"]);
 }
 
 #[test]
@@ -467,4 +468,130 @@ fn what_went_comes_back_after_its_folder_alone_was_named() {
     let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&r.root]));
     assert!(!ran.narrow, "{ran:?}");
     assert!(placeholders::is_cloud_placeholder(&file));
+}
+
+/// A folder row with a parent and an item kind, as the pull writes it.
+fn track_folder_in(db: &StateDb, parent: Option<&str>, rel: &str) {
+    let entry = FileEntry {
+        file_id: rel.into(),
+        path: rel.into(),
+        status: FileStatus::CloudOnly,
+        size_bytes: 0,
+        modified_at: 1_700_000_000,
+        content_hash: None,
+        remote_updated_at: 1,
+        parent_id: parent.map(str::to_string),
+        item_kind: ItemKind::Folder,
+    };
+    db.upsert_file_with_contract(&entry, |contract| {
+        contract.parent_id = parent.map(str::to_string);
+        contract.item_kind = ItemKind::Folder;
+    })
+    .unwrap();
+}
+
+/// A file row with a parent, as the pull writes it.
+fn track_file_in(db: &StateDb, parent: Option<&str>, rel: &str) {
+    let entry = FileEntry {
+        file_id: rel.into(),
+        path: rel.into(),
+        status: FileStatus::CloudOnly,
+        size_bytes: 1234,
+        modified_at: 1_700_000_000,
+        content_hash: None,
+        remote_updated_at: 1,
+        parent_id: parent.map(str::to_string),
+        item_kind: ItemKind::File,
+    };
+    db.upsert_file_with_contract(&entry, |contract| {
+        contract.parent_id = parent.map(str::to_string);
+        contract.item_kind = ItemKind::File;
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_renamed_folder_runs_narrow_and_leaves_nothing() {
+    let (r, mut memo) = placed_root();
+    for n in 0..20 {
+        track_file_in(&r.db, Some("d"), &format!("d/f{n}.txt"));
+    }
+    let (all, _) = passes_in(&r.db, &r.root, &mut memo, &Scope::All);
+    assert!(!all.retry && memo.is_whole, "{all:?}");
+    std::fs::rename(r.root.join("d"), r.root.join("e")).unwrap();
+    // The folder keeps its id; its path and the paths below it change.
+    let mut folder = r.db.get_file("d").unwrap().unwrap();
+    folder.path = "e".into();
+    r.db.upsert_file(&folder).unwrap();
+    for n in 0..20 {
+        let mut file = r.db.get_file(&format!("d/f{n}.txt")).unwrap().unwrap();
+        file.path = format!("e/f{n}.txt");
+        r.db.upsert_file(&file).unwrap();
+    }
+
+    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&r.root.join("e")]));
+    assert!(ran.narrow && !ran.retry && ran.left == 0, "{ran:?}");
+    assert!(r.db.files_touched().unwrap().unwrap().ids.is_empty(), "nothing left to look at");
+    assert!(placeholders::is_cloud_placeholder(&r.root.join("e")));
+    assert!(placeholders::is_cloud_placeholder(&r.root.join("e\f19.txt")));
+}
+
+#[test]
+fn a_new_folder_with_files_runs_narrow_and_makes_both() {
+    let (r, mut memo) = placed_root();
+    track_folder_in(&r.db, None, "new");
+    track_file_in(&r.db, Some("new"), "new/a.txt");
+    track_file_in(&r.db, Some("new"), "new/b.txt");
+    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&r.root]));
+    assert!(ran.narrow && !ran.retry && ran.left == 0, "{ran:?}");
+    assert!(placeholders::is_cloud_placeholder(&r.root.join("new")));
+    assert!(placeholders::is_cloud_placeholder(&r.root.join("new\a.txt")));
+    assert!(placeholders::is_cloud_placeholder(&r.root.join("new\b.txt")));
+}
+
+#[test]
+fn more_than_five_thousand_rows_run_over_everything() {
+    let (r, mut memo) = placed_root();
+    for n in 0..5_000 {
+        track_file_in(&r.db, Some("d"), &format!("d/f{n}.txt"));
+    }
+    let (all, _) = passes_in(&r.db, &r.root, &mut memo, &Scope::All);
+    assert!(!all.retry && memo.is_whole, "{all:?}");
+    r.db.set_status("d", FileStatus::Local).unwrap();
+    let found = rows_around(&r.db, &r.root, &memo, &[r.root.join("top.txt")].into());
+    assert!(found.is_none(), "more rows than the limit look at everything");
+}
+
+#[test]
+fn a_refused_name_runs_narrow() {
+    let (r, mut memo) = placed_root();
+    track_file_in(&r.db, None, "bad:name.txt");
+    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&r.root]));
+    assert!(ran.narrow && !ran.retry && ran.left == 0, "{ran:?}");
+    assert!(!placeholders::is_cloud_placeholder(&r.root.join("bad:name.txt")));
+}
+
+#[test]
+fn a_missing_moved_place_runs_over_everything() {
+    let (r, mut memo) = placed_root();
+    track(&r.db, "a.txt", ItemKind::File);
+    r.db.set_moved_place("a.txt", None, "a.txt").unwrap();
+    r.db.moved_place_waits("a.txt", Some(crate::state_db::moved_places::PlaceWait::Missing), 0)
+        .unwrap();
+    let found = rows_around(&r.db, &r.root, &memo, &[r.root.join("top.txt")].into());
+    assert!(found.is_none(), "a line that waits for a missing entry looks at everything");
+    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&r.root]));
+    assert!(!ran.narrow, "{ran:?}");
+}
+
+#[test]
+fn a_row_written_between_the_two_halves_is_reconciled() {
+    let (r, mut memo) = placed_root();
+    let rows = r.db.file_overview_rows().unwrap();
+    // Written after the first read, before the reconcile.
+    track_file_in(&r.db, None, "late.txt");
+    let merged = rows_for_reconcile(&r.db, rows).expect("files_touched knows the written rows");
+    assert!(merged.iter().any(|(row, _)| row.file_id == "late.txt"), "the row written meanwhile is in the list");
+    assert_eq!(merged.len(), 4);
+    let _ = &mut memo;
 }
