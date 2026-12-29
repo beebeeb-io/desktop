@@ -119,7 +119,9 @@ pub fn held_words(why: MadeUpload) -> &'static str {
     match why {
         MadeUpload::NotNow(NotNow::SettingOff) => "Photo previews are off. Turn them on to make thumbnails.",
         MadeUpload::NotNow(NotNow::Hold(PausedFor::Metered)) => concat!("Waiting: ", beebeeb_engine::device_word!(), " is on a metered network."),
-        MadeUpload::NotNow(NotNow::Hold(PausedFor::BatterySaver)) => "Waiting: battery saver is on.",
+        MadeUpload::NotNow(NotNow::Hold(PausedFor::BatterySaver)) => {
+            beebeeb_engine::power::battery_hold_words(beebeeb_engine::power::BatteryHold::Thumbnails)
+        }
         MadeUpload::Paused => "Sync is paused. Resume it to make thumbnails.",
         MadeUpload::SessionMoved => "Beebeeb is locked or signed out.",
         MadeUpload::Offline => "Beebeeb can't be reached right now.",

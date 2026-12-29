@@ -1,6 +1,6 @@
 //! Power and network policy for the sync tick: pause uploads/downloads on a metered network (when the
-//! person set `metered`) and while the OS battery saver is on. Hydration the person asked for goes through the
-//! Cloud Files callbacks, not the tick, so it still runs.
+//! person set `metered`) and while the OS battery saver is on (Low Power Mode on a Mac). Hydration the person asked
+//! for goes through the Cloud Files callbacks, not the tick, so it still runs.
 //!
 //! "Sync anyway" ([`sync_anyway`]) lifts the hold that stands until its condition changes: for a metered network,
 //! until the connection changes (another network, or one that is not metered); for battery saver, until it goes
@@ -29,9 +29,44 @@ impl PausedFor {
     pub fn words(self) -> &'static str {
         match self {
             Self::Metered => "Paused on a metered network",
-            Self::BatterySaver => "Paused while battery saver is on",
+            Self::BatterySaver => battery_hold_words(BatteryHold::Paused),
         }
     }
+}
+
+/// Where a sentence about the battery hold appears. The OS's own name for the hold differs: a Mac says
+/// "Low Power Mode", Windows says "battery saver".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryHold {
+    /// The sync status and its detail: "Paused while … is on".
+    Paused,
+    /// Backups: "They go on when … is off."
+    Backups,
+    /// Making missing thumbnails: "Waiting: … is on."
+    Thumbnails,
+}
+
+/// The words about the battery hold for one system: `mac` picks "Low Power Mode", else "battery saver".
+fn battery_hold_words_on(mac: bool, where_: BatteryHold) -> &'static str {
+    if mac {
+        match where_ {
+            BatteryHold::Paused => "Paused while Low Power Mode is on",
+            BatteryHold::Backups => "They go on when Low Power Mode is off.",
+            BatteryHold::Thumbnails => "Waiting: Low Power Mode is on.",
+        }
+    } else {
+        match where_ {
+            BatteryHold::Paused => "Paused while battery saver is on",
+            BatteryHold::Backups => "They go on when battery saver is off.",
+            BatteryHold::Thumbnails => "Waiting: battery saver is on.",
+        }
+    }
+}
+
+/// The one place the OS's name for the battery hold is spelled on the screen, by `cfg`. `code()` is the same on
+/// both systems.
+pub fn battery_hold_words(where_: BatteryHold) -> &'static str {
+    battery_hold_words_on(cfg!(target_os = "macos"), where_)
 }
 
 /// What the OS says right now.
@@ -69,7 +104,11 @@ impl PowerState for SystemPower {
             // SAFETY: `status` is a valid out-pointer for the call.
             unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.SystemStatusFlag == 1
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            low_power_mode()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         false
     }
 
@@ -84,6 +123,39 @@ impl PowerState for SystemPower {
         }
         #[cfg(not(target_os = "windows"))]
         None
+    }
+}
+
+/// macOS: `NSProcessInfo.processInfo.isLowPowerModeEnabled`, through the Objective-C runtime. It costs nothing and
+/// asks no service. A class or object that is not there counts as off.
+#[cfg(target_os = "macos")]
+fn low_power_mode() -> bool {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    // SAFETY: the class and the selectors are the system's own, both calls take two pointers and answer a pointer
+    // or a `BOOL` (as `objc2`'s binding of `isLowPowerModeEnabled` reads it), and `objc_msgSend` is cast to each
+    // call's own signature, as the runtime requires on arm64.
+    unsafe {
+        let class = objc_getClass(c"NSProcessInfo".as_ptr());
+        if class.is_null() {
+            return false;
+        }
+        let shared: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute::<unsafe extern "C" fn(), _>(objc_msgSend);
+        let info = shared(class, sel_registerName(c"processInfo".as_ptr()));
+        if info.is_null() {
+            return false;
+        }
+        let low_power: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool =
+            std::mem::transmute::<unsafe extern "C" fn(), _>(objc_msgSend);
+        low_power(info, sel_registerName(c"isLowPowerModeEnabled".as_ptr()))
     }
 }
 
@@ -217,6 +289,46 @@ mod tests {
         assert_eq!(decide(Some(true), &f(false, false)), None);
         assert_eq!(decide(None, &f(false, true)), Some(PausedFor::BatterySaver));
         assert_eq!(decide(Some(true), &f(true, true)), Some(PausedFor::BatterySaver));
+    }
+
+    #[test]
+    fn power_words_name_the_battery_hold_of_each_os() {
+        assert_eq!(
+            battery_hold_words_on(false, BatteryHold::Paused),
+            "Paused while battery saver is on"
+        );
+        assert_eq!(
+            battery_hold_words_on(true, BatteryHold::Paused),
+            "Paused while Low Power Mode is on"
+        );
+        assert_eq!(
+            battery_hold_words_on(false, BatteryHold::Backups),
+            "They go on when battery saver is off."
+        );
+        assert_eq!(
+            battery_hold_words_on(true, BatteryHold::Backups),
+            "They go on when Low Power Mode is off."
+        );
+        assert_eq!(
+            battery_hold_words_on(false, BatteryHold::Thumbnails),
+            "Waiting: battery saver is on."
+        );
+        assert_eq!(
+            battery_hold_words_on(true, BatteryHold::Thumbnails),
+            "Waiting: Low Power Mode is on."
+        );
+        // The code is the same on both systems, and the words are the ones this system picked.
+        assert_eq!(PausedFor::BatterySaver.code(), "battery_saver");
+        assert_eq!(PausedFor::BatterySaver.words(), battery_hold_words(BatteryHold::Paused));
+        assert_eq!(
+            PausedFor::BatterySaver.words(),
+            if cfg!(target_os = "macos") {
+                "Paused while Low Power Mode is on"
+            } else {
+                "Paused while battery saver is on"
+            }
+        );
+        assert_eq!(PausedFor::Metered.words(), "Paused on a metered network");
     }
 
     #[test]
