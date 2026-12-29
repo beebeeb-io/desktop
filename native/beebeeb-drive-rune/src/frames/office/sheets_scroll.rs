@@ -34,6 +34,12 @@ pub fn follow(view: &SheetView, tx: &mut Tx) {
     tx.scroll_to_x(ACROSS, view.top_left.col as f32 * COL_Q);
 }
 
+/// The viewports stand where `top_left` is, at once: the workbook was mounted again.
+pub fn stand_at(view: &SheetView, tx: &mut Tx) {
+    tx.scroll_to_instant(DOWN, 0.0, view.top_left.row as f32 * ROW_Q);
+    tx.scroll_to_instant(ACROSS, view.top_left.col as f32 * COL_Q, 0.0);
+}
+
 thread_local! {
     /// The points of cells the last frame's grid had, for a key between frames (a workbook nobody edits; the editor's
     /// surface keeps its own).

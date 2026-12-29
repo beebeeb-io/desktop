@@ -7,6 +7,7 @@ use beebeeb_office_protocol::office::{EditKind, Edited, Marks, PageRect};
 use rune::{Cx, El, Tx, col};
 
 use crate::State;
+use crate::frames::viewers::place;
 use crate::frames::viewers::{self, Ui, source::EditAnswer};
 use crate::theme::tokens;
 
@@ -193,7 +194,13 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
                 edit.stopped = true;
                 edit.cell_sent = None;
             }
-            EditAnswer::Restored { at, content } => edit.on_restored(at, content),
+            EditAnswer::Restored { at, content } => {
+                // The new helper stands at the document's beginning.
+                if ui.office.back.is_none() {
+                    ui.office.back = place::Back::of(&ui.file.body, edit.caret.as_ref());
+                }
+                edit.on_restored(at, content);
+            }
             EditAnswer::CopyTooLarge => {
                 clipboard::cancel_cut();
                 ui.toast = Some(crate::frames::viewers::source::COPY_TOO_LARGE.to_string());
@@ -202,6 +209,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     ui.office.edit = Some(edit);
     changed |= sheet::give_back(ui, tx);
+    place::tell(ui);
     if save {
         ui.office_save_kept();
     } else if ui

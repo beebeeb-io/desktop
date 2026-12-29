@@ -210,6 +210,8 @@ pub struct OfficeUi {
     pub copy_only_here: bool,
     /// The other version was opened over a draft that was kept first: it is offered once this one can be edited.
     pub reopened: bool,
+    /// The place on screen that the editor's helper is still to be told (`place::tell`).
+    pub back: Option<super::place::Back>,
 }
 
 impl Default for OfficeUi {
@@ -227,6 +229,7 @@ impl Default for OfficeUi {
             saves: 0,
             copy_only_here: false,
             reopened: false,
+            back: None,
         }
     }
 }

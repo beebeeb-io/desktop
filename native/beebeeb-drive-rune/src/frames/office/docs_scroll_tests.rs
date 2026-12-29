@@ -75,7 +75,9 @@ fn office_docs_a_lock_of_the_screen_keeps_the_place_and_the_stage_goes_back_to_i
     assert_eq!(doc(&mut rt).page, 2);
     // The shell's edge at the lock keeps the place.
     rt.update(|s, _| viewers::doc_mut(s).expect("a document").keep_place());
-    assert!((doc(&mut rt).restore.expect("a place to go back to") - 900.0).abs() < 0.6);
+    let (page, into) = doc(&mut rt).restore.expect("a place to go back to");
+    assert_eq!(page, 2);
+    assert!((into - (900.0 - a4_step()) / (a4_step() - PAGE_GAP)).abs() < 0.01, "{into}");
     // The stage is at the top, as it is when it is mounted again: what the layout reports then is not the person's
     // scroll (the state keeps the place), and the layout pass the mount brings (here: the window's size changed, which
     // runs the stage's layout hook as a first layout does) puts the stage back where it stood.
@@ -97,6 +99,22 @@ fn office_docs_a_lock_of_the_screen_keeps_the_place_and_the_stage_goes_back_to_i
     wheel(&mut rt, 900.0);
     assert!(measured(&rt).abs() < 0.6, "scrolled back up: {}", measured(&rt));
     assert!(doc(&mut rt).scroll_y.abs() < 0.6, "the state follows");
+}
+
+/// The place is a share of the page: a window of another size after the lock, so another fit zoom, shows the same lines.
+#[test]
+fn office_docs_the_place_is_the_same_lines_at_another_zoom() {
+    let Body::Doc(mut d) = doc_of(60, 100, 2) else {
+        panic!("not a document")
+    };
+    d.scroll_y = 900.0;
+    d.keep_place();
+    d.view.zoom = 50;
+    let height = (a4_step() - PAGE_GAP) / 2.0;
+    let into = (900.0 - a4_step()) / (a4_step() - PAGE_GAP);
+    let y = d.take_restore().expect("a place to go back to");
+    assert!((y - (height + PAGE_GAP + into * height)).abs() < 0.6, "{y}");
+    assert_eq!((d.page, d.scroll_y, d.restore), (2, y, None));
 }
 
 #[test]

@@ -318,15 +318,19 @@ impl Body {
     }
 
     /// The person's place in an open Office document, carried from `old` (the body on screen) into this new body of
-    /// the SAME open file (`Ui::pump`: a page, the outline or cells came): the page, the zoom and the outline pane of a
-    /// document; the slide, the zoom and Present of a deck; the tab, the scroll, the selection of a sheet (same sheet
-    /// only). Another pair of kinds carries nothing, and nothing else is ever carried (media, PDF, text: as handed).
+    /// the SAME open file (`Ui::pump`: a page, the outline or cells came): the page, how far the stage is scrolled and is
+    /// still to go back to, the zoom (and whether it is the fitted one) and the outline pane of a document; the slide, the
+    /// zoom and Present of a deck; the tab, the scroll, the selection of a sheet (same sheet only). Another pair of kinds
+    /// carries nothing, and nothing else is ever carried (media, PDF, text: as handed).
     pub fn carry_view(&mut self, old: &Body) {
         match (self, old) {
             (Body::Doc(new), Body::Doc(old)) => {
                 new.page = old.page.clamp(1, new.view.pages.max(1));
                 new.at = old.at;
                 new.view.zoom = old.view.zoom;
+                new.fit = old.fit;
+                new.scroll_y = old.scroll_y;
+                new.restore = old.restore;
                 new.outline_open = old.outline_open;
             }
             (Body::Deck(new), Body::Deck(old)) => {
