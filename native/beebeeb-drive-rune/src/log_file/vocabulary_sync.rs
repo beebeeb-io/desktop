@@ -1,7 +1,8 @@
 //! Keeps `vocabulary.txt` in step with the log calls: every word of every string literal and field name at a
 //! `tracing::{error,warn,info,debug,trace}!` call in the engine's and this crate's sources must be in the list, so a
-//! new log call adds its words in the same change. Test files and `#[cfg(test)]` items are not read. A test, not a
-//! build step.
+//! new log call adds its words in the same change. A function or constant right under `// words for the log` hands
+//! its string literals to a log call, and counts as a call too. Test files and `#[cfg(test)]` items are not read.
+//! A test, not a build step.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,8 @@ enum Tok {
     Str(String),
     Ident(String),
     Punct(char),
+    /// A `// words for the log` comment line, right above a function or constant whose words go to a log call.
+    Marker,
 }
 
 /// The sources the log calls live in: this crate's and the engine's.
@@ -51,7 +54,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// A small Rust lexer: string literals (escapes decoded, raw strings), identifiers and single punctuation characters;
-/// comments, char literals, lifetimes and number literals are skipped.
+/// comments, char literals, lifetimes and number literals are skipped (a marker comment becomes `Tok::Marker`).
 fn lex(src: &str) -> Vec<Tok> {
     let c: Vec<char> = src.chars().collect();
     let mut out = Vec::new();
@@ -62,8 +65,12 @@ fn lex(src: &str) -> Vec<Tok> {
         if ch.is_whitespace() {
             i += 1;
         } else if ch == '/' && next == Some('/') {
+            let start = i + 2;
             while i < c.len() && c[i] != '\n' {
                 i += 1;
+            }
+            if c[start..i].iter().collect::<String>().trim() == "words for the log" {
+                out.push(Tok::Marker);
             }
         } else if ch == '/' && next == Some('*') {
             let mut depth = 0;
@@ -227,12 +234,82 @@ fn without_test_items(toks: Vec<Tok>) -> Vec<Tok> {
         .collect()
 }
 
-/// The words of every log call in `src` (`shell`: the file is the shell's, whose `log("words")` is a log call too): its string literals (format placeholders left out) and its field names.
+/// A marked function or constant at `at` (its `Tok::Marker`): every string literal in its body or initializer, and
+/// the index after it.
+fn marked_item_words(toks: &[Tok], at: usize) -> (BTreeSet<String>, usize) {
+    let mut found = BTreeSet::new();
+    let mut j = at + 1;
+    let mut kind = None;
+    while j < toks.len() {
+        match &toks[j] {
+            Tok::Ident(name) if name == "fn" || name == "const" || name == "static" => {
+                kind = Some(name.as_str());
+                break;
+            }
+            Tok::Punct(';' | '=') => break,
+            _ => {}
+        }
+        j += 1;
+    }
+    let Some(kind) = kind else { return (found, j + 1) };
+    if kind == "fn" {
+        while j < toks.len() && toks[j] != Tok::Punct('{') {
+            j += 1;
+        }
+        let mut depth = 0;
+        while j < toks.len() {
+            match &toks[j] {
+                Tok::Punct('{') => depth += 1,
+                Tok::Punct('}') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        j += 1;
+                        break;
+                    }
+                }
+                Tok::Str(text) => found.extend(literal_words(text)),
+                _ => {}
+            }
+            j += 1;
+        }
+    } else {
+        while j < toks.len() && toks[j] != Tok::Punct('=') {
+            j += 1;
+        }
+        let mut depth = 0;
+        while j < toks.len() {
+            match &toks[j] {
+                Tok::Punct('(' | '[' | '{') => depth += 1,
+                Tok::Punct(')' | ']' | '}') => depth -= 1,
+                Tok::Punct(';') if depth == 0 => {
+                    j += 1;
+                    break;
+                }
+                Tok::Str(text) => found.extend(literal_words(text)),
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+    (found, j)
+}
+
+/// The words of every log call in `src` (`shell`: the file is the shell's, whose `log("words")` is a log call too): its
+/// string literals (format placeholders left out), its field names, and the literals of marked functions and constants.
 fn log_call_words(src: &str, shell: bool) -> BTreeSet<String> {
     let toks = without_test_items(lex(src));
     let mut found = BTreeSet::new();
     let mut i = 0;
-    while i + 5 < toks.len() {
+    while i < toks.len() {
+        if toks[i] == Tok::Marker {
+            let (marked, next) = marked_item_words(&toks, i);
+            found.extend(marked);
+            i = next;
+            continue;
+        }
+        if i + 5 >= toks.len() {
+            break;
+        }
         let call = toks[i] == Tok::Ident("tracing".into())
             && toks[i + 1] == Tok::Punct(':')
             && toks[i + 2] == Tok::Punct(':')
@@ -402,4 +479,23 @@ fn the_scan_reads_messages_fields_and_skips_tests() {
         "words",
     ];
     assert_eq!(found, want);
+}
+
+#[test]
+fn the_scan_reads_marked_functions_and_constants_only() {
+    let src = r##"
+        // words for the log
+        pub fn marked(x: bool) -> &'static str { if x { "alpha beta" } else { "gamma: {n}" } }
+        fn unmarked() -> &'static str { "delta epsilon" }
+        // words for the log
+        const MARKED: &str = "zeta";
+        fn call() { log(marked(true)); }
+        #[cfg(test)]
+        mod tests {
+            // words for the log
+            fn t() -> &'static str { "hidden" }
+        }
+    "##;
+    let found: Vec<String> = log_call_words(src, true).into_iter().collect();
+    assert_eq!(found, ["alpha", "beta", "gamma", "zeta"]);
 }

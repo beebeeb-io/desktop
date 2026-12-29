@@ -292,6 +292,7 @@ impl LaunchEvent {
     }
 
     /// The line in the log: fixed words, nothing of the event itself.
+    // words for the log
     pub fn words(self) -> &'static str {
         match self {
             Self::None => "start: there was no launch event",
