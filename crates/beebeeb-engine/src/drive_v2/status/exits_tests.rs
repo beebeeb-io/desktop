@@ -125,6 +125,7 @@ fn each_park_reason_lists_its_exits() {
     assert!(words("op-waits").contains("an earlier change to this file"));
     assert!(words("op-missing").contains("no longer has the bytes of this change"));
     assert!(words("op-stale").contains("Choose which version to keep"));
+    assert!(words("op-refused").contains("Keep both puts your change in Files"));
     assert!(
         !words("op-stale-sync").contains("Choose"),
         "no choice promised where none is offered"

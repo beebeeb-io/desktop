@@ -486,6 +486,8 @@ pub enum LocalActivityKind {
     /// Task 1640: a file deleted elsewhere held changes this device had not sent; they were kept
     /// as a copy beside it (`file_name` is the copy's).
     KeptLocalCopy,
+    /// 0.9.10: a change or a new item of a share that ended is in the account's own files now.
+    TakenHome,
 }
 
 impl LocalActivityKind {
@@ -494,6 +496,7 @@ impl LocalActivityKind {
             LocalActivityKind::MovedToTrash => "moved_to_trash",
             LocalActivityKind::Restored => "restored",
             LocalActivityKind::KeptLocalCopy => "kept_local_copy",
+            LocalActivityKind::TakenHome => "taken_home",
         }
     }
 
@@ -501,6 +504,7 @@ impl LocalActivityKind {
         match s {
             "restored" => LocalActivityKind::Restored,
             "kept_local_copy" => LocalActivityKind::KeptLocalCopy,
+            "taken_home" => LocalActivityKind::TakenHome,
             _ => LocalActivityKind::MovedToTrash,
         }
     }

@@ -215,6 +215,8 @@ pub enum Notice {
     /// Files only the person can open yet wait in a folder they share, and the window could not ask about them. Raised by
     /// the window itself; no name, no path.
     NotSharedYet,
+    /// What was changed or made in a share that ended and was not sent is in the account's own files now. No name, no path.
+    NowInFiles,
 }
 
 /// The program around the engine. The engine holds one `Arc<dyn EngineHost>` for its lifetime.
@@ -304,6 +306,7 @@ impl std::fmt::Debug for Notice {
             Notice::DeleteRefused { .. } => "Notice::DeleteRefused",
             Notice::MovedOwnerOnly => "Notice::MovedOwnerOnly",
             Notice::NotSharedYet => "Notice::NotSharedYet",
+            Notice::NowInFiles => "Notice::NowInFiles",
         })
     }
 }

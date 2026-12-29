@@ -223,6 +223,8 @@ pub(crate) use share_places::{folder_for_tests, share_folders};
 mod shared_roots;
 // 0.9.10: what the account changed in a share that ended goes to its own top level.
 mod share_home;
+mod home_told; // The person reads it: one notice, and a line in Sync history for each.
+pub(crate) use home_told::take_home_untold;
 pub(crate) use share_home::{CopyPlace, home_name, place_of_a_copy, went_home};
 pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};
 use shared_roots::own_key_of_shared_name;

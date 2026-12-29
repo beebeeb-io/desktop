@@ -150,7 +150,7 @@ impl EngineBridge {
             if self.is_stopping() || made.files >= MOST_FILES || made.bytes > MOST_BYTES {
                 break;
             }
-            self.saves_home(&file_id, &mut made);
+            self.saves_home(&file_id, &mut made, now);
         }
         if made.files > 0 {
             // With the same `only_staged`: an edit that was being sent until now has its bytes in its staged copy only. An
@@ -163,12 +163,7 @@ impl EngineBridge {
                 ),
             }
         }
-        if made.files + new_items > 0 {
-            tracing::info!(
-                changes = made.files + new_items,
-                "changes of items that are no longer shared with this account are in its own files now"
-            );
-        }
+        super::home_told::tell_of_a_refresh(made.files + new_items, ended.edited);
         Ok(ended)
     }
 
@@ -225,11 +220,13 @@ impl EngineBridge {
             });
         }
         let mut went = 0;
+        let mut told = HashSet::new();
         for homes in homes.chunks(MOST_AT_ONCE) {
             if self.is_stopping() {
                 break;
             }
             went += self.db.take_new_items_home(homes, now)?;
+            self.tell_new_items_are_home(homes, &mut told, now);
         }
         Ok(went)
     }
@@ -260,7 +257,7 @@ impl EngineBridge {
     }
 
     /// The changes that rest on `file_id` become own files, the newest first. One that cannot be taken keeps its ways out.
-    fn saves_home(&self, file_id: &str, made: &mut Made) {
+    fn saves_home(&self, file_id: &str, made: &mut Made, now: i64) {
         let before = made.files;
         for _ in 0..MOST_OF_ONE_FILE {
             if self.is_stopping() {
@@ -280,6 +277,7 @@ impl EngineBridge {
             }
             match self.save_home(file_id, &save) {
                 Ok(Some(new_id)) => {
+                    self.tell_it_is_home(&new_id, now);
                     memory().get_or_insert_default().tried.remove(&save.op_id);
                     if !behind_a_newer {
                         remember_went(file_id, &new_id);

@@ -436,7 +436,8 @@ pub(super) fn local_of(db: &StateDb, now: i64, moving: bool) -> Local {
         let kind = match event.event_type {
             LocalActivityKind::MovedToTrash => RowKind::MovedToTrash,
             LocalActivityKind::Restored => RowKind::PutBack,
-            LocalActivityKind::KeptLocalCopy => return None,
+            // Its upload has a row here.
+            LocalActivityKind::KeptLocalCopy | LocalActivityKind::TakenHome => return None,
         };
         let path = event
             .rel_path

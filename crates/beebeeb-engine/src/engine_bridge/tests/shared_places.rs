@@ -1422,3 +1422,72 @@ async fn a_new_item_of_an_ended_share_that_is_being_sent_stays() {
     assert!(pc.bridge.db.get_file(FIRST).unwrap().is_none());
     drop(pc.server.finish());
 }
+
+impl Pc {
+    /// The lines of Sync history for what went to the own files, the newest first: id, name and place.
+    fn told_in_the_history(&self) -> Vec<(String, String, Option<String>)> {
+        let events = self.bridge.db.list_recent_local_activity(50).unwrap();
+        events
+            .into_iter()
+            .filter(|event| event.event_type == LocalActivityKind::TakenHome)
+            .map(|event| (event.file_id.unwrap(), event.file_name, event.rel_path))
+            .collect()
+    }
+}
+
+/// A save of an ended share is told once, and Sync history has one line with the new file.
+#[tokio::test]
+async fn a_save_that_went_to_the_own_files_is_told_once_and_in_the_history() {
+    let pc = Pc::new();
+    pc.share_with(&["told-1"]);
+    pc.save("told-save", "told-1", "my words", None);
+    crate::engine_bridge::take_home_untold();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert!(crate::engine_bridge::take_home_untold());
+    assert!(!crate::engine_bridge::take_home_untold());
+    let new_id = crate::engine_bridge::went_home("told-1").expect("the file it became");
+    let line = (new_id, "1.txt".to_string(), Some("1.txt".to_string()));
+    assert_eq!(pc.told_in_the_history(), [line.clone()]);
+
+    pc.refresh().await;
+    assert!(!crate::engine_bridge::take_home_untold(), "nothing went now");
+    assert_eq!(pc.told_in_the_history(), [line]);
+    drop(pc.server.finish());
+}
+
+/// Many new files of one folder went into one new folder: one line, the folder's.
+#[tokio::test]
+async fn new_files_that_went_into_one_folder_are_one_line_in_the_history() {
+    let pc = Pc::new();
+    pc.share_with(&[]);
+    let mut new = String::new();
+    for n in 0..11 {
+        new = pc.new_item(&format!("many-{n}"), &format!("{BUDGET}/new {n}.txt"), FIRST, Some("my words"));
+    }
+    crate::engine_bridge::take_home_untold();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert!(crate::engine_bridge::take_home_untold());
+    let folder = pc.parent(&new).expect("the new folder");
+    assert_eq!(pc.told_in_the_history(), [(folder, "Budget".to_string(), Some("Budget".to_string()))]);
+    drop(pc.server.finish());
+}
+
+/// No share ended, and then one ended with nothing in it that waited: nobody is told anything.
+#[tokio::test]
+async fn a_refresh_that_took_nothing_to_the_own_files_tells_nothing() {
+    let pc = Pc::new();
+    pc.share_with(&["quiet-1"]);
+    crate::engine_bridge::take_home_untold();
+
+    for shares in [&[FIRST][..], &[]] {
+        pc.shared(shares);
+        pc.refresh().await;
+        assert!(!crate::engine_bridge::take_home_untold());
+        assert!(pc.told_in_the_history().is_empty());
+    }
+    drop(pc.server.finish());
+}

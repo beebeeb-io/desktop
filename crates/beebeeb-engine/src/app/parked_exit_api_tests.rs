@@ -15,7 +15,9 @@ use crate::host::ChannelHost;
 use crate::identity::TEST;
 use crate::session::Session;
 use crate::signin::memory_store::MemoryCredentials;
-use crate::state_db::{FileEntry, FileStatus, ItemKind, StateDb};
+use crate::state_db::{
+    FileContractState, FileEntry, FileStatus, ItemKind, Namespace, PERMISSION_READ, StateDb,
+};
 use crate::test_api::FakeApi;
 use crate::test_api::fake_account::{FakeAccount, TEST_PHRASE, account_handler};
 
@@ -298,6 +300,56 @@ fn a_kept_version_that_cannot_be_noted_changes_nothing() {
     assert!(still_queued(&rig));
     assert!(files_under(&rig.kept).is_empty(), "the copy went again");
     assert_eq!(std::fs::read(&rig.staged).unwrap(), THIS_PC);
+}
+
+/// The file is in a folder somebody else shared, where the account may only look.
+fn in_a_shared_folder(rig: &Rig) {
+    let share = "a0000000-0000-4000-8000-0000000025aa";
+    let shared = |contract: &mut FileContractState| {
+        contract.namespace = Namespace::SharedWithMe;
+        contract.shared_root_id = Some(share.into());
+        contract.permission_bits = PERMISSION_READ;
+    };
+    rig.engine
+        .local_state()
+        .unwrap()
+        .with(|db| {
+            let mut row = db.get_file(FILE).unwrap().unwrap();
+            row.path = "Shared with me/Invented/notes.txt".into();
+            let folder = FileEntry {
+                file_id: share.into(),
+                path: "Shared with me/Invented".into(),
+                status: FileStatus::Local,
+                size_bytes: 0,
+                item_kind: ItemKind::Folder,
+                ..row.clone()
+            };
+            db.upsert_file_with_contract(&folder, |contract| {
+                shared(contract);
+                contract.item_kind = ItemKind::Folder;
+            })
+            .unwrap();
+            db.upsert_file_with_contract(&row, |contract| {
+                shared(contract);
+                contract.parent_id = Some(share.into());
+                contract.current_version = 1;
+            })
+            .unwrap();
+        })
+        .unwrap();
+}
+
+/// Keep both on a change the folder does not take any more says that the new file is not beside the original.
+#[test]
+fn keep_both_on_a_refused_change_says_that_the_file_is_in_the_own_files() {
+    let rig = rig("permission_denied", true);
+    in_a_shared_folder(&rig);
+    let done = rig
+        .engine
+        .settle_parked_with(rig.session, "parked", ParkedPick::KeepBoth, Some(1), "PC", Some(&rig.kept))
+        .unwrap();
+    assert_eq!(done, Settled::KeptBoth { beside: false });
+    assert!(!still_queued(&rig));
 }
 
 #[test]

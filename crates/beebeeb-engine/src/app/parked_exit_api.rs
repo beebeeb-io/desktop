@@ -56,8 +56,9 @@ pub enum Settled {
     SentAgain,
     /// Keep the other: this PC's bytes are kept in "Changes not sent" (`kept`), and the file reads Beebeeb's version.
     KeptOther { kept: PathBuf },
-    /// Keep both: this PC's bytes are queued as a new file beside the original.
-    KeptBoth,
+    /// Keep both: this PC's bytes are queued as a new file, `beside` the original, else at the top of the account's own
+    /// files.
+    KeptBoth { beside: bool },
     /// Upload as a new file: its bytes are in a new file beside it, which is sent.
     SentAsNew,
     /// Download again: the part on this device is given up; the file is fetched now, or when it is opened.
@@ -369,7 +370,7 @@ impl<C: CredentialStores> Engine<C> {
             Ok(ParkedResolution::KeptOther { kept_copy }) => Settled::KeptOther {
                 kept: PathBuf::from(kept_copy),
             },
-            Ok(ParkedResolution::KeptBoth { .. }) => Settled::KeptBoth,
+            Ok(ParkedResolution::KeptBoth { beside, .. }) => Settled::KeptBoth { beside },
             Ok(ParkedResolution::Moved) => return Ok(Settled::Moved),
             Err(_) if copy_failed => return Err(SettleRefused::CopyFailed),
             Err(_) => return Err(SettleRefused::Failed),
@@ -428,7 +429,7 @@ impl<C: CredentialStores> Engine<C> {
                 let file_id = problem.strip_prefix("held:").unwrap_or(problem);
                 (
                     bridge.keep_held_edit_beside(&root, file_id, shown, device, &hhmm),
-                    Settled::KeptBoth,
+                    Settled::KeptBoth { beside: true },
                 )
             }
             (ParkedPick::DownloadAgain, None, _) => {

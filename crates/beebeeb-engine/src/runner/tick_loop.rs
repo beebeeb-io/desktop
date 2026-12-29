@@ -240,7 +240,7 @@ const NOT_SYNCED_PULSES: u32 = 5;
 const TOLD_AGAIN: Duration = Duration::from_secs(10);
 
 /// What the pulse says of the changes that are not synced: how many there are ([`crate::sync_view::SyncView`]), and a
-/// notice for a delete or move that was refused.
+/// notice for a delete or move that was refused, and for what went to the account's own files from a share that ended.
 #[derive(Default)]
 struct NotSynced {
     pulses: u32,
@@ -268,8 +268,13 @@ impl NotSynced {
                 tracing::debug!(%error, "the notice of a refused delete could not be shown");
             }
         }
+        // Set once for each refresh in which something went.
+        let home = crate::engine_bridge::take_home_untold();
+        if home && let Err(error) = app.notify(crate::host::Notice::NowInFiles) {
+            tracing::debug!(%error, "the notice of items in the account's own files could not be shown");
+        }
         self.pulses = self.pulses.saturating_add(1);
-        if !own && !shared && self.counted.is_some() && self.pulses < NOT_SYNCED_PULSES {
+        if !own && !shared && !home && self.counted.is_some() && self.pulses < NOT_SYNCED_PULSES {
             return None;
         }
         self.pulses = 0;
@@ -277,8 +282,8 @@ impl NotSynced {
         let said = crate::sync_view::NOT_SYNCED.load(Ordering::Relaxed);
         let now = recount_not_synced(db);
         let before = self.counted.replace(now).unwrap_or(0);
-        // The first count of a run is new only when there is something to say.
-        (before != now || said != now).then(|| tracker.note_change_now()).flatten()
+        // The first count of a run is new only when there is something to say. Sync history has new lines after `home`.
+        (home || before != now || said != now).then(|| tracker.note_change_now()).flatten()
     }
 }
 

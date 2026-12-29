@@ -296,6 +296,9 @@ fn parked_words(park: Option<&str>, exits: &[Exit]) -> &'static str {
         Some("stale_base") => {
             concat!("Not sent: this file changed in Beebeeb before this change reached it. Your copy stays on ", device_word!(), ". Nothing was lost.")
         }
+        Some("permission_denied") if exits.contains(&Exit::KeepBoth) => {
+            "Not sent: this account can no longer change this file in Beebeeb. Keep both puts your change in Files as a new file. Nothing was lost."
+        }
         Some("permission_denied") => {
             concat!("Not sent: this account can no longer change this file in Beebeeb. Your change stays on ", device_word!(), ". Nothing was lost.")
         }
