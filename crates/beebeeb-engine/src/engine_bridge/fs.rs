@@ -88,6 +88,8 @@ pub enum LocalPathVerdict {
     Settled,
     /// Nothing this pass; ask again next pass.
     Skip,
+    /// As `Skip`, because something is there that could not be read now (a program has it open).
+    NotRead,
 }
 
 /// Task 2271: what [`EngineBridge::row_judging_bytes_at`] found at a path.
@@ -100,6 +102,8 @@ pub(super) enum RowAtPath {
         file_ids: Vec<String>,
         rows: usize,
     },
+    /// Something is there that could not be read now.
+    NotRead,
     /// Windows: several rows, and choosing would read bytes that are not wholly on this PC.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     NotWhollyOnDisk,

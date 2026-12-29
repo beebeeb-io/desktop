@@ -283,10 +283,10 @@ impl EngineBridge {
         }
     }
 
-    /// Whether the queued trash `op` waits because something is at its item's place that no scan looked at since: the item
-    /// put back, or a new one. The scan tells the two apart ([`Self::saved_over_a_delete`], [`Self::undo_delete_at`]).
+    /// Whether the queued trash `op` waits because something is at its item's place that no scan has judged since (none
+    /// looked, or a program has it open): the item put back, or a new one. The scan tells the two apart
+    /// ([`Self::saved_over_a_delete`], [`Self::undo_delete_at`]).
     pub(super) fn trash_waits_for_a_look(&self, sync_root: &Path, op: &PendingOperation) -> Result<bool, EngineError> {
-        use std::io::ErrorKind;
         let Some(file_id) = op.file_id.as_deref() else {
             return Ok(false);
         };
@@ -298,7 +298,7 @@ impl EngineBridge {
         };
         // One look at its metadata: no file is opened here. An error that does not say it is gone counts as something there.
         if let Err(error) = std::fs::symlink_metadata(&place)
-            && matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename)
+            && !crate::watcher::is_there_unread(&error)
         {
             self.trash_hold.nothing_there(&op.op_id);
             return Ok(false);
@@ -310,7 +310,7 @@ impl EngineBridge {
             self.trash_hold.nothing_there(&op.op_id);
             return Ok(false);
         }
-        Ok(self.trash_hold.waits_for_a_look(&op.op_id))
+        Ok(self.trash_hold.waits_for_a_look(&op.op_id, &place))
     }
 
     /// The trashed row the plain file at `path` still is, of the `rows` that hold its path (all of them trashed):
@@ -326,6 +326,7 @@ impl EngineBridge {
         drop(trash_landing());
         let size = match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => meta.len() as i64,
+            Err(error) if crate::watcher::is_there_unread(&error) => return Ok(RowAtPath::NotRead),
             // Its entry went with the trash that was landing.
             _ => return Ok(RowAtPath::NotWhollyOnDisk),
         };

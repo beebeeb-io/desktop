@@ -98,8 +98,8 @@ impl EngineBridge {
     ///
     /// Returns [`LocalPathVerdict::Skip`] when `path` is not a regular file, is filtered out, or the
     /// DB lookup fails (fail-closed: a lookup error skips the upload rather than
-    /// risk a spurious one). Cross-platform so it type-checks everywhere; only
-    /// the Windows triggers call it. Task 2229: also tells a tracked file that needs nothing while
+    /// risk a spurious one), and [`LocalPathVerdict::NotRead`] when the file is there and could not be
+    /// read now. Cross-platform so it type-checks everywhere; only the Windows triggers call it. Task 2229: also tells a tracked file that needs nothing while
     /// its row and its bytes stay as they are ([`LocalPathVerdict::Settled`]).
     ///
     /// 0.9.4: an edit goes to the item under its ROW's name and folder, whatever the entry is still called here, and a
@@ -141,7 +141,11 @@ impl EngineBridge {
                     error = %e,
                     "classify_local_path: stat failed; skipping"
                 );
-                return LocalPathVerdict::Skip;
+                return if crate::watcher::is_there_unread(&e) {
+                    LocalPathVerdict::NotRead
+                } else {
+                    LocalPathVerdict::Skip
+                };
             }
         };
 
@@ -250,7 +254,7 @@ impl EngineBridge {
         let (identity, os_in_sync) = entry_state(path);
         match &identity {
             // Something is there that cannot be read now: whose it is, is not known.
-            EntryIdentity::Unreadable => return LocalPathVerdict::Skip,
+            EntryIdentity::Unreadable => return LocalPathVerdict::NotRead,
             EntryIdentity::Names(_) => {
                 return self.classify_named_entry(sync_root, path, &rel, &rows, &identity, os_in_sync, not_sent);
             }
@@ -318,13 +322,17 @@ impl EngineBridge {
                 tracing::debug!("classify_local_path: several rows at a path not wholly on disk; asked again later");
                 return LocalPathVerdict::Skip;
             }
+            Ok(RowAtPath::NotRead) => return LocalPathVerdict::NotRead,
             Ok(RowAtPath::None) => { /* not tracked — filter 2, then new */ }
             Err(e) => {
                 tracing::warn!(
                     error = %e,
                     "classify_local_path: could not tell which row the path's bytes belong to (a state DB lookup or a read of the bytes failed); skipping to be safe"
                 );
-                return LocalPathVerdict::Skip;
+                return match &e {
+                    EngineError::Io(error) if crate::watcher::is_there_unread(error) => LocalPathVerdict::NotRead,
+                    _ => LocalPathVerdict::Skip,
+                };
             }
         }
 
@@ -923,7 +931,7 @@ impl EngineBridge {
                     }
                 }
                 EntryIdentity::Nameless if !live => return Ok(RowAtPath::One(rows.swap_remove(0))),
-                EntryIdentity::Unreadable => return Ok(RowAtPath::NotWhollyOnDisk),
+                EntryIdentity::Unreadable => return Ok(RowAtPath::NotRead),
                 EntryIdentity::NotPlaceholder if !live => {
                     return self.trashed_row_of_plain_file(sync_root, rel, path, rows);
                 }

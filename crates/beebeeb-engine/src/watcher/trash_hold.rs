@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::state_db::{OperationKind, PendingOperation};
+use std::collections::HashSet;
 
 /// How long after the last delete the trashes still wait, once a scan that began after it has ended. Longer than two
 /// scans: a folder without a callback is found gone by the first and handled as deleted at the second.
@@ -26,6 +27,15 @@ pub(crate) const HELD_SECS: i64 = 60 * 60;
 pub(crate) const HELD_BY_A_PRESS_SECS: i64 = 2 * HELD_SECS;
 /// The longest a trash waits for a scan to look at what is at its place, when no scan ends well.
 const LOOKS_WITHIN: Duration = Duration::from_secs(60 * 60);
+/// The longest a trash waits while the scans cannot read what is at its place (a program has it open). After that it goes:
+/// the item is in the account's Trash then, where it can be put back.
+pub(super) const HELD_WITHIN: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether `error` says that something is there and could not be read now, not that nothing is there.
+pub(crate) fn is_there_unread(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename)
+}
 
 #[derive(Debug)]
 struct Burst {
@@ -33,6 +43,15 @@ struct Burst {
     last: Instant,
     /// A scan that began after `last` has ended.
     scanned: bool,
+}
+
+/// A trash with something at its place.
+#[derive(Debug)]
+struct SeenAgain {
+    /// When a queue step first saw it.
+    since: Instant,
+    /// A scan could not read what is there: it can wait for [`HELD_WITHIN`], and the log has said so.
+    in_use: bool,
 }
 
 #[derive(Debug, Default)]
@@ -45,8 +64,10 @@ struct Deletes {
     scans: bool,
     /// When the last scan began that ended and left nothing undone.
     last_look: Option<Instant>,
-    /// By op id: a trash with something at its place, and since when a queue step saw that.
-    seen_again: HashMap<String, Instant>,
+    /// The places of deleted files that scan could not judge ([`ScanMemo::unjudged`]).
+    unjudged: HashSet<PathBuf>,
+    /// By op id: a trash with something at its place.
+    seen_again: HashMap<String, SeenAgain>,
 }
 
 /// The deletes that wait. One per bridge; only [`debounce_loop`] and an undo of a delete start it.
@@ -91,32 +112,56 @@ impl TrashHold {
         }
     }
 
-    /// A scan that began at `began` ran to its end and left nothing for a whole walk.
-    pub(crate) fn look_ended(&self, began: Instant) {
+    /// A scan that began at `began` ran to its end and left nothing for a whole walk. `unjudged`: the places of deleted
+    /// files where it could not read what is there ([`ScanMemo::unjudged`]).
+    pub(crate) fn look_ended(&self, began: Instant, unjudged: HashSet<PathBuf>) {
         let mut deletes = self.deletes();
         deletes.last_look = Some(began);
+        deletes.unjudged = unjudged;
         // A trash that was taken back never asks again.
-        deletes.seen_again.retain(|_, seen| seen.elapsed() <= 2 * LOOKS_WITHIN);
+        deletes
+            .seen_again
+            .retain(|_, seen| seen.since.elapsed() <= 2 * if seen.in_use { HELD_WITHIN } else { LOOKS_WITHIN });
     }
 
-    /// Something is at the place of the item the trash `op_id` is of. `true`: no scan that began since a queue step first
-    /// saw that has ended yet, so the trash waits. `false` once: the next time it is seen counts as the first again.
-    pub(crate) fn waits_for_a_look(&self, op_id: &str) -> bool {
-        let mut deletes = self.deletes();
+    /// Something is at `place`, that of the item the trash `op_id` is of. `true`: no scan that began since a queue step
+    /// first saw that has judged it yet, so the trash waits. `false` once: the next time it is seen counts as the first
+    /// again.
+    pub(crate) fn waits_for_a_look(&self, op_id: &str, place: &Path) -> bool {
+        self.waits_for_a_look_at(op_id, place, Instant::now())
+    }
+
+    /// [`Self::waits_for_a_look`], asked at `now`.
+    pub(super) fn waits_for_a_look_at(&self, op_id: &str, place: &Path, now: Instant) -> bool {
+        let mut guard = self.deletes();
+        let deletes = &mut *guard;
         if !deletes.scans {
             return false;
         }
         let new = !deletes.seen_again.contains_key(op_id);
-        let seen = *deletes.seen_again.entry(op_id.to_string()).or_insert_with(Instant::now);
-        let looked = deletes.last_look.is_some_and(|began| began >= seen) || seen.elapsed() >= LOOKS_WITHIN;
-        if looked {
+        let seen = deletes.seen_again.entry(op_id.to_string()).or_insert(SeenAgain {
+            since: now,
+            in_use: false,
+        });
+        let waited = now.saturating_duration_since(seen.since);
+        let mut newly_in_use = false;
+        if deletes.unjudged.contains(&suppression::key(place)) {
+            if waited >= HELD_WITHIN {
+                // Its line stays: a try that fails does not wait as long once more.
+                return false;
+            }
+            newly_in_use = !std::mem::replace(&mut seen.in_use, true);
+        } else if deletes.last_look.is_some_and(|began| began >= seen.since) || waited >= LOOKS_WITHIN {
             // A try that fails and comes back later waits for one more scan: the item can be put back between the two.
             deletes.seen_again.remove(op_id);
             return false;
         }
-        drop(deletes);
+        drop(guard);
         if new {
             tracing::info!("upload driver: something is at the place of a delete again; it waits for the next look");
+        }
+        if newly_in_use {
+            tracing::info!("upload driver: a file at the place of a delete is in use; the delete waits");
         }
         true
     }
