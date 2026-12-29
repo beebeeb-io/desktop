@@ -319,6 +319,11 @@ pub fn init_on_engine_with<C: CredentialStores>(
             crate::engine_host::found_while_paused::FoundWhilePausedSource::new(engine.clone()),
         ));
     }
+    #[cfg(target_os = "macos")]
+    {
+        s.settings.pages.sync.here.source =
+            Some(Box::new(crate::engine_host::kept_folders::KeptFolders::new(engine.clone())));
+    }
     // The lock screen's Windows Hello prompt is owned by the main window.
     let hello = crate::engine_host::hello::WindowHello::new(s.shell.main_window_slot());
     s.signin = Some(crate::frames::signin::Ui::new(Box::new(

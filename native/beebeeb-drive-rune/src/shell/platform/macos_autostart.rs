@@ -1,9 +1,11 @@
 //! macOS open at login (DM-1203…): `SMAppService.mainAppService`, which works inside the App
 //! Sandbox and shows under System Settings › Login Items. The calls sit behind [`LoginItems`] so
 //! tests never register anything. A start at login is told from a manual one by the launch Apple
-//! event (`instance::launched_as_login_item`), not by an argument.
+//! event (`instance::launch_event`), not by an argument.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use objc2::msg_send;
 use objc2::rc::Retained;
@@ -78,6 +80,12 @@ pub(crate) fn legacy_agent_in(launch_agents: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Nothing of Beebeeb is in the login items, and no LaunchAgent of 0.8.x is there. `NotFound` is what macOS answers
+/// before an app registered itself for the first time.
+pub(crate) fn left_off_with(status: Status, legacy: bool) -> bool {
+    !legacy && matches!(status, Status::NotRegistered | Status::NotFound)
+}
+
 struct MainAppService;
 
 impl MainAppService {
@@ -113,16 +121,68 @@ pub fn autostart_enabled() -> Result<bool, PlatformError> {
     Ok(enabled_with(&MainAppService))
 }
 
+pub fn autostart_left_off() -> Result<bool, PlatformError> {
+    Ok(left_off_with(MainAppService.status(), legacy_agent_here()))
+}
+
 pub fn set_autostart(enabled: bool) -> Result<(), PlatformError> {
-    set_with(&MainAppService, enabled)
+    set_with(&MainAppService, enabled)?;
+    reopening_follows(|| enabled && MainAppService.status() == Status::Enabled);
+    Ok(())
+}
+
+/// Whether AppKit was asked to leave the reopening after a login to the login item.
+static LEFT_TO_THE_LOGIN_ITEM: AtomicBool = AtomicBool::new(false);
+/// One at a time: the status is read and followed before the next one reads it, so the last answer is the newest.
+static FOLLOWING: Mutex<()> = Mutex::new(());
+
+/// AppKit counts these calls, so each is made only when the answer changes. `Some(true)`: ask it now, `Some(false)`:
+/// take it back.
+fn change(left: &AtomicBool, on: bool) -> Option<bool> {
+    (left.swap(on, Ordering::SeqCst) != on).then_some(on)
+}
+
+/// `on`: whether the login item really starts the app, asked while no other answer is being followed.
+fn reopening_follows(on: impl FnOnce() -> bool) {
+    let _one = FOLLOWING.lock().unwrap_or_else(PoisonError::into_inner);
+    let on = on();
+    let Some(class) = AnyClass::get(c"NSApplication") else { return };
+    // SAFETY: `sharedApplication` answers the app's one object; the two calls take and answer nothing, and AppKit
+    // allows both on any thread.
+    unsafe {
+        let app: Option<Retained<AnyObject>> = msg_send![class, sharedApplication];
+        let Some(app) = app else { return };
+        match change(&LEFT_TO_THE_LOGIN_ITEM, on) {
+            Some(true) => {
+                let _: () = msg_send![&*app, disableRelaunchOnLogin];
+            }
+            Some(false) => {
+                let _: () = msg_send![&*app, enableRelaunchOnLogin];
+            }
+            None => {}
+        }
+    }
+}
+
+/// While the login item is on, macOS leaves the reopening after a login to it. One that waits for approval starts
+/// nothing: then the system's own reopening stays. The status can take a moment, so it is read on a thread of its own.
+pub fn leave_reopening_to_the_login_item() {
+    // Without the thread nothing is asked: the system reopens as it does by itself.
+    let _ = std::thread::Builder::new()
+        .name("beebeeb-login-item".into())
+        .spawn(|| reopening_follows(|| MainAppService.status() == Status::Enabled));
+}
+
+/// A 0.8.x LaunchAgent for this program is in this person's own folder.
+fn legacy_agent_here() -> bool {
+    std::env::var_os("HOME")
+        .is_some_and(|home| legacy_agent_in(&Path::new(&home).join("Library/LaunchAgents")).is_some())
 }
 
 /// A 0.8.x LaunchAgent is the owner's call: it is left alone and named in the log. Never rewrites, so
 /// always false.
 pub fn adopt_autostart() -> Result<bool, PlatformError> {
-    if let Some(home) = std::env::var_os("HOME")
-        && legacy_agent_in(&Path::new(&home).join("Library/LaunchAgents")).is_some()
-    {
+    if legacy_agent_here() {
         crate::shell::host::log("start at login: an earlier 0.8.x LaunchAgent is still there; left alone");
     }
     Ok(false)

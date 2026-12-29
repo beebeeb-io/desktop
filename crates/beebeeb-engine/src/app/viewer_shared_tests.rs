@@ -6,10 +6,16 @@
 //! left in the queue: its refused changes go out once, its refused deletes never.
 
 use super::*;
+use crate::app::viewer_edit_api::EditRefused;
 use crate::api_client::ApiClient;
 use crate::engine_bridge::EngineBridge;
-use crate::state_db::{FileStatus, OperationKind, OperationPauseReason, RefusedShared, RetryOutcome};
+use crate::state_db::{
+    FileStatus, OperationKind, OperationPauseReason, PERMISSION_READ, RefusedShared, RetryOutcome,
+};
 use crate::test_api::fake_shared::{CONTENT, Keys, MINE, NOTES, OLD, PLAN, SharedDrive, Uploaded};
+
+#[path = "drafts_home_tests.rs"]
+mod drafts_home;
 
 const EACH: [Uploaded; 2] = [Uploaded::WithoutMetadata, Uploaded::Protected];
 
@@ -508,4 +514,58 @@ fn saves_of_a_new_file_in_a_shared_folder_stay_here_until_it_is_moved_out() {
     let own = pc.db.get_file_by_path("new.txt").unwrap().expect("under an id of the account's own").file_id;
     let version = pc.db.get_file_contract_state(&own).unwrap().unwrap().current_version;
     assert_eq!(version, 3, "the file as made, and both saves");
+}
+
+/// The bytes the new file `id` waits to be sent with.
+fn staged_bytes(pc: &Pc, id: &str) -> Vec<u8> {
+    let op = pc.db.list_operations_for_file(id).unwrap().pop().expect("it is queued");
+    std::fs::read(op.payload_path.expect("its staged copy")).unwrap()
+}
+
+/// A file open in the app whose share ends: a save and a copy of it say that it is gone, and its words become a new file at
+/// the account's own top level.
+#[test]
+fn a_save_of_a_file_whose_share_ended_goes_to_the_own_top_level() {
+    let pc = Pc::new(Uploaded::Protected);
+    set_current_version(&pc.db, PLAN, 1);
+    let session = pc.engine.acct.session_generation();
+    let opening = pc.engine.viewer_opening(session, PLAN);
+    assert!(pc.engine.not_here_any_more(session, PLAN).is_none(), "it has a row");
+    pc.db.purge_ended_shares(&[], &[], 1).unwrap();
+    assert!(pc.db.get_file(PLAN).unwrap().is_none());
+
+    let text = "typed while the share ended\n";
+    assert_eq!(pc.engine.save_text_for(session, PLAN, text, 1, opening), Err(EditRefused::Gone));
+    let copy = pc.engine.save_text_copy_for(session, PLAN, text, "Invented", "09.41", opening);
+    assert_eq!(copy.err(), Some(EditRefused::Gone));
+    assert!(pc.engine.not_here_any_more(session, PLAN).is_some_and(|gone| gone.copy.is_none()));
+
+    let made = pc.engine.save_text_at_the_top_for(session, "plan.txt", text, "Invented", "09.41").expect("made");
+    assert!(made.elsewhere && !made.only_here);
+    assert_eq!(made.name, "plan.txt", "that name is free there");
+    let row = pc.db.get_file(&made.id).unwrap().expect("it has a row");
+    assert_eq!((row.parent_id, row.path.trim_matches('/')), (None, "plan.txt"));
+    assert_eq!(staged_bytes(&pc, &made.id), text.as_bytes());
+
+    // The name is taken now: the next one gets the name of a copy.
+    let second = pc.engine.save_text_at_the_top_for(session, "plan.txt", text, "Invented", "09.41").expect("made");
+    assert_eq!(second.name, "plan (Invented, 09.41).txt");
+}
+
+/// A copy of a file the account may only look at is never put in the folder it is in.
+#[test]
+fn a_copy_of_a_file_that_may_only_be_looked_at_goes_to_the_own_top_level() {
+    let pc = Pc::new(Uploaded::Protected);
+    let mut contract = pc.db.get_file_contract_state(PLAN).unwrap().unwrap();
+    contract.current_version = 1;
+    contract.permission_bits = PERMISSION_READ;
+    pc.db.set_file_contract_state(&contract).unwrap();
+    let session = pc.engine.acct.session_generation();
+    let opening = pc.engine.viewer_opening(session, PLAN);
+    let text = "typed before the right to change it went\n";
+    assert_eq!(pc.engine.save_text_for(session, PLAN, text, 1, opening), Err(EditRefused::ReadOnly));
+    let copy = pc.engine.save_text_copy_for(session, PLAN, text, "Invented", "09.41", opening).expect("made");
+    assert!(copy.elsewhere && !copy.only_here);
+    assert_eq!(pc.db.get_file(&copy.id).unwrap().expect("it has a row").parent_id, None);
+    assert_eq!(staged_bytes(&pc, &copy.id), text.as_bytes());
 }

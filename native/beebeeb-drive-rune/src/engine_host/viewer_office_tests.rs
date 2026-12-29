@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::office_recovery::{RecoveryEntry, RecoveryRefused};
-use beebeeb_engine::app::viewer_api::{LocalCopy, OpenFileError, OpenFileFacts, OpenedFile};
+use beebeeb_engine::app::viewer_api::{
+    LocalCopy, OnThisPc, OpenFileError, OpenFileFacts, OpenedFile, OpenedLocalCopy, StagedSave,
+};
 use beebeeb_engine::app::viewer_edit_api::{EditFacts, EditRefused, NewCopy, SaveEnd};
 use beebeeb_office_protocol::check;
 use beebeeb_office_protocol::office::{
@@ -398,6 +400,17 @@ struct EngineState {
     copied_under: Vec<u64>,
     /// Every file came in through a file request.
     received: bool,
+    /// The copy on this PC is the staged copy of a save that waits for its upload.
+    staged: Option<StagedSave>,
+    /// The opening's latest save whose upload has not landed (`ViewerEngine::unlanded_save`).
+    unlanded: Option<String>,
+    /// A restored draft was not typed after the waiting save another program made (`ViewerEngine::restores`).
+    restores: bool,
+    /// The open file has no row any more; `went`: the own file its last change became.
+    gone: bool,
+    went: Option<(String, String)>,
+    /// Every new file asked for at the account's own top level: its name and its bytes.
+    at_the_top: Vec<(String, Vec<u8>)>,
 }
 
 struct TestEngine {
@@ -434,6 +447,12 @@ impl TestEngine {
                 discarded: Vec::new(),
                 copied_under: Vec::new(),
                 received: false,
+                staged: None,
+                unlanded: None,
+                restores: false,
+                gone: false,
+                went: None,
+                at_the_top: Vec::new(),
             }),
         })
     }
@@ -516,13 +535,16 @@ impl ViewerEngine for TestEngine {
 
     fn facts(&self, file_id: &str) -> Result<OpenFileFacts, OpenFileError> {
         let (name, size) = self.size_of(file_id).ok_or(OpenFileError::NotFound)?;
+        let unsent = {
+            let s = self.s();
+            s.staged.is_some() || (s.new_unreadable && file_id.starts_with("new"))
+        };
         Ok(OpenFileFacts {
             session: self.session_turn(),
             name,
             folders: Vec::new(),
             size,
-            on_this_pc: (self.s().new_unreadable && file_id.starts_with("new"))
-                .then_some(beebeeb_engine::app::viewer_api::OnThisPc::NotSentYet),
+            on_this_pc: unsent.then_some(OnThisPc::NotSentYet),
             unsettled_here: false,
         })
     }
@@ -552,6 +574,16 @@ impl ViewerEngine for TestEngine {
     fn local(&self, file_id: &str, _max_bytes: u64, _cancel: &AtomicBool) -> Result<LocalCopy, OpenFileError> {
         if self.s().new_unreadable && file_id.starts_with("new") {
             return Err(OpenFileError::CopyNotReadable);
+        }
+        let staged = self.s().staged;
+        if let Some(staged) = staged {
+            let (_, size) = self.size_of(file_id).ok_or(OpenFileError::NotFound)?;
+            return Ok(LocalCopy::Opened(OpenedLocalCopy {
+                session: self.session_turn(),
+                bytes: Zeroizing::new(vec![0; size as usize]),
+                copy: OnThisPc::NotSentYet,
+                staged: Some(staged),
+            }));
         }
         Ok(LocalCopy::NotHere)
     }
@@ -598,6 +630,10 @@ impl ViewerEngine for TestEngine {
 
     fn edit_facts(&self, _session: SessionGeneration, file_id: &str, _opening: u64) -> Option<EditFacts> {
         let s = self.s();
+        // The new file at the top is there, whatever became of the first.
+        if s.gone && file_id != "top1" {
+            return None;
+        }
         Some(EditFacts {
             version: s.versions.get(file_id).copied().unwrap_or(3),
             kept: false,
@@ -612,6 +648,14 @@ impl ViewerEngine for TestEngine {
         self.s().landed
     }
 
+    fn unlanded_save(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<String> {
+        self.s().unlanded.clone()
+    }
+
+    fn restores(&self, _session: SessionGeneration, _file_id: &str, _opening: u64, _after: Option<&str>) -> bool {
+        self.s().restores
+    }
+
     /// The engine's rule in short: a save from a version older than the file's is a conflict and stores nothing.
     fn save_office(
         &self,
@@ -622,6 +666,9 @@ impl ViewerEngine for TestEngine {
         _opening: u64,
     ) -> Result<SaveEnd, EditRefused> {
         let mut s = self.s();
+        if s.gone {
+            return Err(EditRefused::Gone);
+        }
         if let Some(says) = s.save_says.clone() {
             return says;
         }
@@ -648,12 +695,42 @@ impl ViewerEngine for TestEngine {
         opening: u64,
     ) -> Result<NewCopy, EditRefused> {
         let mut s = self.s();
+        if s.gone {
+            return Err(EditRefused::Gone);
+        }
         s.copied_under.push(opening);
         s.copies.push((file_id.to_string(), bytes.to_vec()));
         Ok(NewCopy {
             id: "copy1".into(),
             name: concat!("Invented (", beebeeb_engine::device_word_cap!(), ", 09:41).docx").into(),
             only_here: false,
+            elsewhere: false,
+        })
+    }
+
+    fn not_here(&self, _session: SessionGeneration, _file_id: &str) -> Option<NotHere> {
+        let s = self.s();
+        s.gone.then(|| NotHere { copy: s.went.clone() })
+    }
+
+    fn save_at_the_top(
+        &self,
+        _session: SessionGeneration,
+        name: &str,
+        bytes: AtTheTop<'_>,
+        _device: &str,
+        _hhmm: &str,
+    ) -> Result<NewCopy, EditRefused> {
+        let bytes = match bytes {
+            AtTheTop::Text(text) => text.as_bytes().to_vec(),
+            AtTheTop::Office(bytes) => bytes.to_vec(),
+        };
+        self.s().at_the_top.push((name.to_string(), bytes));
+        Ok(NewCopy {
+            id: "top1".into(),
+            name: name.into(),
+            only_here: false,
+            elsewhere: true,
         })
     }
 
@@ -935,6 +1012,35 @@ fn a_landed_save_says_its_revision_first_and_a_copy_too_large_is_said() {
     let id = e.fake.id_of("copy");
     e.fake.answer(HostEdit::Failed { id, too_large: false });
     assert!(e.source.poll_edit("f1").is_none());
+}
+
+/// A tool the helper refuses is said, once; a refused selection says nothing; and a save that waits meanwhile goes on.
+#[test]
+fn a_tool_that_cannot_be_done_is_said_once() {
+    use crate::frames::viewers::source::{EditAnswer, Settled};
+    let mut e = editor("Invented.xlsx", false);
+    assert!(e.source.edit("f1", EditOp::Sort { ascending: true }));
+    let id = e.fake.id_of("edit");
+    e.fake.answer(HostEdit::Failed { id, too_large: false });
+    assert!(matches!(e.source.poll_edit("f1"), Some(EditAnswer::NotDone)));
+    assert!(e.source.poll_edit("f1").is_none());
+
+    assert!(e.source.edit("f1", EditOp::SelectAll));
+    let id = e.fake.id_of("edit");
+    e.fake.answer(HostEdit::Failed { id, too_large: false });
+    assert!(e.source.poll_edit("f1").is_none());
+
+    // The save asked before the refusal still waits after it, and ends with its own bytes.
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    assert!(e.source.edit("f1", EditOp::Sort { ascending: false }));
+    let id = e.fake.id_of("edit");
+    e.fake.answer(HostEdit::Failed { id, too_large: false });
+    e.source.poll("f1");
+    assert!(e.source.settled("f1").is_none() && e.source.saving());
+    assert!(matches!(e.source.poll_edit("f1"), Some(EditAnswer::NotDone)));
+    e.fake.saved(b"PK invented package", 1);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Saved { .. }));
 }
 
 /// A writable .docx, .xlsx or .pptx opens in an editing session and everything else opens in the viewer, as before:
@@ -1273,8 +1379,88 @@ fn a_save_of_a_received_document_makes_a_new_file_next_to_it() {
     assert_eq!((id.as_str(), version), ("copy1", 1));
     assert_eq!(e.engine.s().copies, vec![("f1".to_string(), b"mine".to_vec())]);
     assert!(e.engine.s().stored.is_empty(), "nothing is written over the received document");
-    assert!(e.source.saved_beside());
-    assert!(!e.source.saved_beside(), "answered once");
+    assert_eq!(e.source.saved_beside(), Some(Beside::Received));
+    assert_eq!(e.source.saved_beside(), None, "answered once");
+}
+
+/// A document that is not here any more, or that the account may only look at now: Save, Keep mine and Keep both each make
+/// one new file in Files, and the first one's draft stays until the window is in the new one.
+#[test]
+fn a_save_of_a_document_that_can_not_be_changed_any_more_makes_a_new_file_in_files() {
+    use crate::frames::viewers::source::{Settled, ViewerSource};
+    for (gone, keep) in [
+        (true, None),
+        (true, Some(Keep::Mine)),
+        (true, Some(Keep::Both)),
+        (false, None),
+        (false, Some(Keep::Mine)),
+    ] {
+        let mut e = editor("Invented.docx", false);
+        snapshot(&e.fake, b"SNAP", 2);
+        let _ = e.source.poll_edit("f1");
+        if gone {
+            e.engine.s().gone = true;
+        } else {
+            let mut s = e.engine.s();
+            s.read_only.push("f1".into());
+            s.save_says = Some(Err(EditRefused::ReadOnly));
+        }
+        let outcome = match keep {
+            None => e.source.save_document("f1", 3),
+            Some(keep) => e.source.resolve_document("f1", keep),
+        };
+        assert!(matches!(outcome, SaveOutcome::Working));
+        e.source.poll("f1");
+        e.fake.saved(b"mine", 4);
+        let settled = until_settled(&mut e.source, "f1", || {});
+        let Settled::Saved { id, name, version, .. } = settled else {
+            panic!("a new file, gone: {gone}, {keep:?}")
+        };
+        assert_eq!((id.as_str(), name.as_str(), version), ("top1", "Invented.docx", 1));
+        assert_eq!(e.source.saved_beside(), Some(Beside::NotYours));
+        assert_eq!(e.engine.s().at_the_top, vec![("Invented.docx".to_string(), b"mine".to_vec())]);
+        assert!(e.engine.s().stored.is_empty() && e.engine.s().copies.is_empty());
+        assert!(e.engine.s().blobs.contains_key("f1"), "the draft stays");
+        assert!(e.source.can_edit("f1"), "the first document is still open");
+    }
+}
+
+/// A save on its way whose file is gone: said once, with whether that save is a new file in Files; one that had landed
+/// before is said as landed.
+#[test]
+fn a_save_on_its_way_whose_file_is_gone_is_said_once() {
+    use crate::frames::viewers::source::Settled;
+    let went = Some(("own1".to_string(), "Invented.docx".to_string()));
+    for (went, landed) in [(went, None), (None, None), (None, Some(4))] {
+        let mut e = editor("Invented.docx", false);
+        e.engine.s().save_says = Some(Ok(SaveEnd::Uploading { base: 3 }));
+        assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+        e.source.poll("f1");
+        e.fake.saved(b"PK mine", 1);
+        let settled = until_settled(&mut e.source, "f1", || {});
+        assert!(matches!(settled, Settled::Uploading { version: 3, .. }), "{settled:?}");
+        let copy = went.is_some();
+        {
+            let mut s = e.engine.s();
+            s.gone = true;
+            s.went = went;
+            s.landed = landed;
+        }
+        let settled = until_settled(&mut e.source, "f1", || {});
+        match landed {
+            Some(_) => assert!(matches!(settled, Settled::Landed { version: 4 }), "{settled:?}"),
+            None => assert!(matches!(settled, Settled::NotHere { copy: said } if said == copy), "{settled:?}"),
+        }
+        // Two more looks say nothing again, and the document stays open.
+        let end = Instant::now() + Duration::from_millis(2_200);
+        while Instant::now() < end {
+            e.source.poll("f1");
+            let said = e.source.settled("f1");
+            assert!(said.is_none(), "said once: {said:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(e.source.can_edit("f1"));
+    }
 }
 
 /// New document: a session from the template, its bytes to the engine, then the file is opened as any file is.
@@ -2723,6 +2909,41 @@ fn a_restore_saves_from_the_blobs_version_so_a_newer_one_conflicts() {
         "the newer version is not overwritten: {settled:?}"
     );
     assert!(e.engine.s().stored.is_empty());
+}
+
+/// A document that opened on a save another program made, not sent yet: the draft of what was typed here stays and is
+/// offered. Restored, the window has nothing of that save any more, and the next Save goes from the draft's version.
+#[test]
+fn a_restore_over_another_programs_waiting_save_saves_from_the_drafts_version() {
+    let engine = TestEngine::new(&[("f1", "Invented.docx", 64)]);
+    {
+        let mut s = engine.s();
+        s.blobs.insert("f1".into(), (86_400 * 100, 3, b"KEPT".to_vec()));
+        s.staged = Some(StagedSave {
+            base: 3,
+            // Made after the draft was.
+            saved_at: 86_400 * 200,
+            uploading: false,
+            only_here: false,
+            continued: true,
+            own: false,
+        });
+        s.unlanded = Some("w".into());
+        s.restores = true;
+    }
+    let mut e = editor_over(engine, "Invented.docx");
+    assert!(e.source.office_unsent_save("f1").is_some(), "opened on the waiting save");
+    assert!(e.source.office_recovery("f1").is_some(), "what was typed here is offered");
+    assert!(e.source.office_restore("f1"));
+    assert!(e.source.office_unsent_save("f1").is_none(), "that save is not this document's");
+    e.fake.set(open_state(OfficeKind::Docx));
+    e.source.poll("f1");
+    // The window may know a later version by now: the draft's own counts.
+    assert!(matches!(e.source.save_document("f1", 4), SaveOutcome::Working));
+    e.source.poll("f1");
+    e.fake.saved(b"PK restored", 4);
+    until_settled(&mut e.source, "f1", || {});
+    assert_eq!(e.engine.s().stored, vec![("f1".to_string(), b"PK restored".to_vec(), 3)]);
 }
 
 /// "Save as a new version anyway" answers the question about a restored draft's version once: the save after it goes on

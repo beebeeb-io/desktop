@@ -42,11 +42,12 @@ macro_rules! stays_readable {
         )
     };
 }
-/// A Mac's sign-out removes the Finder location; macOS keeps the files whose changes were not sent yet.
+/// A Mac's sign-out removes the Finder location; macOS keeps the files whose changes were not sent yet. A save made in
+/// the app stays with the app and is sent after the next sign-in.
 #[cfg(target_os = "macos")]
 macro_rules! stays_readable {
     () => {
-        "Changes that were not sent yet stay on this Mac and can be opened without signing in."
+        "Files in Finder with changes that were not sent yet stay on this Mac and can be opened without signing in. What you saved in Beebeeb itself and was not sent yet is sent when you sign in again."
     };
 }
 

@@ -66,7 +66,7 @@ fn remember_at(file: &Path, key: &str, data: Vec<u8>) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(file, encode_bookmarks(&map))
+    beebeeb_engine::flushed::replace(file, encode_bookmarks(&map).as_bytes())
 }
 
 /// Bookmark key of one picked backup folder: its own path, hex-encoded (keys hold no spaces), so a second
@@ -89,7 +89,7 @@ fn forget_at(file: &Path, key: &str, data: &[u8]) -> std::io::Result<()> {
         .unwrap_or_default();
     if map.get(key).is_some_and(|held| held.as_slice() == data) {
         map.remove(key);
-        std::fs::write(file, encode_bookmarks(&map))?;
+        beebeeb_engine::flushed::replace(file, encode_bookmarks(&map).as_bytes())?;
     }
     Ok(())
 }

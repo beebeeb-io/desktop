@@ -107,7 +107,7 @@ impl<C: CredentialStores> Engine<C> {
     }
     pub(super) fn note_refused_clear(&self, token: &str) {
         let _ = std::fs::create_dir_all(&self.config.state_dir);
-        if std::fs::write(self.refused_clear_note(), session_mark(token)).is_err() {
+        if crate::flushed::replace(&self.refused_clear_note(), session_mark(token).as_bytes()).is_err() {
             tracing::warn!("sign-out: the note for the next start could not be written");
         }
     }

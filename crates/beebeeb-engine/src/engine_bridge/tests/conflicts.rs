@@ -518,4 +518,12 @@ async fn test_process_due_operations_reports_failed_thumbnail_upload_in_outcome(
             .any(|r| r.method == "PUT" && r.path == format!("/api/v1/files/{item_id}/thumbnail/large")),
         "the large variant is sent beside the medium one that failed"
     );
+    // A 500 passes: each picture goes out once more, and never a third time.
+    for path in ["thumbnail", "thumbnail/large"] {
+        let puts = requests
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path == format!("/api/v1/files/{item_id}/{path}"))
+            .count();
+        assert_eq!(puts, 2, "{path}");
+    }
 }

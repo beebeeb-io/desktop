@@ -225,6 +225,7 @@ pub(super) async fn handle_connection(
         contents_policy,
         frames: FrameReader::new(read_half, MAX_REQUEST_BYTES),
         write_half,
+        first_list_in: false,
     };
     while connection.serve().await {}
 }
@@ -265,6 +266,13 @@ struct Connection {
     contents_policy: WriteContentsPolicy,
     frames: FrameReader<tokio::net::unix::OwnedReadHalf>,
     write_half: tokio::net::unix::OwnedWriteHalf,
+    /// The account's list is in the local state, so Finder is answered from it. Asked until it is so.
+    first_list_in: bool,
+}
+
+/// A new local state after a damaged one, before the account's first list is in it: what it holds is not the account.
+fn waits_for_the_first_list(cursor: Option<i64>, rebuilt: bool) -> bool {
+    cursor.is_none() && rebuilt
 }
 
 /// What one read produced.
@@ -339,7 +347,12 @@ impl Connection {
     /// are refused per-request by the deserialization error path in
     /// [`Self::next_request`] without dropping the connection; see
     /// `retired_rpcs_are_refused_and_the_connection_survives`.
-    async fn dispatch(&mut self, request: IpcRequest) -> Option<IpcResponse> {
+    async fn dispatch(&mut self, mut request: IpcRequest) -> Option<IpcResponse> {
+        if self.before_the_first_list().await
+            && let Some(answer) = self.answer_while_listing(&mut request)
+        {
+            return Some(answer);
+        }
         let response = match request {
             IpcRequest::GetFileStatus { file_id } => self.file_status(ItemId::new(file_id)).await,
             IpcRequest::ListFileProviderItems {
@@ -428,11 +441,67 @@ impl Connection {
                     .await
             }
             IpcRequest::GetSyncSummary => self.sync_summary().await,
-            IpcRequest::ListChanges { since_anchor, limit } => self.list_changes(since_anchor, limit).await,
+            IpcRequest::ListChanges {
+                since_anchor,
+                limit,
+                working_set,
+            } => self.list_changes(since_anchor, limit, working_set).await,
             IpcRequest::GetSyncAnchor {} => self.sync_anchor().await,
             IpcRequest::ReportMaterialized { container_ids } => self.report_materialized(container_ids).await,
         };
         Some(response)
+    }
+
+    /// Whether the local state is new after a damaged one and the account's first list is not in it yet. What cannot be
+    /// read does not wait: the request itself then answers what is wrong, and the next one asks here again.
+    async fn before_the_first_list(&mut self) -> bool {
+        if self.first_list_in {
+            return false;
+        }
+        let (db, bridge) = (self.db.clone(), self.bridge.clone());
+        let waits = on_blocking_pool(move || {
+            let cursor = db.get_sync_cursor().ok()?;
+            // The marker is a file: looked for only while there is no list.
+            let rebuilt = cursor.is_none() && bridge.rebuilt_check_owed();
+            Some(waits_for_the_first_list(cursor, rebuilt))
+        })
+        .await
+        .flatten();
+        self.first_list_in = waits == Some(false);
+        waits == Some(true)
+    }
+
+    /// The answer to a request that comes before the first list is in: nothing is told from a list that is not whole, and
+    /// a write stays with the system, which hands it over again. `None`: answered as always.
+    fn answer_while_listing(&self, request: &mut IpcRequest) -> Option<IpcResponse> {
+        match request {
+            IpcRequest::GetFileStatus { .. }
+            | IpcRequest::ListFileProviderItems { .. }
+            | IpcRequest::FindFileProviderChild { .. }
+            | IpcRequest::HydrateFile { .. }
+            | IpcRequest::FetchThumbnail { .. }
+            | IpcRequest::ListChanges { .. }
+            | IpcRequest::GetSyncAnchor {} => Some(engine_busy()),
+            IpcRequest::QueueFinderCreate { contents_path, .. } => {
+                Some(self.hand_back_write("create", contents_path.take()))
+            }
+            IpcRequest::QueueFinderModify { contents_path, .. } => {
+                Some(self.hand_back_write("modify", contents_path.take()))
+            }
+            IpcRequest::QueueFinderDelete { .. } => Some(write_unanswered()),
+            IpcRequest::GetSyncSummary | IpcRequest::ReportMaterialized { .. } => None,
+        }
+    }
+
+    /// The copy a write handed over goes; the system keeps its own and hands it over again.
+    fn hand_back_write(&self, op: &'static str, contents_path: Option<String>) -> IpcResponse {
+        match admit_write_contents(&self.contents_policy, op, contents_path) {
+            Err(refusal) => contents_refusal_response(refusal),
+            Ok((_, staged)) => {
+                drop(staged);
+                write_unanswered()
+            }
+        }
     }
 
     /// Write one reply. `false` when the client is gone.
@@ -828,7 +897,7 @@ impl Connection {
         .await
     }
 
-    async fn list_changes(&self, since_anchor: Option<String>, limit: Option<u32>) -> IpcResponse {
+    async fn list_changes(&self, since_anchor: Option<String>, limit: Option<u32>, working_set: bool) -> IpcResponse {
         // Page limit: honor the caller's suggested size, clamped to a
         // 100-change ceiling (Apple caps the system at 100x its
         // suggestion; our ceiling keeps replies well inside the frame
@@ -836,7 +905,13 @@ impl Connection {
         let page = limit.unwrap_or(100).clamp(1, 100) as usize;
         let db = self.db.clone();
         on_blocking_response(move || {
-            match db.list_file_changes_paged(since_anchor.as_deref().map(str::as_bytes), page) {
+            let since = since_anchor.as_deref().map(str::as_bytes);
+            let listed = if working_set {
+                db.list_working_set_changes(since, page)
+            } else {
+                db.list_file_changes_paged(since, page)
+            };
+            match listed {
                 Ok(Some((changes, anchor))) => match super::listing::read_change_payloads(&db, changes) {
                     Ok(changes) => IpcResponse::FileProviderChanges {
                         changes,
@@ -941,4 +1016,17 @@ async fn run_write(
     on_blocking_pool(move || runtime.block_on(dedup_write(&dedup, &db, request_id, fingerprint, work)))
         .await
         .unwrap_or_else(write_unanswered)
+}
+
+#[cfg(test)]
+mod first_list_tests {
+    use super::waits_for_the_first_list;
+
+    #[test]
+    fn only_a_rebuilt_state_without_its_first_list_waits() {
+        assert!(waits_for_the_first_list(None, true), "rebuilt, and no list yet");
+        assert!(!waits_for_the_first_list(None, false), "an ordinary first start");
+        assert!(!waits_for_the_first_list(Some(7), true), "rebuilt, and the list is in");
+        assert!(!waits_for_the_first_list(Some(7), false), "as on every other day");
+    }
 }

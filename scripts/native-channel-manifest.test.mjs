@@ -23,6 +23,11 @@ test('Mac publish refuses another version or a lower one', () => {
 test('no publish may lower the channel version', () => {
   assert.throws(() => keptEntries(existing('0.9.2', {}), id, ['windows-x86_64']), /lower/)
 })
+test('ten comes after nine', () => {
+  const ten = { version: '0.9.10', channel: 'stable' }
+  assert.deepEqual(keptEntries(existing('0.9.9', { 'windows-x86_64': win }), ten, ['windows-x86_64']), {})
+  assert.throws(() => keptEntries(existing('0.9.10', {}), { version: '0.9.9', channel: 'stable' }, ['windows-x86_64']), /lower 0\.9\.9/)
+})
 test('a withdrawal (allowLower, publish_existing) may publish a lower version; without it the same call throws', () => {
   const higher = existing('0.9.2', { 'windows-x86_64': win })
   assert.throws(() => keptEntries(higher, id, ['windows-x86_64']), /lower/)

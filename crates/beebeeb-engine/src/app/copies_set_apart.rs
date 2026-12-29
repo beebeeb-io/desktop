@@ -82,13 +82,14 @@ impl<C: CredentialStores> Engine<C> {
 
     /// Keeps `loose`, staged copies no database names, and tells the person: what the corrupt database they are from still
     /// had to send. `live`: the database in use. `Err` (a fixed word): one is left, so that database is still needed. One
-    /// that cannot be read is left as it is, and the others are kept.
+    /// that cannot be read is left as it is, and the others are kept. `of`: whose that database is, when it could say so.
     pub(super) fn keep_loose_copies(
         &self,
         live: &StateDb,
         loose: &[PathBuf],
         sync_root: &Path,
         of_another_account: bool,
+        of: Option<&Identity>,
     ) -> Result<(), &'static str> {
         let copies: Vec<(UnfinishedCopy, bool)> = loose
             .iter()
@@ -112,7 +113,7 @@ impl<C: CredentialStores> Engine<C> {
                 ..Made::default()
             };
             made.kept.of_another_account = of_another_account;
-            let whose = if of_another_account { None } else { live.owner().ok().flatten() };
+            let whose = if of_another_account { of.cloned() } else { live.owner().ok().flatten() };
             self.keep_then_let_go(live, &copies, sync_root, made, whose.as_ref())?;
         }
         if copies.len() < loose.len() {

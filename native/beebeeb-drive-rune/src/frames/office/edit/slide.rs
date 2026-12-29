@@ -76,9 +76,15 @@ pub fn send(s: &mut State, op: EditOp) -> bool {
     let Some(ui) = viewers::ui(s) else { return false };
     let (source, id) = ui.edit_source();
     let id = id.to_string();
+    let slides_change = matches!(
+        op,
+        EditOp::NewSlide { .. } | EditOp::DuplicateSlide(_) | EditOp::DeleteSlide(_) | EditOp::MoveSlide { .. }
+    );
     let taken = source.edit(&id, op);
     if !taken {
         super::recovery::answer_first(ui);
+    } else if slides_change {
+        super::slide_ribbon::forget_layout();
     }
     taken
 }

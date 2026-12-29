@@ -114,6 +114,11 @@ struct Inner {
     picture_waits: bool,
     /// Every file came in through a file request.
     received: bool,
+    /// The open file has no row any more; `went`: the own file its last change became.
+    gone: bool,
+    went: Option<(String, String)>,
+    /// Every new file asked for at the account's own top level: its name and its bytes.
+    at_the_top: Vec<(String, Vec<u8>)>,
 }
 
 struct Fake {
@@ -180,6 +185,9 @@ impl Fake {
                 pictures_asked: Vec::new(),
                 picture_waits: false,
                 received: false,
+                gone: false,
+                went: None,
+                at_the_top: Vec::new(),
             }),
             door: Mutex::new(()),
         };
@@ -379,12 +387,16 @@ impl ViewerEngine for Fake {
         s.signed_in && !s.locked
     }
 
-    fn edit_facts(&self, _session: SessionGeneration, _file_id: &str, opening: u64) -> Option<EditFacts> {
+    fn edit_facts(&self, _session: SessionGeneration, file_id: &str, opening: u64) -> Option<EditFacts> {
         if self.s().edit_waits {
             drop(self.door.lock().unwrap());
         }
         let mut s = self.s();
         s.edit_reads += 1;
+        // The new file at the top is there, whatever became of the first.
+        if s.gone && file_id != "f-top" {
+            return None;
+        }
         // As the engine: only a version a save of THIS opening became is its own.
         let own = opening == s.epoch && s.edit.is_some_and(|edit| s.own_versions.contains(&edit.version));
         s.edit.map(|edit| EditFacts { own, ..edit })
@@ -422,6 +434,9 @@ impl ViewerEngine for Fake {
         s.saves.push((file_id.to_string(), text.to_string(), base));
         s.save_openings.push(opening);
         s.save_turns.push(session);
+        if s.gone {
+            return Err(EditRefused::Gone);
+        }
         // As the engine: a Queued answer names the base it saved from, and is remembered until it lands; a saved
         // version is the viewer's own. Both only for the opening the record is of (checked when the save ends).
         let this_opening = opening == s.epoch;
@@ -458,6 +473,9 @@ impl ViewerEngine for Fake {
         self.hold();
         let mut s = self.s();
         s.copies.push((file_id.to_string(), text.to_string()));
+        if s.gone {
+            return Err(EditRefused::Gone);
+        }
         if let Some(refused) = s.copy_refused {
             return Err(refused);
         }
@@ -470,6 +488,33 @@ impl ViewerEngine for Fake {
             )
             .into(),
             only_here: false,
+            elsewhere: false,
+        })
+    }
+
+    fn not_here(&self, _: SessionGeneration, _: &str) -> Option<NotHere> {
+        let s = self.s();
+        s.gone.then(|| NotHere { copy: s.went.clone() })
+    }
+
+    fn save_at_the_top(
+        &self,
+        _: SessionGeneration,
+        name: &str,
+        bytes: AtTheTop<'_>,
+        _: &str,
+        _: &str,
+    ) -> Result<NewCopy, EditRefused> {
+        let bytes = match bytes {
+            AtTheTop::Text(text) => text.as_bytes().to_vec(),
+            AtTheTop::Office(bytes) => bytes.to_vec(),
+        };
+        self.s().at_the_top.push((name.to_string(), bytes));
+        Ok(NewCopy {
+            id: "f-top".into(),
+            name: name.into(),
+            only_here: false,
+            elsewhere: true,
         })
     }
 }

@@ -74,6 +74,9 @@ impl StateDb {
         conn.busy_timeout(lock_wait)?;
         // Task 2278: the journal mode cannot be changed inside a transaction, so it is set first, on its own.
         enable_wal(&conn)?;
+        // The drive's own memory is on the disk before the log is used again after a checkpoint. Only a Mac's sync asks
+        // for this apart (`F_FULLFSYNC`); elsewhere the setting changes nothing.
+        conn.execute_batch("PRAGMA checkpoint_fullfsync = 1;")?;
         // One big write (a first list, a large folder) leaves a log of its own size beside the database for good: once it is
         // in the database, the file goes back to at most this.
         conn.query_row("PRAGMA journal_size_limit = 67108864", [], |_| Ok(()))?;
@@ -97,6 +100,21 @@ impl StateDb {
             };
         }
         Ok(Self(conn_lock::ConnLock::new(conn), std::sync::atomic::AtomicU64::new(0)))
+    }
+    /// Reads every page of the database. A page that cannot be read is an error of the kind "corrupt". Seconds for a large
+    /// account: only when an earlier run met such a page (`local_state::note_damage`).
+    pub(crate) fn read_every_page(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let found: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        // Pages are looked at first and answer with this heading, then the number of entries of each index. Any other row
+        // is about a rule of a table: nothing is damaged.
+        if found.starts_with("*** in database") || found.starts_with("wrong # of entries in index") {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                None,
+            ));
+        }
+        Ok(())
     }
     /// Tests only: the next opening of `path` is the first of a new run.
     #[cfg(test)]
@@ -345,6 +363,9 @@ impl StateDb {
         ensure_column(conn, "files", "last_sync_at", "INTEGER NOT NULL DEFAULT 0")?;
         // 0.9.4: the change is of what is kept on this Mac (`FpChangeKind::stored`). NULL on every other row.
         ensure_column(conn, "fp_changes", "kept", "INTEGER")?;
+        // How far Finder read the change log (NULL: it never asked), and the newest line that was ever dropped from it.
+        ensure_column(conn, "fp_sync_anchor", "read_to", "INTEGER")?;
+        ensure_column(conn, "fp_sync_anchor", "dropped_to", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "operation_queue", "last_error_class", "TEXT")?;
         ensure_column(conn, "operation_queue", "paused_reason", "TEXT")?;
         // Task 0811: additive backup-origin tag. Existing rows migrate to NULL
@@ -750,6 +771,10 @@ impl StateDb {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_files_marked_stale
                  ON files(minted_object_version_id) WHERE minted_object_version_id = 'stale';
+             -- The copies behind their current version, asked for on every tick (`list_stale_agreed_copies`): only those rows.
+             CREATE INDEX IF NOT EXISTS idx_files_stale_copies ON files(file_id)
+                 WHERE status = 'local' AND item_kind = 'file' AND local_hash IS NOT NULL
+                   AND local_base_version > 0 AND current_version > local_base_version;
              -- The heartbeat's sums (`file_totals_since`) are read from this alone, never from the rows.
              CREATE INDEX IF NOT EXISTS idx_files_totals ON files(status, item_kind, size_bytes)
                  WHERE item_kind <> 'folder';",

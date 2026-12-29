@@ -101,6 +101,26 @@ fn the_sync_folder_is_kept_once_and_the_first_run_reads_its_flag() {
     });
 }
 
+#[test]
+fn it_is_said_once_that_beebeeb_does_not_open_at_login() {
+    let dir = tempfile::tempdir().unwrap();
+    CONFIG_DIR_OVERRIDE.sync_scope(dir.path().to_path_buf(), || {
+        let (engine, _) = engine();
+        assert_eq!(decide_first_run(&TEST), Ok(true));
+        assert!(engine.start_off_told(), "the first run asks it itself");
+        DesktopConfig::update_for(&TEST, |config| {
+            config.native_setup_done = Some(true);
+            (true, ())
+        })
+        .unwrap();
+        assert!(!engine.start_off_told());
+        assert_eq!(engine.tell_start_off(), Ok(()));
+        assert!(engine.start_off_told());
+        assert!(file().start_at_login_told);
+        assert_eq!(file().native_setup_done, Some(true), "and nothing else moved");
+    });
+}
+
 // Windows' temp folder is inside the apps' data folder, which the rule refuses: the Windows cases are the three
 // `on_windows_…` tests below, which pass their own places.
 #[cfg(not(target_os = "windows"))]

@@ -46,6 +46,7 @@ mod open_route;
 mod pdf;
 mod more_menu;
 pub mod native_preview;
+pub(crate) mod place;
 mod photo;
 mod settle;
 pub mod source;
@@ -69,6 +70,8 @@ mod media_tests;
 mod new_file_tests;
 #[cfg(test)]
 mod office_tests;
+#[cfg(test)]
+mod place_tests;
 #[cfg(test)]
 mod route_tests;
 #[cfg(test)]
@@ -290,6 +293,12 @@ pub struct Ui {
     /// A lock of the screen covered the window and held this file (item 7b): the editor's caret is shown once it is mounted
     /// again (the text field starts from the top).
     caret_to_show: bool,
+    /// Where the person was in the document that is away (a lock, a restart of its helper): it goes there when it is back.
+    place: Option<place::Place>,
+    /// The workbook's viewports were mounted at their start: they are to stand where the view does.
+    stand: bool,
+    /// Another screen covered the file: its editor takes the keyboard when it is on screen again.
+    covered: bool,
     /// The screen locked and this file was held across the lock ([`lock_covers`]); read once by the notice after the
     /// unlock, which says nothing of a document that never left its editor ([`Ui::take_kept_over_lock`]).
     kept_over_lock: bool,
@@ -353,6 +362,9 @@ impl Ui {
             saved_at: None,
             focus: None,
             caret_to_show: false,
+            place: None,
+            stand: false,
+            covered: false,
             kept_over_lock: false,
             consent: None,
             text_offer: None,
@@ -560,6 +572,11 @@ impl Ui {
 
     /// Put `file` in place of the open one, whose decrypted text is overwritten first.
     fn replace(&mut self, file: OpenFile) {
+        // Another version of an open document starts at its own beginning; a page that was no document keeps the place.
+        if place::is_live(&self.file.body) {
+            self.place = None;
+            self.office.back = None;
+        }
         self.file.wipe();
         // What was open over a document goes with the document (its keys with it).
         if !matches!(file.body, Body::Word(_)) {
@@ -769,6 +786,8 @@ impl Ui {
             doc.keep_place();
         }
         self.caret_to_show = self.editor.is_some();
+        self.stand = matches!(self.file.body, Body::Sheet(_));
+        self.covered = place::is_live(&self.file.body);
         self.kept_over_lock = true;
         self.consent = None;
     }
@@ -827,6 +846,14 @@ impl Ui {
         }
         match self.source.poll(&self.file.id) {
             Some(mut body) => {
+                let here = place::Place::of(&self.file.body, self.office.edit.as_ref());
+                // The workbook moves to another sheet at the person's press only: a body of another one (it came late, or
+                // the helper started again) goes to the sheet on screen.
+                let other_sheet =
+                    matches!((&self.file.body, &body), (Body::Sheet(old), Body::Sheet(new)) if old.sheet != new.sheet);
+                if here.is_some() && (other_sheet || !place::is_live(&body)) {
+                    self.place = here;
+                }
                 body.carry_view(&self.file.body);
                 let another_kind = std::mem::discriminant(&body) != std::mem::discriminant(&self.file.body);
                 if another_kind {
@@ -843,6 +870,11 @@ impl Ui {
                     if !matches!(self.file.body, Body::Word(_)) {
                         self.office.over = None;
                     }
+                }
+                if place::is_live(&self.file.body)
+                    && let Some(place) = self.place.take()
+                {
+                    self.put_back(place, another_kind);
                 }
                 true
             }
@@ -908,6 +940,9 @@ pub struct Slot {
     /// again. A file that did not open for a reason the window can say is an open `Ui` saying it instead
     /// (`Ui::open_or_say_why`), with Try again where trying again may work.
     unopened: Option<String>,
+    /// Where the person was in the file a lock (or Settings in front) closed, with that file's id, for the open that comes
+    /// after it. Numbers only ([`place`]); a sign-out drops it.
+    place: Option<(String, place::Place)>,
     /// The New file dialog over the Files window (DW-1521, DW-1522), while it is open.
     pub(crate) new_file: Option<new_file::NewFile>,
     /// What the New file dialog asked of the shell, oldest first ([`take_asked`]).
@@ -1039,6 +1074,7 @@ pub fn close(s: &mut State) {
         ui.cancel();
     }
     s.viewer.ui = None;
+    s.viewer.place = None;
     if route_item(s).is_some() {
         host::dispatch(s, Event::Escape);
     }
@@ -1133,6 +1169,7 @@ pub fn end_session(s: &mut State, account_left: bool) {
         return;
     }
     close_stale(s);
+    s.viewer.place = None;
     s.viewer.new_file = None;
     s.viewer.refocus_list = false;
 }
@@ -1280,6 +1317,9 @@ fn close_stale(s: &mut State) {
         if open {
             ui.drop_set_aside();
         }
+        // The person left the file: it opens at its beginning. After a lock or Settings it opens where they were.
+        let place = if open { None } else { ui.place_now() };
+        s.viewer.place = place.map(|place| (ui.file.id.clone(), place));
         ui.cancel();
     }
 }
@@ -1296,12 +1336,15 @@ pub fn copy_text(s: &mut State, tx: &mut Tx) {
 /// The file the route names, asked of the window's source and put in the window. `false`: there is nothing to draw of it
 /// (no source, or no session), and the shell's placeholder stands.
 fn open_for_the_route(s: &mut State, id: String) -> bool {
+    let held = s.viewer.place.take().filter(|(file, _)| *file == id).map(|(_, place)| place);
     match route_source(s).map(|source| Ui::open_or_say_why(source, &id)) {
-        Some(Ok(ui)) => {
+        Some(Ok(mut ui)) => {
+            ui.place = held;
             s.viewer.ui = Some(ui);
             true
         }
         Some(Err(_)) => {
+            s.viewer.place = held.map(|place| (id.clone(), place));
             s.viewer.unopened = Some(id);
             false
         }
@@ -1362,6 +1405,21 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             tx.focus(EDITOR_KEY, false);
             tx.scroll_into_view(format!("caret-{}", editor.caret_line()));
         }
+    }
+    // An Office file is on screen again: a workbook's viewports, mounted at their start, stand where its view does, and
+    // the editor has the keyboard.
+    if gate_open
+        && std::mem::take(&mut ui.stand)
+        && let Body::Sheet(view) = &ui.file.body
+    {
+        crate::frames::office::sheets::sheets_scroll::stand_at(view, tx);
+    }
+    if gate_open
+        && std::mem::take(&mut ui.covered)
+        && ui.office.over.is_none()
+        && ui.source.can_edit(&ui.file.id)
+    {
+        ui.focus = Some(ui.surface_key());
     }
     // An open text or note whose version is read: woken when the next read is due, not only by a press.
     if let Some(after) = ui.source.next_check() {

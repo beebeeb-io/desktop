@@ -24,6 +24,7 @@ Modules 1–45, sorted by path.
 | `finder_move.rs` | A rename or move the system hands over without contents: the item gets its new place here at once, in the transaction that queues the change | — |
 | `fs.rs` | `fs` items split out of `engine_bridge.rs`. | — |
 | `held_exits.rs` | 0.9.4: the ways out of an edit or a file that this device keeps and does not send (This PC's Sync history › Problems): its bytes go up as a | — |
+| `home_told.rs` | What the account changed or made in a share that ended is in its own files now (`share_home.rs`): the runner's pulse says it once, however m | — |
 | `hydrate.rs` | `hydrate` — the `EngineBridge` impl for hydrate/download of a file, its ranges and versions, split out of `engine_bridge.rs`. | — |
 | `ignored_names.rs` | `ignored_names` — the names that are never sent, and the names an app gives a file it has not finished. | — |
 | `just_now_dates_tests.rs` | dc-re-f: a row's date is the server's, never the clock of the PC that echoed an op. | — |
@@ -50,4 +51,3 @@ Modules 1–45, sorted by path.
 | `put_back.rs` | 0.9.5: a move out of the system's Trash. | — |
 | `range_fetch.rs` | LD-0105 W2: what a Windows range session needs from the engine before it starts, and what the engine records once it ended whole. | — |
 | `refused_deletes.rs` | 0.9.4: a delete that ends without being sent: the item is here again, it is listed (`state_db/refused_deletes.rs`), and the person is told. | — |
-| `release_refused.rs` | 0.9.4, at the engine's start, once each time an older version ran (`state_db/release_refused.rs`): the uploads and new folders it stopped fo | — |

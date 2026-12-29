@@ -30,6 +30,7 @@ fn notices() -> Vec<Notice> {
         Notice::ServiceFolderRefused,
         Notice::MovedOwnerOnly,
         Notice::NotSharedYet,
+        Notice::NowInFiles,
     ]
 }
 
@@ -54,6 +55,7 @@ fn toast_honours_the_switch() {
     assert!(!wanted(kind_of(&Notice::SyncComplete), &no_sync));
     assert!(wanted(kind_of(&Notice::ServiceFolderRefused), &no_sync));
     assert!(wanted(kind_of(&Notice::MovedOwnerOnly), &no_sync));
+    assert!(wanted(kind_of(&Notice::NowInFiles), &no_sync));
     let mut no_decision = all(true);
     no_decision.needs_decision = false;
     assert!(!wanted(Kind::NeedsDecision, &no_decision));

@@ -153,6 +153,15 @@ fn editing_in(grid: &SheetGrid) -> Option<Editing> {
     on(grid, |g| g.editing)
 }
 
+/// What has the keyboard in the open workbook: the field words are typed in, else the grid.
+pub(crate) fn focus_key(grid: &SheetGrid) -> &'static str {
+    match editing_in(grid) {
+        Some(Editing { in_bar: true, .. }) => BAR_KEY,
+        Some(_) => EDITOR_KEY,
+        None => GRID_KEY,
+    }
+}
+
 fn typed_in(grid: &SheetGrid) -> String {
     on(grid, |g| g.edit.text.clone())
 }

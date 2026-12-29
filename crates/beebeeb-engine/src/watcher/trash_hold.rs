@@ -24,6 +24,8 @@ pub(crate) const HELD_SECS: i64 = 60 * 60;
 /// The retry time of what a press in the app deleted while more items of it are to go: longer than [`HELD_SECS`], so that
 /// the end of the deletes in the sync folder does not release it.
 pub(crate) const HELD_BY_A_PRESS_SECS: i64 = 2 * HELD_SECS;
+/// The longest a trash waits for a scan to look at what is at its place, when no scan ends well.
+const LOOKS_WITHIN: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug)]
 struct Burst {
@@ -39,6 +41,12 @@ struct Deletes {
     burst: Option<Burst>,
     /// The last trash of a shared item that was made to wait, while such trashes wait.
     in_shares: Option<Instant>,
+    /// A loop scans the sync folder while this bridge runs (Windows). Without one nobody would look, so nothing waits.
+    scans: bool,
+    /// When the last scan began that ended and left nothing undone.
+    last_look: Option<Instant>,
+    /// By op id: a trash with something at its place, and since when a queue step saw that.
+    seen_again: HashMap<String, Instant>,
 }
 
 /// The deletes that wait. One per bridge; only [`debounce_loop`] and an undo of a delete start it.
@@ -72,6 +80,50 @@ impl TrashHold {
         {
             burst.scanned = true;
         }
+    }
+
+    /// Whether a loop scans the sync folder from now on.
+    pub(crate) fn scans_run(&self, runs: bool) {
+        let mut deletes = self.deletes();
+        deletes.scans = runs;
+        if !runs {
+            deletes.seen_again.clear();
+        }
+    }
+
+    /// A scan that began at `began` ran to its end and left nothing for a whole walk.
+    pub(crate) fn look_ended(&self, began: Instant) {
+        let mut deletes = self.deletes();
+        deletes.last_look = Some(began);
+        // A trash that was taken back never asks again.
+        deletes.seen_again.retain(|_, seen| seen.elapsed() <= 2 * LOOKS_WITHIN);
+    }
+
+    /// Something is at the place of the item the trash `op_id` is of. `true`: no scan that began since a queue step first
+    /// saw that has ended yet, so the trash waits. `false` once: the next time it is seen counts as the first again.
+    pub(crate) fn waits_for_a_look(&self, op_id: &str) -> bool {
+        let mut deletes = self.deletes();
+        if !deletes.scans {
+            return false;
+        }
+        let new = !deletes.seen_again.contains_key(op_id);
+        let seen = *deletes.seen_again.entry(op_id.to_string()).or_insert_with(Instant::now);
+        let looked = deletes.last_look.is_some_and(|began| began >= seen) || seen.elapsed() >= LOOKS_WITHIN;
+        if looked {
+            // A try that fails and comes back later waits for one more scan: the item can be put back between the two.
+            deletes.seen_again.remove(op_id);
+            return false;
+        }
+        drop(deletes);
+        if new {
+            tracing::info!("upload driver: something is at the place of a delete again; it waits for the next look");
+        }
+        true
+    }
+
+    /// Nothing is at the place of the trash `op_id`.
+    pub(crate) fn nothing_there(&self, op_id: &str) {
+        self.deletes().seen_again.remove(op_id);
     }
 
     /// Deletes are still arriving, or the scan after them is not done.

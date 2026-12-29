@@ -52,6 +52,7 @@ pub mod folder_digest;
 pub mod follow_places;
 pub mod finder_setup;
 pub mod first_list_retry;
+pub mod flushed;
 #[cfg(any(target_os = "windows", target_os = "macos", any(test, feature = "test-support")))]
 pub mod found_while_paused;
 pub mod free_up_space;

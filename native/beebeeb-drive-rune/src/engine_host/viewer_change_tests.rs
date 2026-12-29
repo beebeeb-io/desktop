@@ -162,12 +162,12 @@ fn a_save_of_a_received_note_makes_a_new_file_next_to_it() {
     assert_eq!(id, "f-copy");
     assert_eq!(fake.s().copies, [(NOTE.to_string(), "mine".to_string())]);
     assert!(fake.s().saves.is_empty(), "nothing is written over the received note");
-    assert!(source.saved_beside());
-    assert!(!source.saved_beside(), "answered once");
+    assert_eq!(source.saved_beside(), Some(Beside::Received));
+    assert_eq!(source.saved_beside(), None, "answered once");
     // Keep both is the person's own choice, with its own words.
     assert_eq!(source.resolve(NOTE, "mine", Keep::Both), SaveOutcome::Working);
     assert!(matches!(settled(&mut source, NOTE), Settled::Saved { .. }));
-    assert!(!source.saved_beside());
+    assert_eq!(source.saved_beside(), None);
 }
 
 #[test]
@@ -906,6 +906,37 @@ fn a_save_on_its_way_at_a_lock_that_was_not_confirmed_says_so_and_another_accoun
     assert!(source.settled(NOTE).is_none(), "another account hears nothing");
 }
 
+/// Discard my changes, with a lock before it was done: nothing was discarded, and that is said; another account hears
+/// nothing of it.
+#[test]
+fn discard_my_changes_at_a_lock_says_nothing_was_discarded() {
+    let fake = Fake::new();
+    let (mut source, _, _) = opened(&fake, NOTE);
+    let door = fake.door.lock().unwrap();
+    fake.s().edit_waits = true;
+    assert_eq!(source.resolve(NOTE, "mine", Keep::Theirs), SaveOutcome::Working);
+    fake.new_session("a@example.eu");
+    drop(door);
+    let Settled::Said(words) = settled(&mut source, NOTE) else {
+        panic!("what became of the press is said");
+    };
+    assert_eq!(
+        words,
+        "Nothing was discarded: Beebeeb was locked first. Your changes are still here."
+    );
+    assert!(!source.saving());
+
+    let (mut source, _, _) = opened(&fake, NOTE);
+    let door = fake.door.lock().unwrap();
+    let reads = fake.s().edit_reads;
+    assert_eq!(source.resolve(NOTE, "mine", Keep::Theirs), SaveOutcome::Working);
+    fake.new_session("b@example.eu");
+    drop(door);
+    until("the version was read", || fake.s().edit_reads > reads);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(source.settled(NOTE).is_none(), "another account hears nothing");
+}
+
 /// A second lock after the resumed edit was saved (and edited again): the file is opened again once more, a new
 /// opening for the session after that lock, never adopted silently under the earlier opening.
 #[test]
@@ -998,16 +1029,14 @@ fn a_refused_copy_is_said_and_moves_nothing() {
 }
 
 /// Review of #452 (P2-B): the open file ended at a lock; after the unlock the first press could not read the file's
-/// facts. That opening is not taken up: the next press opens the file again and the save goes out.
+/// facts. The edit goes on with those from before the lock: that press saves it.
 #[test]
-fn a_resume_whose_facts_were_not_read_is_tried_again_at_the_next_press() {
+fn a_resume_whose_facts_were_not_read_saves_with_the_earlier_ones() {
     let fake = Fake::new();
     let (mut source, file, _) = opened(&fake, NOTE);
     fake.new_session("a@example.eu");
     assert_eq!(source.poll(NOTE), Some(Body::Stopped(Stopped::SessionChanged)));
-    let facts = fake.s().edit.take();
-    assert_eq!(source.save(NOTE, "mine\n", file.version), SaveOutcome::Failed);
-    fake.s().edit = facts;
+    fake.s().edit = None;
     assert_eq!(source.save(NOTE, "mine\n", file.version), SaveOutcome::Working);
     assert!(matches!(settled(&mut source, NOTE), Settled::Saved { version: 4, .. }));
     assert_eq!(
@@ -1015,6 +1044,71 @@ fn a_resume_whose_facts_were_not_read_is_tried_again_at_the_next_press() {
         Some(&SessionGeneration::for_test(2)),
         "for the session after the lock"
     );
+}
+
+/// The answer is the new file at the account's own top level, with the note's own name, and it was made once.
+fn assert_in_files(fake: &Fake, source: &mut Source, text: &str) {
+    let Settled::Saved { id, name, body, version, .. } = settled(source, NOTE) else {
+        panic!("a new file");
+    };
+    assert_eq!((id.as_str(), name.as_str(), version), ("f-top", NOTE_NAME, 1));
+    assert_eq!(words(&body), text);
+    assert_eq!(source.saved_beside(), Some(Beside::NotYours));
+    assert_eq!(source.saved_beside(), None, "answered once");
+    assert_eq!(fake.s().at_the_top, [(NOTE_NAME.to_string(), text.as_bytes().to_vec())]);
+}
+
+/// The note is not here any more: Save, Keep mine and Save a copy each make one new file in Files.
+#[test]
+fn a_save_of_a_note_that_is_gone_makes_a_new_file_in_files() {
+    for keep in [None, Some(Keep::Mine), Some(Keep::Both)] {
+        let fake = Fake::new();
+        let (mut source, file, _) = opened(&fake, NOTE);
+        fake.s().gone = true;
+        let outcome = match keep {
+            None => source.save(NOTE, "mine\n", file.version),
+            Some(keep) => source.resolve(NOTE, "mine\n", keep),
+        };
+        assert_eq!(outcome, SaveOutcome::Working);
+        assert_in_files(&fake, &mut source, "mine\n");
+    }
+}
+
+/// The same after a lock in between, and for a note the account may only look at by then.
+#[test]
+fn a_save_after_a_lock_of_a_note_that_can_not_be_changed_any_more_makes_a_new_file_in_files() {
+    for gone in [true, false] {
+        let fake = Fake::new();
+        let (mut source, file, _) = opened(&fake, NOTE);
+        fake.new_session("a@example.eu");
+        assert_eq!(source.poll(NOTE), Some(Body::Stopped(Stopped::SessionChanged)));
+        if gone {
+            fake.s().gone = true;
+        } else {
+            let mut s = fake.s();
+            s.edit.as_mut().expect("facts").can_write = false;
+            s.save_answer = Err(EditRefused::ReadOnly);
+        }
+        assert_eq!(source.save(NOTE, "mine\n", file.version), SaveOutcome::Working, "gone: {gone}");
+        assert_in_files(&fake, &mut source, "mine\n");
+    }
+}
+
+/// There is no other version to open of a note that is gone: that is said, and nothing is made or dropped.
+#[test]
+fn keep_theirs_of_a_note_that_is_gone_keeps_the_edit() {
+    let fake = Fake::new();
+    let (mut source, file, _) = opened(&fake, NOTE);
+    fake.s().gone = true;
+    assert_eq!(source.resolve(NOTE, "mine\n", Keep::Theirs), SaveOutcome::Working);
+    let Settled::Refused(words) = settled(&mut source, NOTE) else {
+        panic!("refused, and why");
+    };
+    assert_eq!(words, super::super::change::NOT_HERE_ANY_MORE);
+    assert!(fake.s().at_the_top.is_empty());
+    // The edit is still open: Save puts it in Files.
+    assert_eq!(source.save(NOTE, "mine\n", file.version), SaveOutcome::Working);
+    assert_in_files(&fake, &mut source, "mine\n");
 }
 
 /// Review of #452 (P2-B): a press that reaches the view while Beebeeb is locked (the lock landed, the screen not

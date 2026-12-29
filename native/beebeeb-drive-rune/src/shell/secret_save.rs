@@ -25,7 +25,8 @@ pub fn save_text(platform: &dyn Platform, name: &str, text: Zeroizing<String>) -
     Ok(Some(dest))
 }
 
-fn write_private(dest: &Path, bytes: &[u8]) -> Result<(), ()> {
+/// The text is on the disk, whole, when this returns; a failure puts back the old file, or none.
+pub(crate) fn write_private(dest: &Path, bytes: &[u8]) -> Result<(), ()> {
     write_private_with(dest, bytes, |f, bytes| f.write_all(bytes).and_then(|()| f.sync_all()))
 }
 

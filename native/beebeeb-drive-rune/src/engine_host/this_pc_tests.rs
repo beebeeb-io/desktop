@@ -166,7 +166,7 @@ impl ThisPcEngine for Fake {
             Ok(Some(_)) if pick == ParkedPick::KeepOther => Ok(Settled::KeptOther {
                 kept: PathBuf::from("kept"),
             }),
-            Ok(Some(_)) => Ok(Settled::KeptBoth),
+            Ok(Some(_)) => Ok(Settled::KeptBoth { beside: true }),
             Ok(None) => Ok(Settled::Moved),
             Err(_) => Err(SettleRefused::Failed),
         }
@@ -376,6 +376,28 @@ fn a_file_put_back_from_trash_stands_above_its_delete() {
     assert_eq!(history[0].id, "f-back");
     assert_ne!(history[1].id, "f-back", "the delete's line leads to Trash");
     assert_eq!(history[0].what.line(), "Put back from Trash \u{00B7} Invented");
+}
+
+/// What went to the account's own files from a share that ended is one line, and it carries the id of the item there.
+#[test]
+fn an_item_of_an_ended_share_is_one_line_that_opens_it_in_files() {
+    let fake = Fake::new();
+    fake.db()
+        .record_local_activity(LocalActivityEventInput {
+            event_type: LocalActivityKind::TakenHome,
+            file_id: Some("f-home".into()),
+            file_name: "Plan.txt".into(),
+            rel_path: Some("Plan.txt".into()),
+            occurred_at: now() - 30,
+        })
+        .unwrap();
+    let mut source = EngineThisPcSource::new(fake.clone());
+    settle(&mut source);
+    let history = source.history();
+    assert_eq!(names(&history), ["Plan.txt"]);
+    assert_eq!((history[0].id.as_str(), &history[0].what), ("f-home", &What::TakenHome));
+    assert_eq!(history[0].what.line(), "Now in Files \u{00B7} its folder is not shared with you any more");
+    assert_eq!(history[0].what.place(), Some("Files"));
 }
 
 /// The problems: the queue's, with the engine's own words; Try again makes the change due (the queue's rule) and the

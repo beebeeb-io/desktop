@@ -52,7 +52,7 @@ pub mod intents;
 pub(crate) mod files_picker;
 pub(crate) mod support_ask;
 mod settings_open;
-mod settings_open_finder;
+pub(crate) mod settings_open_finder;
 mod settings_open_pages;
 mod settings_open_places;
 mod settings_show_in_files;
@@ -619,8 +619,11 @@ pub fn run() {
         // Runs on the UI thread once the event loop is up, window or not.
         #[cfg(target_os = "macos")]
         {
-            let handle = main.clone();
-            main.update(move |_, _| macos_quit::install(handle));
+            let (handle, login) = (main.clone(), platform.clone());
+            main.update(move |_, _| {
+                macos_quit::install(handle);
+                login.leave_reopening_to_the_login_item();
+            });
         }
         let update_refused = launch.update_refused.is_some();
         main.update(move |s, _| {
@@ -653,11 +656,19 @@ pub fn run() {
         // A Mac says only here that the login started the app: the b in the menu bar and nothing else, so no window and no
         // Dock icon (menu-bar-and-windows.md §3 rule 5).
         #[cfg(target_os = "macos")]
-        let main_app = if !tooling && (!show_window || instance::started_at_login()) {
-            main.set_dock_icon(false);
-            main_app.windowless()
-        } else {
-            main_app
+        let main_app = {
+            // Asked once, in this turn: later the event is gone.
+            let at_login = !tooling && {
+                let event = instance::launch_event();
+                host::log(event.words());
+                event.at_login()
+            };
+            if !tooling && (!show_window || at_login) {
+                main.set_dock_icon(false);
+                main_app.windowless()
+            } else {
+                main_app
+            }
         };
         // The displays as the window may use them: the taskbar's room and the frame left out.
         let work_areas = work_area::os_work_areas();

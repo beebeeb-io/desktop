@@ -6,6 +6,7 @@ use super::source::Details;
 use super::Intent;
 use crate::frames::shared::dialogs::only_yours_flow::Note;
 use crate::source::DriveItem;
+use crate::theme::file_icons::icon_for_item;
 use crate::theme::{icons, icons_files};
 use crate::theme::scale;
 use crate::theme::tokens::{radius, type_, Theme};
@@ -106,11 +107,36 @@ fn note_box(key: &str, words: El, t: &Theme) -> El {
 /// The width of `ui::detail_pane`'s pane, kept free while nothing is selected.
 const PANE_W_EMPTY: f32 = 284.0;
 
-/// `pin`: `Some(pinned)` when the item is a folder that can be pinned to the sidebar. `not_shared_yet`: the item is
+/// What the panel's picture well holds.
+pub enum Well {
+    /// The board's sample (a fixture).
+    StandIn,
+    /// The file's own picture.
+    Picture(rune::Pixels),
+    /// A photo or a video whose picture is not here (yet): its kind's icon.
+    Kind,
+    /// Anything else: a drawn page.
+    Page,
+}
+
+/// `picture`: what the item's facts say ([`Details::picture`]).
+pub fn well_of(s: &State, item: &DriveItem, picture: bool) -> Well {
+    let thumbs = s.global.grid.thumbs.as_ref();
+    if !thumbs.real() {
+        return if picture { Well::StandIn } else { Well::Page };
+    }
+    if !crate::frames::global::grid::pictured(item) {
+        return Well::Page;
+    }
+    thumbs.whole(&item.id).map_or(Well::Kind, Well::Picture)
+}
+
+/// `well`: what stands in the picture well ([`well_of`]). `pin`: `Some(pinned)` when the item is a folder that can be pinned to the sidebar. `not_shared_yet`: the item is
 /// somebody else's and has no name or content here, so the pane says who can share it and offers nothing that needs
 /// them.
 pub fn details_pane(
     item: Option<(&DriveItem, Details, Option<Note>)>,
+    well: Well,
     pin: Option<bool>,
     not_shared_yet: bool,
     t: &Theme,
@@ -135,11 +161,15 @@ pub fn details_pane(
         mono: true,
         ..Span::default()
     };
-    let picture = if d.picture {
-        // The file's own picture fills the well (`.mk-prev.mk-ph`).
-        file_list::thumbnail(preview(el().key("preview-picture"), t))
-    } else {
-        preview(page_preview(t), t)
+    let picture = match well {
+        // A picture fills the well (`.mk-prev.mk-ph`).
+        Well::StandIn => file_list::thumbnail(preview(el().key("preview-picture"), t)),
+        Well::Picture(p) => preview(el().key("preview-picture"), t).pixels_fit(&p, rune::SurfaceFit::Fill),
+        Well::Kind => preview(
+            crate::ui::file_icon::file_icon("preview-picture", icon_for_item(item), 44.0, t),
+            t,
+        ),
+        Well::Page => preview(page_preview(t), t),
     };
 
     let mut facts = col()

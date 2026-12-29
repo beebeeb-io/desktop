@@ -126,6 +126,8 @@ pub enum What {
     PutBack {
         place: String,
     },
+    /// What was changed or made in a share that ended is an own item now.
+    TakenHome,
     /// Someone added files to a shared folder.
     SharedAdded {
         who: String,
@@ -149,6 +151,7 @@ impl What {
             What::Downloaded { place } => format!("Downloaded \u{00B7} {place}"),
             What::MovedToTrash { place } => format!("Moved to Trash \u{00B7} {place}"),
             What::PutBack { place } => format!("Put back from Trash \u{00B7} {place}"),
+            What::TakenHome => "Now in Files \u{00B7} its folder is not shared with you any more".to_string(),
             What::SharedAdded { who, files } => format!("{who} added {files} files"),
             What::Failed { reason, .. } => reason.line(),
         }
@@ -163,6 +166,7 @@ impl What {
             | What::Downloaded { place }
             | What::MovedToTrash { place }
             | What::PutBack { place } => Some(place),
+            What::TakenHome => Some("Files"),
             What::Failed {
                 reason: Reason::NameInUse { place },
                 ..

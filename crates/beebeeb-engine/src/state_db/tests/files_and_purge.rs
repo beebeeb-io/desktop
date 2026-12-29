@@ -1349,14 +1349,33 @@ fn an_ended_share_names_its_entries() {
 }
 
 #[test]
-fn an_ended_share_leaves_out_a_file_with_a_change() {
+fn an_ended_share_names_the_entry_of_a_changed_file_without_a_hash() {
     let dir = tempdir().unwrap();
     let db = StateDb::open(dir.path().join("state.db")).unwrap();
     seed_share_with_a_downloaded_file(&db);
     db.enqueue_operation(&queued("edit", OperationKind::UploadVersion, "file", Some("/staged/edit"))).unwrap();
 
+    db.test_execute("UPDATE files SET local_hash = 'agreed', fetched_hash = 'fetched', fetched_min_version = 1").unwrap();
+
+    let ended = db.purge_ended_shares(&[], &[], 100).unwrap();
+    let entries: Vec<&str> = ended.entries.iter().map(|row| row.file_id.as_str()).collect();
+    assert_eq!(entries, ["file", "share"], "what is in the folder first");
+    let file = &ended.entries[0];
+    assert_eq!((&file.local_hash, &file.fetched_hash), (&None, &None), "its file is copied, never compared");
+    assert_eq!(ended.edited, 1);
+    assert_eq!(ended.removed.len(), 2, "the rows of both go");
+}
+
+#[test]
+fn an_ended_share_leaves_out_a_file_whose_change_is_being_sent() {
+    let dir = tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    seed_share_with_a_downloaded_file(&db);
+    db.enqueue_operation(&queued("edit", OperationKind::UploadVersion, "file", Some("/staged/edit"))).unwrap();
+    db.test_execute("UPDATE operation_queue SET claim_id = 'claimed'").unwrap();
+
     let ended = db.purge_ended_shares(&[], &[], 100).unwrap();
     let entries: Vec<&str> = ended.entries.iter().map(|row| row.file_id.as_str()).collect();
     assert_eq!(entries, ["share"], "the file with the change keeps its entry");
-    assert_eq!(ended.removed.len(), 2, "the rows of both go");
+    assert_eq!(ended.edited, 0);
 }

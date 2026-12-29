@@ -23,7 +23,7 @@ pub mod finder;
 pub mod general;
 pub mod insights;
 pub mod keep;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub mod kept_here;
 pub mod more;
 pub mod notifications;
@@ -800,9 +800,9 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if s.shell.app.gate() != crate::shell::app::GateState::Ready {
         keep::forget(&mut s.settings);
     }
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     let here = kept_here::poll(s, tx);
-    #[cfg(not(any(target_os = "windows", test)))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", test)))]
     let here = false;
     let pumped = s.settings.source.pump();
     // A refusal of Drive's panes (Keep, Free up space, Pause) is the same toast.
@@ -1161,12 +1161,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 
 /// Every `Intent::Open` target the panes can raise, and the file that takes it (`shell::settings_open`).
 #[allow(dead_code)] // the shell lane reads it
-pub const OPEN_TARGETS: [&str; 13] = [
+pub const OPEN_TARGETS: [&str; 12] = [
     "finder-show-app",
     "finder-open",
     "kept-folder-show",
     "kept-folder-dismiss",
-    "unsent-folder-show",
     "login-items-and-extensions",
     "log-folder",
     "open-source-licences",

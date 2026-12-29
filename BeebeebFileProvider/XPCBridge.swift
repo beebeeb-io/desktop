@@ -456,7 +456,7 @@ final class XPCBridge {
             onProgress: onProgress
         )
         if let error = response["Error"] as? [String: Any] {
-            throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "hydration failed")
+            throw BeebeebIPCError.answered(error, otherwise: "hydration failed")
         }
     }
 
@@ -730,12 +730,10 @@ final class XPCBridge {
     /// after `sinceAnchor` (nil = from the retained beginning). The reply
     /// carries the anchor to persist; paging stops when the reply's anchor
     /// equals the request's.
-    func listChanges(sinceAnchor: String?, limit: Int) throws -> ChangesPage {
-        var payload: [String: Any] = ["limit": limit]
-        if let sinceAnchor {
-            payload["since_anchor"] = sinceAnchor
-        }
-        let response = try sendRequest(["ListChanges": payload])
+    func listChanges(sinceAnchor: String?, limit: Int, workingSet: Bool = false) throws -> ChangesPage {
+        let response = try sendRequest(
+            Self.changesRequest(sinceAnchor: sinceAnchor, limit: limit, workingSet: workingSet)
+        )
         if let error = response["Error"] as? [String: Any] {
             throw BeebeebIPCError.answered(error, otherwise: "change enumeration failed")
         }
@@ -744,6 +742,19 @@ final class XPCBridge {
             throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderChanges")
         }
         return Self.decodeChanges(response)
+    }
+
+    /// `workingSet`: the question Finder follows the account by. The app notes from where it is asked. An app of an
+    /// earlier version does not read the field.
+    static func changesRequest(sinceAnchor: String?, limit: Int, workingSet: Bool) -> [String: Any] {
+        var payload: [String: Any] = ["limit": limit]
+        if let sinceAnchor {
+            payload["since_anchor"] = sinceAnchor
+        }
+        if workingSet {
+            payload["working_set"] = true
+        }
+        return ["ListChanges": payload]
     }
 
     /// The daemon is from before the request: it does not know its name (the words of its JSON reader).

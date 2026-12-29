@@ -120,8 +120,9 @@ pub const SETTLE_MOVED: &str = "This change moved since you saw it. Nothing was 
 pub const SETTLE_NOT_KEPT: &str = concat!("Couldn't keep ", beebeeb_engine::device_word!(), "'s version, so nothing was changed.");
 pub const SETTLE_BYTES_HERE: &str = concat!(beebeeb_engine::device_word_cap!(), " has the bytes of this change, so it wasn't removed.");
 pub const SETTLE_FAILED: &str = "Couldn't do that. The change is still listed.";
-pub const SETTLED_KEPT_OTHER: &str = concat!(beebeeb_engine::device_word_cap!(), "'s version is in Changes not sent, in Beebeeb's app data.");
+pub const SETTLED_KEPT_OTHER: &str = concat!(beebeeb_engine::device_word_cap!(), "'s version is kept. Settings, Sync and ", beebeeb_engine::file_manager!(), ", shows the folder.");
 pub const SETTLED_KEPT_BOTH: &str = concat!(beebeeb_engine::device_word_cap!(), "'s version is queued as a new file next to the original.");
+pub const SETTLED_KEPT_IN_FILES: &str = concat!(beebeeb_engine::device_word_cap!(), "'s version is queued as a new file in Files.");
 pub const SETTLED_SENT_AS_NEW: &str = "A copy is next to it and is sent as a new file.";
 pub const SETTLED_DOWNLOADS_AGAIN: &str = "The file downloads again from Beebeeb, now or when you open it.";
 pub const SETTLED_SENT_AGAIN: &str = concat!(beebeeb_engine::device_word_cap!(), "'s version is queued to be sent.");
@@ -536,7 +537,8 @@ fn settle<E: ThisPcEngine>(
     Some(
         match engine.settle_parked_for(whose.session, problem, pick, version, &device) {
             Ok(Settled::KeptOther { .. }) => Ok(SETTLED_KEPT_OTHER),
-            Ok(Settled::KeptBoth) => Ok(SETTLED_KEPT_BOTH),
+            Ok(Settled::KeptBoth { beside: true }) => Ok(SETTLED_KEPT_BOTH),
+            Ok(Settled::KeptBoth { beside: false }) => Ok(SETTLED_KEPT_IN_FILES),
             Ok(Settled::SentAsNew) => Ok(SETTLED_SENT_AS_NEW),
             Ok(Settled::DownloadsAgain) => Ok(SETTLED_DOWNLOADS_AGAIN),
             Ok(Settled::SentAgain) => Ok(SETTLED_SENT_AGAIN),
@@ -689,6 +691,10 @@ pub(crate) fn read(db: &StateDb, now: i64) -> Result<Snapshot, String> {
             // Without its id: Show in Beebeeb goes to Trash by it.
             LocalActivityKind::MovedToTrash => (None, What::MovedToTrash { place }),
             LocalActivityKind::Restored => (event.file_id, What::PutBack { place }),
+            LocalActivityKind::TakenHome => (
+                event.file_id.map(|id| id_now(db, id, event.rel_path.as_deref())),
+                What::TakenHome,
+            ),
             // No line in the board's history yet: left out, never drawn as something else.
             LocalActivityKind::KeptLocalCopy => continue,
         };
@@ -725,6 +731,17 @@ pub(crate) fn read(db: &StateDb, now: i64) -> Result<Snapshot, String> {
         kept_files,
         ..Snapshot::default()
     })
+}
+
+/// The id an item has now that had the id `id` at `path` before it was sent.
+fn id_now(db: &StateDb, id: String, path: Option<&str>) -> String {
+    if !matches!(db.get_file(&id), Ok(None)) {
+        return id;
+    }
+    if let Ok(Some(landed)) = db.resolve_alias(&id) {
+        return landed;
+    }
+    path.and_then(|path| db.get_file_by_path(path).ok().flatten()).map_or(id, |row| row.file_id)
 }
 
 /// Task 2530: the engine's ways out for a problem row, in the window's words for them.

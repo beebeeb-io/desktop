@@ -126,6 +126,9 @@ pub struct GlobalStatus {
     /// Files wait in a folder the person shares until they answer who may open them (DW-0533): the banner's sentence.
     /// The window fills it in (`State::banner`); a source leaves it out.
     pub not_shared: Option<String>,
+    /// Beebeeb doesn't open at login here and nobody was told yet: the banner's sentence. The window fills it in
+    /// (`State::banner`); a source leaves it out.
+    pub start_off: Option<&'static str>,
     /// The update on offer (`shell::update_notice`). No source of the engine knows it: [`super::Ui`] puts it here
     /// for its own banner.
     pub update: Option<UpdateNotice>,

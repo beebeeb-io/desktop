@@ -321,4 +321,51 @@ fn what_changed_a_moment_ago_waits() {
     run(bridge.look_for_own_shared_folders(NOW));
     assert_eq!(comparisons(&seen), 1);
     assert!(bridge.db().owed_share_keys_to_ask(ROOT).unwrap().is_empty());
+    assert!(!bridge.take_noted_for_members());
+
+    // The next look is not there yet; the one after what came in has settled compares again.
+    run(bridge.look_for_own_shared_folders(NOW + 300));
+    assert_eq!(comparisons(&seen), 1);
+    run(bridge.look_for_own_shared_folders(NOW + LOOK_EVERY + 1));
+    assert_eq!(comparisons(&seen), 2);
+    let noted = bridge.db().owed_share_keys_to_ask(ROOT).unwrap();
+    assert_eq!(noted.len(), 1);
+    assert_eq!(noted[0].item, ADDED);
+    // The windows are told once.
+    assert!(bridge.take_noted_for_members());
+    assert!(!bridge.take_noted_for_members());
+    // Everything was compared: the folder has its hour again.
+    run(bridge.look_for_own_shared_folders(NOW + 2 * LOOK_EVERY + 2));
+    assert_eq!(comparisons(&seen), 2);
+}
+
+#[test]
+fn what_the_pull_brings_is_compared_once_it_settled() {
+    let (bridge, seen, _temp, _fixture) = compared_world();
+    run(bridge.look_for_own_shared_folders(NOW));
+    assert_eq!(comparisons(&seen), 1);
+
+    // Moved in on another device: its own time is old.
+    listed(bridge.db(), ADDED, "/Trip/ferry.pdf", Some(ROOT), ItemKind::File, EARLIER);
+    bridge.note_pulled_for_members(&[ADDED.to_string()], NOW + 60);
+    run(bridge.look_for_own_shared_folders(NOW + LOOK_EVERY));
+    assert_eq!(comparisons(&seen), 1);
+    run(bridge.look_for_own_shared_folders(NOW + 60 + LOOK_EVERY + 1));
+    assert_eq!(comparisons(&seen), 2);
+    let noted = bridge.db().owed_share_keys_to_ask(ROOT).unwrap();
+    assert_eq!(noted.len(), 1);
+    assert_eq!(noted[0].item, ADDED);
+}
+
+#[test]
+fn what_is_in_no_shared_folder_asks_for_no_look() {
+    const ELSE: &str = "20000000-0000-4000-8000-0000000000d5";
+    let (bridge, seen, _temp, _fixture) = compared_world();
+    run(bridge.look_for_own_shared_folders(NOW));
+    assert_eq!(comparisons(&seen), 1);
+
+    listed(bridge.db(), ELSE, "/Else.pdf", None, ItemKind::File, EARLIER);
+    bridge.note_pulled_for_members(&[ELSE.to_string()], NOW + 60);
+    run(bridge.look_for_own_shared_folders(NOW + 60 + LOOK_EVERY + 1));
+    assert_eq!(comparisons(&seen), 1);
 }

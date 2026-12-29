@@ -1246,6 +1246,7 @@ pub(super) async fn apply_ops_page(
         bridge.applied_ahead.forget_through(max_seq);
         forget_op_failures_through(sync_root, max_seq);
     }
+    bridge.note_pulled_for_members(&applied_item_ids, now_secs);
     Ok(applied_item_ids)
 }
 
@@ -1916,6 +1917,11 @@ fn apply_snapshot_rows(
     // Forgotten before the cursor moves: a pull beside a step asks without the lock, and must not take the new cursor with
     // what was noted for the old one.
     bridge.applied_ahead.forget_all();
+    // The local state is new after a damaged one: Finder's place is of the earlier one, so it lists once more.
+    if cfg!(any(target_os = "macos", test)) && bridge.rebuilt_check_owed() {
+        bridge.db().finder_lists_anew()?;
+        tracing::info!("rebuilt file list: Finder lists every item again");
+    }
     bridge.db().set_sync_cursor(snapshot.seq_id)?;
     bridge.set_not_placed(under_unplaced);
     #[cfg(target_os = "windows")]

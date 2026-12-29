@@ -66,6 +66,7 @@ impl DesktopConfig {
     /// launch and yields `DesktopConfig::default()` rather than an
     /// error. A corrupt or unparseable file IS an error — surfacing
     /// it loud avoids silently overwriting a user's settings on save.
+    /// A file of nothing but zero bytes is read as an empty one.
     pub fn load_for(identity: &'static crate::identity::EngineIdentity) -> Result<Self, String> {
         Self::load_from(&Self::path_for(identity)?).map_err(String::from)
     }
@@ -80,6 +81,13 @@ impl DesktopConfig {
             path: path.to_path_buf(),
             source,
         })?;
+        // Nothing but zero bytes says as much as an empty file.
+        let s = if !s.is_empty() && s.bytes().all(|byte| byte == 0) {
+            tracing::warn!("the settings file holds nothing; it is read as an empty one");
+            String::new()
+        } else {
+            s
+        };
         let mut cfg: Self = toml::from_str(&s).map_err(|source| ConfigError::ParseFile {
             path: path.to_path_buf(),
             source: Box::new(source),
@@ -273,11 +281,18 @@ impl DesktopConfig {
             })?;
         }
 
+        // On the disk before it takes the name: after a stop of the computer the file is the old one or this one.
+        crate::flushed::file(&tmp).map_err(|source| ConfigError::Flush {
+            path: tmp.clone(),
+            source,
+        })?;
+
         fs::rename(&tmp, path).map_err(|source| ConfigError::Rename {
             from: tmp,
             to: path.to_path_buf(),
             source,
         })?;
+        crate::flushed::entry(path);
         Ok(())
     }
 

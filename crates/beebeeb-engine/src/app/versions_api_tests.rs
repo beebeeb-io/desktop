@@ -276,6 +276,9 @@ fn a_restore_of_a_file_in_a_backup_is_refused_and_nothing_is_sent() {
     );
     let listed = rig.engine.file_versions_for(rig.session, PHOTO).expect("listed");
     assert_eq!(ids(&listed), [("ver-p2", true), ("ver-p1", false)]);
+    assert!(listed.protected);
+    let other = rig.engine.file_versions_for(rig.session, FILE).expect("listed");
+    assert!(!other.protected);
     // A file outside the Backups folder goes as before.
     rig.engine
         .restore_file_version_for(rig.session, FILE, "ver-a")

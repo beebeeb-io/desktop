@@ -335,6 +335,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         } else {
             let (engine, file_id, epoch) = (self.engine.clone(), opening.file_id.clone(), opening.epoch);
             let worker_cancel = cancel.clone();
+            let edits = edit.is_some();
             let started = std::thread::Builder::new()
                 .name("viewer-office-open".into())
                 .spawn(move || {
@@ -362,6 +363,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                             );
                             crate::office_log::open_bytes(here, ms, read.bytes.len() as u64 / 1024);
                             super::note_open_read(here, pressed, ms);
+                            // Before the editor starts and its draft is looked at. Refused: the draft asks once more
+                            // than it had to.
+                            if edits {
+                                let _ = engine.recovery_follow(read.session, &file_id);
+                            }
                             (read.session, read.bytes, read.staged)
                         })
                     }))
@@ -503,6 +509,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                         self.office
                             .work
                             .note_unsent_save(&**engine, &shown.file_id, shown.session, shown.epoch, &staged);
+                        // What is typed now is typed on that save, whoever made it.
+                        let after = engine.unlanded_save(shown.session, &shown.file_id, shown.epoch);
+                        if let Some(view) = shown.view.as_mut() {
+                            view.went_on_from(shown.base, after);
+                        }
                     }
                 }
                 // Read for another session than the one this file was opened for: never shown (dropped, wiped).

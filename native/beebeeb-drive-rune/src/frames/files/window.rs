@@ -434,7 +434,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 let not_shared_yet = selected
                     .as_ref()
                     .is_some_and(|(item, _)| s.actions.source.not_shared_yet(&item.id));
-                details::details_pane(facts, s.pin_state(), not_shared_yet, &t)
+                let well = facts
+                    .as_ref()
+                    .map_or(details::Well::Page, |(item, facts, _)| details::well_of(s, item, facts.picture));
+                details::details_pane(facts, well, s.pin_state(), not_shared_yet, &t)
             };
             body = body.child(crate::ui::focus::pane(
                 col().h_full().child(details_pane),

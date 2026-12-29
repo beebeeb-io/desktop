@@ -1017,7 +1017,7 @@ requests serve it; all state lives in the daemon's state.db (tables
 `fp_changes`, `fp_sync_anchor`, `fp_materialized`), so it survives extension
 process death and daemon restarts.
 
-### `ListChanges { since_anchor?, limit? }`
+### `ListChanges { since_anchor?, limit?, working_set? }`
 
 Returns `FileProviderChanges { changes: [...], next_anchor: string|null }`.
 Each change row: `{ file_id, kind, old_parent_id, new_parent_id, item? }` —
@@ -1030,6 +1030,16 @@ while more remain and as the up-to-date marker when the batch completed the
 window. The anchor is the change-log rowid in decimal ASCII — strictly
 ascending, ≤ 500 bytes for any realistic history (Apple caps anchors and page
 tokens at 500 bytes).
+
+`working_set` is true for the changes of the working set only, the question the
+system follows the account by; a folder's own question leaves it out. The daemon
+notes its `since_anchor` as what the system has read and keeps the lines after
+it, at most 100,000. For an anchor from before a line that was dropped it
+answers `sync anchor expired: ... (expired)`, and the system lists again.
+
+After a rebuilt `state.db`, until the account's first list is in, every read
+answers `the engine could not answer; try again` and every write
+`WriteRetryLater`: the system keeps what it has and asks again.
 
 `kept`: whether the item is kept on this Mac changed, on or off (or it is a
 folder the system must know for a kept file in it). The extension reports it in
@@ -1300,6 +1310,8 @@ so no plaintext ever crosses the socket.
 | --- | --- | --- |
 | old (before listings in parts) | new | It sends no `limit`, so it gets the whole folder in one answer without a `next`, as before. |
 | new | old (before listings in parts) | The old daemon ignores `after` and `limit` and answers with the whole folder; without a `next` the extension takes that one answer as the last. |
+| old (before `working_set`) | new | Nothing is noted: lines stay up to 100,000, and each start sends one signal. |
+| new | old (before `working_set`) | The old daemon ignores the field and answers as before. |
 | new | old | The old daemon replies with no delimiter and keeps the connection open, and answers a hydrate with the bare string `"Ok"`. `IPCFrameReader` accepts a buffer that is already one complete JSON value without waiting for a newline, and `IPCFraming.decodeReply` maps a bare `"Ok"` to `{"Ok":{}}`. The old daemon ignores the unknown `progress` field, so no progress is shown. |
 | new | old (before 1684) | The old daemon's `serde` ignores the unknown `request_id` field, so the request works and is simply not deduplicated (the pre-1684 behaviour). |
 | new | old (before 1697) | The old daemon answers `ListChanges` with `unknown variant` — an `Error` reply the replica surfaces as `finishEnumeratingWithError`, and `currentSyncAnchor` falls back to the persisted App Group copy. The old daemon ignores the new payload fields (`created_at`, `modified_at`, `child_item_count`, `content_version`, `metadata_version`), so listings work with no dates/counts. |

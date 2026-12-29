@@ -74,7 +74,7 @@ fn editing(tab: Tab, layouts: bool) -> (Runtime<State>, Rc<RefCell<Log>>) {
     let mut rt = Runtime::new(state, view, (1278.0, 798.0), env);
     rt.frame(0.0);
     rt.frame(0.0);
-    APPLIED.with(|a| a.set(None));
+    APPLIED.with(|a| *a.borrow_mut() = None);
     (rt, log)
 }
 
@@ -151,6 +151,30 @@ fn office_slides_ribbon_design_lists_layouts_and_applies_one() {
     press(&mut rt, "Title only");
     assert_eq!(log.borrow().edits.last(), Some(&EditOp::SetLayout { slide: 0, layout: 3 }));
     assert!(has(&rt, "rl-3-on") && !has(&rt, "rl-0-on"));
+}
+
+/// The mark is of the file it was applied in: another deck at the same slide does not have it.
+#[test]
+fn office_slides_ribbon_the_layout_mark_stays_with_its_deck() {
+    let (mut rt, _) = editing(Tab::Layout, true);
+    press(&mut rt, "Title only");
+    assert!(has(&rt, "rl-3-on"));
+    viewers::ui(&mut rt.state).expect("a file").file.id = "another-deck".to_string();
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(!has(&rt, "rl-3-on"));
+}
+
+/// Another number of slides: which slide has the layout is not known, so nothing is marked with it.
+#[test]
+fn office_slides_ribbon_the_layout_mark_goes_when_slides_come() {
+    let (mut rt, _) = editing(Tab::Layout, true);
+    press(&mut rt, "Title only");
+    assert!(has(&rt, "rl-3-on"));
+    viewers::deck_mut(&mut rt.state).expect("a deck").set_count(4);
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(!has(&rt, "rl-3-on"));
 }
 
 #[test]

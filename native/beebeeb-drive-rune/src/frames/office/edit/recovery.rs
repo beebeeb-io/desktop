@@ -220,9 +220,16 @@ fn restore_now(s: &mut State) -> bool {
     let (source, id) = ui.edit_source();
     let id = id.to_string();
     let restored = source.restore(&id);
+    let unsent = restored && source.unsent_save(&id).is_some();
     if restored {
         if let Some(edit) = ui.office.edit.as_mut() {
             edit.restore_asked = true;
+            // The line speaks of a waiting save only while it is this document's.
+            if !unsent {
+                edit.queued = None;
+                edit.uploading = false;
+                edit.only_here = false;
+            }
         }
         // The offer is answered: what shows next is what the editor says of the restored document.
         ui.office.recovery = None;
@@ -270,6 +277,8 @@ pub fn on_unlocked(s: &mut State, tx: &mut Tx) {
     if pending.is_empty() {
         return;
     }
+    // One whose file is not here any more is offered nowhere: it becomes a file.
+    viewers::office_over::drafts_go_home(s, pending.iter().map(|(id, _)| id.clone()).collect());
     let count = pending.len();
     if let Some(ui) = viewers::ui(s) {
         let open = (count == 1 && pending[0].0 == ui.file.id).then(|| ui.file.name.clone());

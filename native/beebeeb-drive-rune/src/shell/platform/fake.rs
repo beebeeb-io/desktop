@@ -14,6 +14,8 @@ use crate::shell::tray_icon::TaskbarTheme;
 pub struct FakePlatform {
     unbuilt: bool,
     autostart: Mutex<(bool, Vec<bool>)>,
+    /// When true `set_autostart` fails; the entry can still be read.
+    pub autostart_fails: AtomicBool,
     pub applied: Arc<Mutex<Vec<TrayModel>>>,
     pub refusals: Mutex<Vec<(String, String)>>,
     /// Whether the fake icon is in the notification area (`NIM_ADD` worked). Tests flip it.
@@ -57,6 +59,7 @@ impl Default for FakePlatform {
         FakePlatform {
             unbuilt: false,
             autostart: Mutex::default(),
+            autostart_fails: AtomicBool::new(false),
             applied: Arc::default(),
             refusals: Mutex::default(),
             // A fake icon is there unless a test says otherwise.
@@ -156,6 +159,9 @@ impl Platform for FakePlatform {
     fn set_autostart(&self, enabled: bool) -> Result<(), PlatformError> {
         if self.unbuilt {
             return Err(PlatformError::NotBuilt("start at login"));
+        }
+        if self.autostart_fails.load(Ordering::SeqCst) {
+            return Err(PlatformError::Os("refused".into()));
         }
         let mut state = self.autostart.lock().unwrap();
         state.0 = enabled;

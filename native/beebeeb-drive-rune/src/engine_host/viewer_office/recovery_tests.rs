@@ -295,10 +295,33 @@ fn after_a_save_a_draft_names_the_new_version_and_no_content_id() {
     assert!(sink(&bytes("typed"), Some(3)));
     assert_eq!(kept(), (1, Some(3), b"typed".to_vec()));
     tap.saved(3);
-    assert!(tap.based_on(2), "another version than before");
-    assert!(!tap.based_on(2), "the same one");
+    assert!(tap.based_on(2, None), "another version than before");
+    assert!(!tap.based_on(2, None), "the same one");
     assert!(sink(&bytes("all undone"), Some(0)));
     assert_eq!(kept(), (2, None, b"all undone".to_vec()));
+}
+
+/// What is typed after a save that still waits names that save, and no longer once it became a version.
+#[test]
+fn a_draft_names_the_save_it_was_typed_after_until_that_save_is_a_version() {
+    use beebeeb_engine::app::office_recovery::split_after;
+    let (fake, recovery) = store();
+    let mut tap = Tap::new(recovery, FILE, 1);
+    let sink = tap.sink();
+    let after = || {
+        let (_, base, plain) = fake.blobs.lock().unwrap().get(FILE).cloned().expect("a draft");
+        (base, split_after(&plain).0.map(str::to_string))
+    };
+    assert!(tap.based_on(1, Some("w".into())), "another save than before");
+    assert!(!tap.based_on(1, Some("w".into())), "the same one");
+    assert!(sink(&bytes("typed"), Some(3)));
+    assert_eq!(after(), (1, Some("w".into())));
+    let reader = Recovery::new(fake.clone(), SessionGeneration::for_test(0));
+    let (write, package) = reader.open_kept(FILE).expect("the draft");
+    assert_eq!((write.as_deref(), package.as_slice()), (Some("w"), &b"typed"[..]));
+    assert!(tap.based_on(2, None));
+    assert!(sink(&bytes("typed on"), Some(4)));
+    assert_eq!(after(), (2, None));
 }
 
 /// An older draft (a crash's) is the person's to Restore or Discard: the first caret move (content 0 again), closing
@@ -462,4 +485,25 @@ fn the_zooms_fit_counts_the_banners_room_only_while_a_banner_shows() {
     assert_eq!(words::room(&ui), 56.0, "the editor's own banner after a stop");
     ui.office.edit = None;
     assert_eq!(words::room(&ui), 0.0, "no editor, no banner");
+}
+
+/// The drafts without a file are asked about until they were looked at, never for another session, and not for ever.
+#[test]
+fn the_drafts_are_asked_about_until_they_were_looked_at() {
+    let asks = |answer: &dyn Fn(usize) -> Option<DraftsHome>| {
+        let mut asked = 0;
+        let made = until_home(
+            || {
+                asked += 1;
+                answer(asked)
+            },
+            Duration::ZERO,
+        );
+        (asked, made)
+    };
+    let third = |asked: usize| Some(if asked < 3 { DraftsHome::NotYet } else { DraftsHome::Done(2) });
+    assert_eq!(asks(&third), (3, 2));
+    assert_eq!(asks(&|_| Some(DraftsHome::Done(0))), (1, 0), "at once");
+    assert_eq!(asks(&|asked| (asked < 2).then_some(DraftsHome::NotYet)), (2, 0), "another session");
+    assert_eq!(asks(&|_| Some(DraftsHome::NotYet)), (60, 0), "the lists never came");
 }

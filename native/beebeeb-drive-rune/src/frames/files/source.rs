@@ -478,6 +478,10 @@ pub trait FilesSource: Send + 'static {
     fn versions_state(&self, _item: &DriveItem) -> Read {
         Read::Answered
     }
+    /// The file is in a backup, wherever the dialog was opened from: its versions are listed and none can be restored.
+    fn versions_fixed(&self, _item: &DriveItem) -> bool {
+        false
+    }
     /// What Preview shows of a file (DW-0408). `None`: no preview for it (DW-0408b).
     fn preview(&mut self, _item: &DriveItem) -> Option<super::actions_data::PreviewOf> {
         None
@@ -731,6 +735,8 @@ pub struct FilesFixture {
     /// A source that would accept a change of a protected item: so a test can show that the
     /// WINDOW refuses it before it asks (`protected_tests.rs`).
     pub lenient: bool,
+    /// Ids whose versions a source says cannot be restored.
+    pub fixed: Vec<String>,
     /// The pinned folders, in the order pinned.
     pub pins: Vec<DriveItem>,
 }
@@ -1112,6 +1118,10 @@ impl FilesSource for FilesFixture {
     fn versions(&self, item: &DriveItem) -> Vec<super::actions_data::Version> {
         self.more
             .versions(item, &self.details(item, ""), self.copies.contains(&item.id))
+    }
+
+    fn versions_fixed(&self, item: &DriveItem) -> bool {
+        self.fixed.contains(&item.id)
     }
 
     fn restore_version(&mut self, item: &DriveItem, version: &str) -> Result<(), ActionError> {

@@ -237,7 +237,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I, dev: bool, api_base: 
             launch.feedback_dir = None;
         }
     }
-    // macOS has no `--autostart`: the OS says it in the launch Apple event, which is not here yet (`started_at_login`).
+    // macOS has no `--autostart`: the OS says it in the launch Apple event, which is not here yet (`launch_event`).
     launch
 }
 
@@ -251,34 +251,88 @@ fn is_code_word(word: &str) -> bool {
     (1..=32).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
-/// Menu-bar only, no window, only when the launch event SAYS it was a login item. Not readable
-/// (no event yet, no such field) is a manual launch: until it is known, every launch is manual.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS calls it
-pub fn login_launch(flag: Option<bool>) -> bool {
-    flag == Some(true)
+/// What macOS said when it started the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS says it
+pub enum LaunchEvent {
+    /// There was no event.
+    None,
+    /// An ordinary open: Finder, the Dock, the system itself.
+    Open,
+    /// The login item.
+    AtLogin,
+    /// An open with another code than the login's.
+    OtherOpen,
+    /// Another event than an open (a link, a file).
+    Other,
 }
 
-/// macOS: the login started the app. The launch Apple event is the current one only in the event loop's first turn
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl LaunchEvent {
+    /// `event`: its class, its id, and the code under `keyAEPropData` (`prdt`).
+    pub fn of(event: Option<(u32, u32, Option<u32>)>) -> Self {
+        /// `keyAELaunchedAsLogInItem` (`lgit`).
+        const LOGIN_ITEM: u32 = 0x6c67_6974;
+        /// `kCoreEventClass` (`aevt`).
+        const CORE: u32 = 0x6165_7674;
+        /// `kAEOpenApplication` (`oapp`).
+        const OPEN: u32 = 0x6f61_7070;
+        match event {
+            None => Self::None,
+            Some((_, _, Some(LOGIN_ITEM))) => Self::AtLogin,
+            Some((CORE, OPEN, None | Some(0))) => Self::Open,
+            Some((CORE, OPEN, Some(_))) => Self::OtherOpen,
+            Some(_) => Self::Other,
+        }
+    }
+
+    /// Menu-bar only, no window, only when the event SAYS so: until it is known, every launch is manual.
+    pub fn at_login(self) -> bool {
+        self == Self::AtLogin
+    }
+
+    /// The line in the log: fixed words, nothing of the event itself.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::None => "start: there was no launch event",
+            Self::Open => "start: an ordinary open",
+            Self::AtLogin => "start: the login opened the app",
+            Self::OtherOpen => "start: an open of another kind",
+            Self::Other => "start: the launch event was another event",
+        }
+    }
+}
+
+/// macOS: what started the app. The launch Apple event is the current one only in the event loop's first turn
 /// (`applicationDidFinishLaunching`, where Rune asks `shell::run` for its windows): asked before the loop runs, or after
-/// that turn, the answer is no.
+/// that turn, the answer is [`LaunchEvent::None`].
 #[cfg(target_os = "macos")]
-pub fn started_at_login() -> bool {
-    login_launch(read_login_item_flag())
+pub fn launch_event() -> LaunchEvent {
+    LaunchEvent::of(read_launch_event())
 }
 
-/// `keyAEPropData` (`prdt`) of the current Apple event holds `keyAELaunchedAsLogInItem` (`lgit`).
+/// The current Apple event's class, its id and the code under `keyAEPropData` (`prdt`), when it has one.
 #[cfg(target_os = "macos")]
-fn read_login_item_flag() -> Option<bool> {
+fn read_launch_event() -> Option<(u32, u32, Option<u32>)> {
+    use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
-    use objc2::msg_send;
     let class = AnyClass::get(c"NSAppleEventManager")?;
-    let manager: Option<Retained<AnyObject>> = unsafe { msg_send![class, sharedAppleEventManager] };
-    let event: Option<Retained<AnyObject>> = unsafe { msg_send![&*manager?, currentAppleEvent] };
-    let data: Option<Retained<AnyObject>> =
-        unsafe { msg_send![&*event?, paramDescriptorForKeyword: 0x7072_6474u32] };
-    let code: u32 = unsafe { msg_send![&*data?, enumCodeValue] };
-    Some(code == 0x6c67_6974)
+    // SAFETY: the declared signatures of `NSAppleEventManager` and `NSAppleEventDescriptor`: objects that may be nil,
+    // and `FourCharCode`s (`u32`).
+    unsafe {
+        let manager: Option<Retained<AnyObject>> = msg_send![class, sharedAppleEventManager];
+        let event: Option<Retained<AnyObject>> = msg_send![&*manager?, currentAppleEvent];
+        let event = event?;
+        let event_class: u32 = msg_send![&*event, eventClass];
+        let event_id: u32 = msg_send![&*event, eventID];
+        let data: Option<Retained<AnyObject>> = msg_send![&*event, paramDescriptorForKeyword: 0x7072_6474u32];
+        let code = data.map(|data| -> u32 {
+            let code: u32 = msg_send![&*data, enumCodeValue];
+            if code != 0 { code } else { msg_send![&*data, typeCodeValue] }
+        });
+        Some((event_class, event_id, code))
+    }
 }
 
 /// What a later launch asks of the running instance.
@@ -524,17 +578,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_an_event_that_names_the_login_is_a_start_at_login() {
+        const CORE: u32 = u32::from_be_bytes(*b"aevt");
+        const OPEN: u32 = u32::from_be_bytes(*b"oapp");
+        const LOGIN: u32 = u32::from_be_bytes(*b"lgit");
+        const LINK: u32 = u32::from_be_bytes(*b"GURL");
+        for (event, said) in [
+            (None, LaunchEvent::None),
+            (Some((CORE, OPEN, None)), LaunchEvent::Open),
+            (Some((CORE, OPEN, Some(0))), LaunchEvent::Open),
+            (Some((CORE, OPEN, Some(LOGIN))), LaunchEvent::AtLogin),
+            (Some((LINK, LINK, Some(LOGIN))), LaunchEvent::AtLogin),
+            (Some((CORE, OPEN, Some(1))), LaunchEvent::OtherOpen),
+            (Some((LINK, LINK, None)), LaunchEvent::Other),
+            (Some((CORE, LINK, None)), LaunchEvent::Other),
+        ] {
+            assert_eq!(LaunchEvent::of(event), said, "{event:?}");
+            assert_eq!(said.at_login(), said == LaunchEvent::AtLogin, "{said:?}");
+        }
+        let words: std::collections::HashSet<_> = [
+            LaunchEvent::None,
+            LaunchEvent::Open,
+            LaunchEvent::AtLogin,
+            LaunchEvent::OtherOpen,
+            LaunchEvent::Other,
+        ]
+        .into_iter()
+        .map(LaunchEvent::words)
+        .collect();
+        assert_eq!(words.len(), 5, "each has its own line");
+    }
+
     /// Task 2455: the control channel's name is taken by a server that is not this user's
     /// Beebeeb. Creating our own pipe fails (the name exists), so the launch tries to hand
     /// over, the platform refuses to write to a stranger (`Delivery::Unreachable`), and the
     /// start is refused with words and exit code 1: never a second instance, never "forwarded".
-    #[test]
-    fn a_login_launch_needs_the_event_to_say_so() {
-        assert!(login_launch(Some(true)));
-        assert!(!login_launch(Some(false)));
-        assert!(!login_launch(None));
-    }
-
     #[test]
     fn a_channel_served_by_someone_else_refuses_the_start_with_a_clear_message() {
         for list in [

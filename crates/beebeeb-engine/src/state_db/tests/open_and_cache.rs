@@ -411,3 +411,15 @@ fn a_row_stamp_covers_every_row_at_the_path() {
         "a write to the second row"
     );
 }
+
+/// Every connection asks for the full sync at a checkpoint: on a Mac an ordinary one stops at the drive's own memory.
+#[test]
+fn a_checkpoint_asks_for_the_full_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let asked: i64 = db
+        .hold_lock_for_test()
+        .query_row("PRAGMA checkpoint_fullfsync", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(asked, 1);
+}

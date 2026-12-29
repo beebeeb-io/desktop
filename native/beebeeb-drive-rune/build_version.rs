@@ -94,6 +94,7 @@ mod tests {
     fn version_numbers_cover_three_four_and_suffixed_versions() {
         assert_eq!(version_numbers("0.9.0"), [0, 9, 0, 0]);
         assert_eq!(version_numbers("0.9.0.3"), [0, 9, 0, 3]);
+        assert_eq!(version_numbers("0.9.10"), [0, 9, 10, 0]);
         assert_eq!(version_numbers("1.2.3.4.5"), [1, 2, 3, 4]);
         assert_eq!(version_numbers("0.9.0-alpha.1"), [0, 9, 0, 0]);
     }

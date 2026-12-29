@@ -900,6 +900,8 @@ pub(crate) struct OfficeView {
     edits: u64,
     /// The words last sent for a cell, by request: refused, they go back to the person ([`cell_editor::give_back`]).
     typed: VecDeque<(u64, cell_editor::Refused)>,
+    /// The tools pressed and not answered yet, oldest first: a refusal of one is said.
+    tools: VecDeque<u64>,
     /// Where the snapshots the helper hands over are kept (an editing session of a file; not a new document).
     tap: Option<recovery::Tap>,
     /// The app's session: a snapshot is written by a thread of its own ([`recovery::Tap::keep_soon`]). A test's view writes
@@ -1131,6 +1133,7 @@ impl OfficeView {
             copies: Vec::new(),
             edits: 0,
             typed: VecDeque::new(),
+            tools: VecDeque::new(),
             tap: None,
             drafts_soon: false,
             offer: Cell::new(None),
@@ -1164,11 +1167,19 @@ impl OfficeView {
     }
 
     /// As `set_recovery`, for a session opened on the restored draft (no saved content id holds it).
-    pub(crate) fn set_recovery_restored(&mut self, recovery: recovery::Recovery, file_id: &str, base: i64) {
+    /// `after`: the save the draft was typed after, while its upload is not known to have landed.
+    pub(crate) fn set_recovery_restored(
+        &mut self,
+        recovery: recovery::Recovery,
+        file_id: &str,
+        base: i64,
+        after: Option<String>,
+    ) {
         self.set_recovery(recovery, file_id, base);
         // The offer is answered with this session.
         self.offer.set(Some(false));
         if let Some(tap) = &mut self.tap {
+            tap.based_on(base, after);
             // The flush stamps nothing either: the draft's ids mean nothing against a saved version.
             tap.not_clean();
         }
@@ -1564,9 +1575,16 @@ impl OfficeView {
             }),
             _ => None,
         };
+        let tool = is_a_tool(&op);
         let Some(request) = host.edit(op) else {
             return false;
         };
+        if tool {
+            if self.tools.len() >= TYPED_KEPT {
+                self.tools.pop_front();
+            }
+            self.tools.push_back(request);
+        }
         if let Some((sheet, name)) = renamed {
             self.model.get_mut().rename(request, sheet, name);
         }
@@ -1718,13 +1736,14 @@ impl OfficeView {
         }
     }
 
-    /// What is typed goes on from version `base` ([`recovery::Tap::based_on`]). Typed past the last save: a fresh snapshot
-    /// is asked, so the draft on this PC names that version too.
-    pub(crate) fn went_on_from(&mut self, base: i64) {
+    /// What is typed goes on from version `base`, and from the save `after` while its upload is not known to have landed
+    /// ([`recovery::Tap::based_on`]). Typed past the last save: a fresh snapshot is asked, so the draft on this PC names
+    /// them too.
+    pub(crate) fn went_on_from(&mut self, base: i64, after: Option<String>) {
         let Some(tap) = &mut self.tap else {
             return;
         };
-        if !(tap.based_on(base) && tap.typed_on()) || self.offer_waits() || !self.can_edit() {
+        if !(tap.based_on(base, after) && tap.typed_on()) || self.offer_waits() || !self.can_edit() {
             return;
         }
         if let Some(host) = self.host.get_mut() {
@@ -1809,7 +1828,8 @@ impl OfficeView {
                         bytes,
                     });
                 }
-                // A copy the helper could not answer at all is said; any other refusal waits for who asked it.
+                // A copy the helper could not answer at all is said, and so is a tool it did not do; any other
+                // refusal waits for who asked it.
                 HostEdit::Failed { id, too_large } => match self.copies.iter().position(|copy| *copy == id) {
                     Some(at) => {
                         self.copies.remove(at);
@@ -1819,9 +1839,13 @@ impl OfficeView {
                     }
                     None => {
                         self.model.get_mut().not_renamed(id);
-                        match self.typed.iter().position(|(sent, _)| *sent == id) {
-                            Some(at) => cell_editor::set_refused(self.typed.remove(at).map(|(_, words)| words)),
-                            None => self.failed.push(id),
+                        if let Some(at) = self.tools.iter().position(|tool| *tool == id) {
+                            self.tools.remove(at);
+                            self.edit_out.push_back(EditAnswer::NotDone);
+                        } else if let Some(at) = self.typed.iter().position(|(sent, _)| *sent == id) {
+                            cell_editor::set_refused(self.typed.remove(at).map(|(_, words)| words));
+                        } else {
+                            self.failed.push(id);
                         }
                     }
                 },
@@ -2431,6 +2455,7 @@ impl OfficeView {
         self.saved.clear();
         self.failed.clear();
         self.typed.clear();
+        self.tools.clear();
         cell_editor::set_refused(None);
     }
 
@@ -2804,6 +2829,27 @@ fn wipe_cells(data: &mut CellData) {
         }
         cell.value = None;
     }
+}
+
+/// Whether `op` is a tool the person presses as one step: its refusal is said. Typing, moving and selecting are
+/// refused in ordinary work and say nothing.
+fn is_a_tool(op: &EditOp) -> bool {
+    matches!(
+        op,
+        EditOp::NumberFormat(_)
+            | EditOp::FillColour(_)
+            | EditOp::AutoSum
+            | EditOp::Sort { .. }
+            | EditOp::Filter
+            | EditOp::MakeTable
+            | EditOp::RenameSheet { .. }
+            | EditOp::Table { .. }
+            | EditOp::NewSlide { .. }
+            | EditOp::DuplicateSlide(_)
+            | EditOp::DeleteSlide(_)
+            | EditOp::MoveSlide { .. }
+            | EditOp::SetLayout { .. }
+    )
 }
 
 /// An answer nobody took: its text is overwritten.

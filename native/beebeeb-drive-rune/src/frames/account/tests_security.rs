@@ -613,7 +613,7 @@ fn the_sign_out_confirm_says_what_the_sign_out_does_and_promises_no_other_app() 
 
 /// What a sign-out leaves readable, as both confirms say it.
 const STAYS_READABLE: &str = if cfg!(target_os = "macos") {
-    "Changes that were not sent yet stay on this Mac and can be opened without signing in."
+    "Files in Finder with changes that were not sent yet stay on this Mac and can be opened without signing in. What you saved in Beebeeb itself and was not sent yet is sent when you sign in again."
 } else {
     "Files you downloaded or opened stay on this PC and can be opened without signing in."
 };

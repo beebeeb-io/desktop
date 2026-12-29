@@ -231,3 +231,76 @@ fn a_draft_kept_before_the_save_is_not_offered_again_on_the_reopened_document() 
         "the draft went with the reopen"
     );
 }
+
+/// A draft this PC kept, and a later save of the same document by another program that waits for its upload: that save
+/// holds nothing of the draft. The document opens on the save, and the draft stays and is offered.
+#[test]
+fn a_draft_stays_when_another_program_saved_the_file_later() {
+    use beebeeb_engine::state_db::{AcceptOutcome, FinderAccept, FinderAcceptKind};
+    let mut w = window("reopen-elsewhere");
+    w.sign_in();
+    w.open_in_the_editor();
+    w.helper.answer(HostEdit::Saved {
+        id: 9_999,
+        purpose: Purpose::Snapshot,
+        revision: 1,
+        content: 1,
+        bytes: Zeroizing::new(second_edit()),
+    });
+    w.until("the draft is kept", |w| {
+        viewers::office_over::recovery_pending(&w.rt.state).len() == 1
+    });
+    w.rt.update(|s, _| viewers::close(s));
+    w.settle();
+    assert!(w.rt.state.viewer.ui.is_none(), "closed: {}", w.drawn());
+
+    let staging = tempfile::tempdir().unwrap();
+    let copy = staging.path().join("another-programs-save");
+    std::fs::write(&copy, edited_version()).unwrap();
+    let copy = copy.to_string_lossy().into_owned();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let db = StateDb::open(&w.state_path).unwrap();
+    db.track_staged_payload(&copy, None, false).unwrap();
+    let accepted = db
+        .accept_finder_write(
+            &FinderAccept {
+                retire_parked: None,
+                op_id: "an-invented-write-of-another-program",
+                file_id: DOC,
+                kind: FinderAcceptKind::Modify {
+                    incoming_base: Some("1"),
+                },
+                parent_id: None,
+                target_path: Some(DOC_NAME),
+                metadata_json: "{}",
+                payload_path: &copy,
+                size_bytes: edited_version().len() as i64,
+                modified_at: now,
+                backup_source_key: None,
+                // Later than the draft, by its second.
+                now: now + 5,
+            },
+            &|_, _| Vec::new(),
+        )
+        .unwrap();
+    assert!(matches!(accepted, AcceptOutcome::Queued { .. }));
+    drop(db);
+
+    w.open_in_the_editor();
+    assert_eq!(
+        w.edits.lock().unwrap().last(),
+        Some(&(EditKind::Docx, edited_version().len())),
+        "opened on the other program's save"
+    );
+    w.until("the draft is offered", |w| {
+        w.rt.state
+            .viewer
+            .ui
+            .as_ref()
+            .is_some_and(|ui| ui.office.recovery.is_some())
+    });
+    assert_eq!(viewers::office_over::recovery_pending(&w.rt.state).len(), 1, "still kept");
+}

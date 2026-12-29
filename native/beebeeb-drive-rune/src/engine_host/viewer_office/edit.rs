@@ -12,6 +12,8 @@
 //!   not opened again meanwhile. A failure at any step (the session refused, the helper stopped, the session moved)
 //!   settles as not done and ends the busy state. The engine reads the package again before it stores anything.
 //!   - A file that came in through a file request is never written over: its save is a copy next to it, as Keep both.
+//!   - A document that is not here, or not the account's to change, any more: its save is a new file in Files
+//!     (`save_at_the_top`), and the window goes on in that one.
 //!   - Keep mine: saved from the version the file is at now (`edit_facts` on the worker). Keep both: a copy next to it,
 //!     under this PC's name. Keep theirs: the document is kept as the draft first, then the file is opened again as
 //!     Beebeeb has it (`office_open_theirs`), and the window offers the draft.
@@ -30,12 +32,13 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use beebeeb_engine::app::viewer_edit_api::{EditRefused, SaveEnd};
+use beebeeb_engine::app::viewer_edit_api::{EditRefused, NewCopy, SaveEnd};
 
-use super::super::change::{EARLIER_HELD, EARLIER_NOT_SENT, Stamp, this_pc};
+use super::super::AtTheTop;
+use super::super::change::{EARLIER_HELD, EARLIER_NOT_SENT, Stamp, goes_to, this_pc};
 use super::*;
 use crate::frames::viewers::source::{
-    Conflict, Keep, NOT_SET_ASIDE, SaveOutcome, SavedAt, Settled, StillOpen, UnsentSave,
+    Beside, Conflict, Keep, NOT_SET_ASIDE, SaveOutcome, SavedAt, Settled, StillOpen, UnsentSave,
 };
 
 /// What a save is for.
@@ -146,9 +149,9 @@ impl Work {
 
     /// The document was opened from the staged copy of a save that is waiting for its upload, and the opening `epoch`
     /// carries that save on: its landing is told to the window as the landing of a save made here is
-    /// (`office_discard_when_landed`), and the drafts this PC kept before the save was made go now: the save holds
-    /// what they held, and the editor is on the save, so the banner would offer an older state of the document it
-    /// shows.
+    /// (`office_discard_when_landed`). A save made here holds what the drafts this PC kept before it held, and the editor
+    /// is on the save, so those go now: the banner would offer an older state of the document it shows. A save another
+    /// program made, or one it is not known of, holds nothing of them: they stay, now and at its landing.
     pub(super) fn note_unsent_save<E: ViewerEngine>(
         &self,
         engine: &E,
@@ -157,14 +160,17 @@ impl Work {
         epoch: u64,
         staged: &StagedSave,
     ) {
-        discard_blob_before(engine, session, file_id, staged.saved_at);
+        if staged.own {
+            discard_blob_before(engine, session, file_id, staged.saved_at);
+        }
         if let Ok(mut slot) = self.unconfirmed.lock() {
             *slot = Some(Unconfirmed {
                 file_id: file_id.to_string(),
                 base: staged.base,
                 session,
                 epoch,
-                pressed_at: staged.saved_at,
+                // Nothing is kept before 0, so the landing of another program's save drops no draft.
+                pressed_at: if staged.own { staged.saved_at } else { 0 },
                 last_look: Instant::now(),
             });
         }
@@ -279,6 +285,19 @@ fn hhmm() -> String {
 /// of the document.
 fn placeholder() -> Body {
     Body::OfficeState(StateBody::new(ViewState::Opening, false))
+}
+
+/// What a new file with the document is to the window.
+fn new_file(copy: NewCopy, at: String) -> Settled {
+    Settled::Saved {
+        id: copy.id,
+        name: copy.name,
+        body: placeholder(),
+        // A copy that is not sent has no version.
+        version: u32::from(!copy.only_here),
+        at,
+        only_here: copy.only_here,
+    }
 }
 
 /// What a save came to, as `settle_save` words a text's: the answer and the version the view then holds.
@@ -516,7 +535,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let unlanded = facts.is_some_and(|(session, facts)| {
             facts.version == 0 && (facts.only_here || self.office_made_here(file_id, session))
         });
-        let writable = facts.is_some_and(|(_, facts)| facts.can_write && (facts.version > 0 || unlanded));
+        // An editor that is open is saved also when the account may only look at the file by now: the engine says so, and
+        // the save becomes a new file.
+        let editing = self.office_can_edit(file_id);
+        let writable =
+            facts.is_some_and(|(_, facts)| (facts.can_write || editing) && (facts.version > 0 || unlanded));
         // A draft on this PC is no write to the file.
         let Some(stamp) = self.stamp_of(file_id).filter(|_| writable || how == How::Theirs) else {
             return SaveOutcome::Failed;
@@ -597,6 +620,8 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         }
         let (session, pressed_at, base) = (turn, waiting.pressed_at, waiting.base);
         let Some(facts) = self.engine.edit_facts(session, file_id, epoch) else {
+            drop(slot);
+            self.office_ask_if_here(file_id, session, epoch, base, pressed_at);
             return;
         };
         if self.office.work.after_revision.is_some() {
@@ -642,8 +667,55 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         }
     }
 
+    /// The facts of the file whose save waits were not read: a worker asks what became of that save. It landed, or the file
+    /// is not here any more: that is said once. Neither is known: the look of a second later asks again. The window stays
+    /// where it is and no draft goes for a file that is gone: the draft holds what was typed.
+    fn office_ask_if_here(
+        &mut self,
+        file_id: &str,
+        session: SessionGeneration,
+        epoch: u64,
+        base: i64,
+        pressed_at: i64,
+    ) {
+        let (unconfirmed, id) = (self.office.work.unconfirmed.clone(), file_id.to_string());
+        self.look(file_id, "viewer-not-here", move |engine| {
+            // The save that was asked about is still the one that waits: it is over now. A newer one has its own answer.
+            let over = || {
+                let Ok(mut slot) = unconfirmed.lock() else {
+                    return false;
+                };
+                let same = slot.as_ref().is_some_and(|waiting| {
+                    waiting.file_id == id
+                        && waiting.session == session
+                        && waiting.epoch == epoch
+                        && waiting.base == base
+                        && waiting.pressed_at == pressed_at
+                });
+                if same {
+                    *slot = None;
+                }
+                same
+            };
+            if let Some(version) = engine.save_landed(session, &id, epoch).filter(|version| *version > base) {
+                if !over() {
+                    return None;
+                }
+                discard_blob_before(engine, session, &id, pressed_at);
+                return Some(Settled::Landed {
+                    version: u32::try_from(version).unwrap_or(0),
+                });
+            }
+            let gone = engine.not_here(session, &id)?;
+            over().then_some(Settled::NotHere {
+                copy: gone.copy.is_some(),
+            })
+        });
+    }
+
     /// A save of the open document was stored from `version`, or landed as it: what is typed goes on from there, and
-    /// the draft with it. A restored draft's own version counts until then and no longer.
+    /// the draft with it, which names that save while its upload has not landed. A restored draft's own version counts
+    /// until then and no longer.
     fn office_goes_on_from(&mut self, file_id: &str, version: i64) {
         let Some(shown) = self.office.shown.as_mut().filter(|shown| shown.file_id == file_id) else {
             return;
@@ -651,8 +723,9 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         shown.restored_base = None;
         shown.base = shown.base.max(version);
         let base = shown.base;
+        let after = self.engine.unlanded_save(shown.session, file_id, shown.epoch);
         if let Some(view) = shown.view.as_mut() {
-            view.went_on_from(base);
+            view.went_on_from(base, after);
         }
     }
 
@@ -765,8 +838,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let serialize_ms = pressed.elapsed().as_millis() as u64;
         let unconfirmed = self.office.work.unconfirmed.clone();
         let shared = self.engine.clone();
-        self.changes.beside.store(false, Ordering::SeqCst);
-        let beside = self.changes.beside.clone();
+        let beside = self.changes.beside_of_a_new_save();
         let (session, epoch, name, id) = (stamp.session, stamp.epoch, stamp.name.clone(), file_id.clone());
         let started = self.spawn(&file_id, stamp, move |engine| {
             // Nothing is written over a received file: its save is a new file next to it.
@@ -785,6 +857,21 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 }
                 settle(saved, id, name)
             };
+            // The document is not here, or not the account's to change, any more: a new file in Files, which the window
+            // goes to.
+            let in_files = || {
+                let at = hhmm();
+                let made = match engine.save_at_the_top(session, &name, AtTheTop::Office(&bytes), &this_pc(), &at) {
+                    Ok(copy) => new_file(copy, at),
+                    Err(_) => Settled::Failed,
+                };
+                goes_to(engine, session, &made, Beside::NotYours, &beside);
+                (made, None)
+            };
+            let save = |from: i64| match engine.save_office(session, &id, &bytes, from, epoch) {
+                Err(EditRefused::Gone | EditRefused::ReadOnly) => in_files(),
+                saved => settle(saved, &id, &name),
+            };
             // The version this save is made from: what its landing is told apart by ([`Unconfirmed::base`]).
             let mut from = base;
             let end = match how {
@@ -796,23 +883,25 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                         // Not sent by this version: there is no landing to wait for, and the save is stored with it.
                         Some(now) if now.only_here => {
                             from = now.version;
-                            settle(engine.save_office(session, &id, &bytes, from, epoch), &id, &name)
+                            save(from)
                         }
                         Some(now) if now.version > 0 => {
                             from = base.max(1);
-                            settle(engine.save_office(session, &id, &bytes, from, epoch), &id, &name)
+                            save(from)
                         }
                         Some(_) => (Settled::Refused(NEW_NOT_SENT.to_string()), None),
+                        None if engine.not_here(session, &id).is_some() => in_files(),
                         None => (Settled::Failed, None),
                     }
                 }
-                How::Save => settle(engine.save_office(session, &id, &bytes, base, epoch), &id, &name),
+                How::Save => save(base),
                 // Mine becomes the newest version: saved from the version the file is at now.
                 How::Mine => match engine.edit_facts(session, &id, epoch) {
                     Some(now) => {
                         from = now.version;
-                        settle(engine.save_office(session, &id, &bytes, from, epoch), &id, &name)
+                        save(from)
                     }
+                    None if engine.not_here(session, &id).is_some() => in_files(),
                     None => (Settled::Failed, None),
                 },
                 // Never here: it went to the draft above.
@@ -823,34 +912,24 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     let at = hhmm();
                     match engine.save_office_copy(session, &id, &bytes, &this_pc(), &at, epoch) {
                         Ok(copy) => {
-                            if received {
-                                // Answered once the window can open the new file.
-                                if !copy.only_here {
-                                    wait_until_landed(engine, session, &copy.id, SAVE_LAND_WAIT);
-                                }
-                                beside.store(true, Ordering::SeqCst);
+                            let elsewhere = copy.elsewhere;
+                            let made = new_file(copy, at);
+                            // Answered once the window can open the new file.
+                            if elsewhere {
+                                goes_to(engine, session, &made, Beside::NotYours, &beside);
+                            } else if received {
+                                goes_to(engine, session, &made, Beside::Received, &beside);
                             }
-                            (
-                                Settled::Saved {
-                                    id: copy.id,
-                                    name: copy.name,
-                                    body: placeholder(),
-                                    // A copy that is not sent has no version.
-                                    version: u32::from(!copy.only_here),
-                                    at,
-                                    only_here: copy.only_here,
-                                },
-                                None,
-                            )
+                            (made, None)
                         }
+                        Err(EditRefused::Gone) => in_files(),
                         Err(_) => (Settled::Failed, None),
                     }
                 }
             };
-            match end.0 {
-                // A copy is another file: this one's blob goes when the window moves to the copy (it may have been
-                // typed in since).
-                Settled::Saved { .. } if how == How::Both => {}
+            match &end.0 {
+                // Another file: this one's blob goes when the window moves to that one (it may have been typed in since).
+                Settled::Saved { id: made, .. } if *made != id => {}
                 // The server confirmed it: a recovery blob kept before the press is not needed any more. One kept after it
                 // holds what was typed since.
                 Settled::Saved { .. } => {
@@ -1079,6 +1158,18 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             return Some(self.office_fill(file_id, settled));
         }
         let settled = self.take_settled(file_id)?;
+        // What became of the save that waited, asked by a look: no answer of a save that is on its way now, whose revision
+        // stays with it.
+        if matches!(settled, Settled::NotHere { .. } | Settled::Landed { .. }) {
+            forget_unsent(&mut self.office.shown, file_id);
+            // Nothing but the window holds those words: a fresh draft does too.
+            if matches!(settled, Settled::NotHere { copy: false })
+                && let Some(view) = self.office_view_mut(file_id)
+            {
+                view.save_undone();
+            }
+            return Some(settled);
+        }
         // A save that landed (or is stored here to be sent) says first which revision it holds: what was typed after
         // the bytes were taken stays unsaved in the window.
         let landed = matches!(

@@ -156,6 +156,16 @@ impl Drop for IpcFixture {
     }
 }
 
+/// A connection that was answered once: whether the account's list is in was asked, so its next request goes straight to
+/// its own work.
+async fn connect_and_ask_once(fx: &IpcFixture) -> UnixStream {
+    let mut client = fx.connect().await;
+    client.write_all(b"\"GetSyncSummary\"\n").await.unwrap();
+    let answer = parse(&read_line(&mut client).await);
+    assert!(answer.get("SyncSummary").is_some(), "{answer}");
+    client
+}
+
 /// Read one `\n`-terminated reply line, one byte at a time so nothing past the
 /// delimiter is consumed. Panics (test failure) if no delimiter arrives within
 /// the deadline — which is exactly how the pre-fix daemon, that wrote replies
@@ -443,6 +453,17 @@ fn fp_item(file_id: &str, path: &str, kind: ItemKind) -> FileEntry {
 
 fn list_changes_request(since_anchor: Option<&str>) -> Vec<u8> {
     let mut body = serde_json::json!({});
+    if let Some(anchor) = since_anchor {
+        body["since_anchor"] = serde_json::json!(anchor);
+    }
+    let mut line = serde_json::to_vec(&serde_json::json!({ "ListChanges": body })).unwrap();
+    line.push(b'\n');
+    line
+}
+
+/// The same question for the working set, the one Finder follows the account by.
+fn working_set_request(since_anchor: Option<&str>) -> Vec<u8> {
+    let mut body = serde_json::json!({ "working_set": true });
     if let Some(anchor) = since_anchor {
         body["since_anchor"] = serde_json::json!(anchor);
     }

@@ -313,6 +313,7 @@ fn each_kind_goes_along_and_a_click_opens_its_place() {
             Kind::MovedOwnerOnly,
             Route::section(Section::Shared),
         ),
+        (|| Notice::NowInFiles, Kind::NowInFiles, Route::section(Section::Files)),
     ];
     with_switches(|c| c.notify_allow = true, || {
         for (notice, kind, place) in &cases {

@@ -16,6 +16,7 @@ use rune::{Env, Runtime};
 
 use super::*;
 use crate::State;
+use crate::frames::global::start_off::WORDS as START_OFF;
 use crate::frames::settings::drive::BoardDrive;
 use crate::frames::settings::drive::Control;
 use crate::shell::platform::fake::FakePlatform;
@@ -119,6 +120,8 @@ struct Fake {
     /// What an export answers, and what the window handed it to put in the file.
     bundle_answer: Mutex<Result<SavedBundle, BundleRefused>>,
     bundle_hosts: Mutex<Vec<HostFacts>>,
+    /// The settings file's mark that nothing is to be said about open at login.
+    start_told: AtomicBool,
 }
 
 impl Fake {
@@ -166,6 +169,7 @@ impl Fake {
             speed_asked: Mutex::new(Vec::new()),
             bundle_answer: Mutex::new(Err(BundleRefused::NoQueue)),
             bundle_hosts: Mutex::new(Vec::new()),
+            start_told: AtomicBool::new(true),
         })
     }
 
@@ -228,6 +232,12 @@ impl DriveEngine for Fake {
     }
     fn syncing(&self) -> bool {
         self.syncing.load(Ordering::SeqCst)
+    }
+    fn start_off_told(&self) -> bool {
+        self.start_told.load(Ordering::SeqCst)
+    }
+    fn tell_start_off(&self) {
+        self.start_told.store(true, Ordering::SeqCst);
     }
     fn set_kept(&self, file_id: &str, kept: bool) -> Result<(), String> {
         self.kept_calls.lock().unwrap().push((file_id.to_string(), kept));
@@ -1368,4 +1378,99 @@ fn figures_that_got_no_answer_are_asked_again_once() {
     settle(&mut source);
     assert_eq!(source.usage, Some((1, 2)));
     assert!(!source.usage_unreached && !source.trash_unreached, "a refusal is an answer");
+}
+
+/// A person who was not told yet, and the source once it asked.
+fn untold(platform: &Arc<FakePlatform>) -> (Arc<Fake>, EngineDriveSettings<Fake>) {
+    let fake = Fake::new();
+    fake.start_told.store(false, Ordering::SeqCst);
+    let mut source = EngineDriveSettings::new(fake.clone(), platform.clone());
+    settle(&mut source);
+    (fake, source)
+}
+
+#[test]
+fn beebeeb_says_once_that_it_does_not_open_at_login() {
+    let platform = Arc::new(FakePlatform::default());
+    let (fake, mut source) = untold(&platform);
+    assert_eq!(source.start_note(), Some(START_OFF));
+    assert!(source.start_note_unseen());
+    assert!(!fake.start_told.load(Ordering::SeqCst), "not before it was on screen");
+
+    source.start_note_shown();
+    source.start_note_shown();
+    settle(&mut source);
+    assert!(fake.start_told.load(Ordering::SeqCst));
+    assert_eq!(source.start_note(), Some(START_OFF), "it stands for the rest of this run");
+    assert!(!source.start_note_unseen());
+
+    let mut next = EngineDriveSettings::new(fake, platform.clone());
+    settle(&mut next);
+    assert_eq!(next.start_note(), None);
+    assert!(platform.autostart_writes().is_empty());
+}
+
+#[test]
+fn nothing_is_said_where_it_opens_or_was_told() {
+    let platform = Arc::new(FakePlatform::default());
+    platform.set_autostart(true).unwrap();
+    let (_, source) = untold(&platform);
+    assert_eq!(source.start_note(), None, "it opens at login");
+
+    let mut source = EngineDriveSettings::new(Fake::new(), Arc::new(FakePlatform::default()));
+    settle(&mut source);
+    assert_eq!(source.start_note(), None, "it was told");
+}
+
+#[test]
+fn turn_on_turns_it_on_and_the_line_goes() {
+    let platform = Arc::new(FakePlatform::default());
+    let (fake, mut source) = untold(&platform);
+    assert!(platform.autostart_writes().is_empty(), "never without the press");
+    source.turn_start_on();
+    assert_eq!(source.start_note(), None, "at the press");
+    settle(&mut source);
+    assert_eq!(platform.autostart_writes(), [true]);
+    assert_eq!(source.start_note(), None);
+    assert!(fake.start_told.load(Ordering::SeqCst));
+    assert!(source.sync().open_at_login);
+}
+
+#[test]
+fn a_turn_on_that_did_not_work_says_so_in_the_line() {
+    let platform = Arc::new(FakePlatform::default());
+    let (_, mut source) = untold(&platform);
+    platform.autostart_fails.store(true, Ordering::SeqCst);
+    source.turn_start_on();
+    settle(&mut source);
+    assert_eq!(source.start_note(), Some(OPEN_AT_LOGIN_FAILED));
+    assert_eq!(source.take_toast(), None, "the line says it");
+    assert!(!source.sync().open_at_login);
+
+    platform.autostart_fails.store(false, Ordering::SeqCst);
+    source.turn_start_on();
+    settle(&mut source);
+    assert_eq!(source.start_note(), None);
+    assert!(source.sync().open_at_login);
+}
+
+#[test]
+fn off_in_settings_is_an_answer() {
+    let platform = Arc::new(FakePlatform::default());
+    let (fake, mut source) = untold(&platform);
+    source.set_open_at_login(false);
+    settle(&mut source);
+    assert!(fake.start_told.load(Ordering::SeqCst));
+    assert_eq!(source.start_note(), None);
+}
+
+#[test]
+fn over_a_lock_the_line_is_hidden_and_comes_back() {
+    let (fake, mut source) = untold(&Arc::default());
+    fake.gate(GateState::Locked);
+    source.pump(0.0);
+    assert_eq!(source.start_note(), None);
+    fake.gate(GateState::Ready);
+    settle(&mut source);
+    assert_eq!(source.start_note(), Some(START_OFF));
 }

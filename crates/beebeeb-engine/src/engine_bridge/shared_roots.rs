@@ -960,7 +960,7 @@ impl EngineBridge {
     /// `back` counts the items that came back ([`Self::is_out_of_the_trash`]), also when the refresh stops halfway.
     /// Returns the items the list names, when every folder of it was read to its end, and whether one of them is still to be
     /// asked about.
-    async fn refresh_shared_folder_children(
+    pub(super) async fn refresh_shared_folder_children(
         &self,
         root: &SharedRootMapping,
         root_path: String,
@@ -1000,6 +1000,12 @@ impl EngineBridge {
                 };
                 named.insert(child_id.clone());
                 let is_folder = item_kind_from_metadata(&child) == ItemKind::Folder;
+                // The list names a new file of this device from the start of its upload. Until it landed it stays a new
+                // item here, so that it goes home when the share ends (`state_db/new_items_home.rs`); its landing marks it
+                // as an item of the share.
+                if !is_folder && child["is_uploading"].as_bool() == Some(true) && self.db.create_is_queued(&child_id)? {
+                    continue;
+                }
                 let encrypted = key_map.get(&child_id);
                 let from_share = encrypted.and_then(|encrypted| {
                     self.shared_folder_child_key(
@@ -1314,6 +1320,8 @@ impl EngineBridge {
         let on_disk = folders.items();
         // Whether each share has its row, and one with a folder here the rows of what is in it, unless its keys do not open.
         let mut every_share = true;
+        // Whether each share was read to its end: only then is a file of a share without a row here not in it.
+        let mut all_read = true;
 
         for root in &roots {
             // The folders could not be read: a share that has a name here keeps it, and another one waits for the next
@@ -1323,6 +1331,7 @@ impl EngineBridge {
                 keeps_its_name = self.db.get_file(&root.file_id)?.as_ref().and_then(kept_shared_leaf);
                 if keeps_its_name.is_none() {
                     every_share = false;
+                    all_read = false;
                     continue;
                 }
             }
@@ -1359,6 +1368,7 @@ impl EngineBridge {
                         folder_material = Some((folder_key, folder_keys_response));
                     }
                     Err(e) => {
+                        all_read = false;
                         tracing::warn!(
                             invite_id = %root.invite_id,
                             error = %e,
@@ -1531,8 +1541,9 @@ impl EngineBridge {
                         }
                     }
                     // Asked again by the next refresh. Each file has its row, so a walk can say whose its entry is.
-                    Ok(false) => {}
+                    Ok(false) => all_read = false,
                     Err(e) => {
+                        all_read = false;
                         every_share &= !folders.can_have(&root.file_id);
                         tracing::warn!(
                             invite_id = %root.invite_id,
@@ -1563,7 +1574,7 @@ impl EngineBridge {
             let mut only_staged = self.db.edits_of_ended_shares_to_look_at(&active_shared_root_ids)?;
             only_staged.retain(|(file_id, path)| change_is_not_in_the_folder(&self.db, file_id, path));
             let only_staged: Vec<String> = only_staged.into_iter().map(|(file_id, _)| file_id).collect();
-            let ended = self.db.purge_ended_shares(&active_shared_root_ids, &only_staged, now)?;
+            let ended = self.take_home_and_purge(&active_shared_root_ids, &only_staged, now)?;
             if ended.kept_changes > 0 {
                 tracing::info!(
                     changes = ended.kept_changes,
@@ -1599,6 +1610,10 @@ impl EngineBridge {
             }
         }
 
+        // One that is being stopped can be of a session that ended.
+        if all_read && !self.is_stopping() {
+            share_home::note_shares_read();
+        }
         Ok(SharedRootRefreshOutcome {
             active_shared_root_ids,
             removed_shared_file_ids,

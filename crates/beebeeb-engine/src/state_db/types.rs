@@ -486,6 +486,8 @@ pub enum LocalActivityKind {
     /// Task 1640: a file deleted elsewhere held changes this device had not sent; they were kept
     /// as a copy beside it (`file_name` is the copy's).
     KeptLocalCopy,
+    /// 0.9.10: a change or a new item of a share that ended is in the account's own files now.
+    TakenHome,
 }
 
 impl LocalActivityKind {
@@ -494,6 +496,7 @@ impl LocalActivityKind {
             LocalActivityKind::MovedToTrash => "moved_to_trash",
             LocalActivityKind::Restored => "restored",
             LocalActivityKind::KeptLocalCopy => "kept_local_copy",
+            LocalActivityKind::TakenHome => "taken_home",
         }
     }
 
@@ -501,6 +504,7 @@ impl LocalActivityKind {
         match s {
             "restored" => LocalActivityKind::Restored,
             "kept_local_copy" => LocalActivityKind::KeptLocalCopy,
+            "taken_home" => LocalActivityKind::TakenHome,
             _ => LocalActivityKind::MovedToTrash,
         }
     }
@@ -1004,7 +1008,7 @@ pub struct FinderAccept<'a> {
     pub now: i64,
     /// Task 2190 ("Keep both", review-169 #3): a create that takes a parked write's place. In the
     /// same transaction, the parked op is checked (decidable, its file still at the version shown)
-    /// and retired ([`retire_parked_conn`]); if it is not decidable, nothing is written (`Moved`).
+    /// and retired with the earlier ones it names ([`retire_with_its_chain_conn`]); if it is not decidable, nothing is written (`Moved`).
     pub retire_parked: Option<RetireParked<'a>>,
 }
 
@@ -1013,6 +1017,8 @@ pub struct FinderAccept<'a> {
 pub struct RetireParked<'a> {
     pub op_id: &'a str,
     pub shown_version: i64,
+    /// The row of its file goes right after this: what the sync folder has of the change needs no copy.
+    pub row_goes: bool,
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -1114,10 +1120,10 @@ pub struct LandingInput<'a> {
     /// The SHA-256 of that payload's plaintext, for a sync-folder upload (no write id): what this
     /// device now agrees with the server on (task 1640). `None` leaves the file's baseline unknown.
     pub completed_payload_hash: Option<&'a str>,
-    /// Task 2523 (F2): the bytes that landed are the copy in the file's place (a sync-folder upload, or a macOS File
-    /// Provider write: the system's copy). `false`: a save uploaded from a staged copy that never touched the place
-    /// (the in-app viewer on Windows and Linux): the place's copy keeps its own agreed version and content, so it
-    /// reads as behind the version that landed.
+    /// The bytes that landed are the copy in the file's place: a sync-folder upload, or a macOS File
+    /// Provider write that the system handed over. `false`: a save uploaded from a staged copy that never touched the
+    /// place (the app's own, on every system): the place's copy keeps its own agreed version and content, so it reads
+    /// as behind the version that landed.
     pub place_written: bool,
     /// Windows: a create's finalization journal row, written in the landing's own transaction
     /// so the op is never gone without it. `None` everywhere else.

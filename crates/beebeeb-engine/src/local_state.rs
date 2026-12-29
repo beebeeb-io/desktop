@@ -66,10 +66,35 @@ pub fn is_corrupt_state_db_error(error: &(dyn std::error::Error + 'static)) -> b
     crate::engine_bridge::error_category(error) == "database_corrupt"
 }
 
+/// The file next to `state.db` that says a run met a page it could not read: the next start reads the whole database once.
+pub const DAMAGE_NOTE_FILENAME: &str = "state.db.read-whole";
+
+/// `error` came out of `db`. When it says the database is damaged, the next start reads it whole and puts it aside if
+/// it is ([`move_corrupt_state_db_aside`]). Any other error: nothing.
+pub fn note_damage(db: &crate::state_db::StateDb, error: &(dyn std::error::Error + 'static)) {
+    if !is_corrupt_state_db_error(error) {
+        return;
+    }
+    let Some(note) = db
+        .file_path()
+        .and_then(|path| path.parent().map(|dir| dir.join(DAMAGE_NOTE_FILENAME)))
+    else {
+        return;
+    };
+    if note.exists() {
+        return;
+    }
+    // A note that cannot be written is tried again at the next read that meets the page.
+    if std::fs::write(note, b"").is_ok() {
+        tracing::warn!("the local list has a page that cannot be read; the next start reads it whole");
+    }
+}
+
 /// Opens `state.db` in `state_dir`. A corrupt one is moved aside (never deleted: the person may still want it
 /// looked at) and reported as [`StateDbCheck::MovedAside`]. Any other failure to open (busy, read-only, a
 /// permission error) is an `Err` and the file stays where it is: it fails closed, it never starts over on a
 /// database that may be healthy. When the one moved aside goes: `app::moved_aside_settle`.
+/// After a run that met a damaged page it reads the whole database first.
 pub fn move_corrupt_state_db_aside(state_dir: &std::path::Path) -> Result<StateDbCheck, String> {
     let path = crate::state_paths::state_db_path_from_state_dir(state_dir);
     crate::moved_aside::put_back_sides(state_dir);
@@ -79,9 +104,19 @@ pub fn move_corrupt_state_db_aside(state_dir: &std::path::Path) -> Result<StateD
         Ok(meta) if !meta.is_file() => return Err("state.db is not a file".to_string()),
         Ok(_) => {}
     }
-    let opened = crate::state_db::StateDb::open(&path).and_then(|db| db.has_account_data().map(|_| ()));
+    let note = state_dir.join(DAMAGE_NOTE_FILENAME);
+    let opened = crate::state_db::StateDb::open(&path).and_then(|db| {
+        db.has_account_data()?;
+        // Every start reads this before the first tick, and refuses without it: no tick would come to note the page.
+        db.owner()?;
+        if note.is_file() { db.read_every_page() } else { Ok(()) }
+    });
     let error = match opened {
-        Ok(()) => return Ok(StateDbCheck::Sound),
+        Ok(()) => {
+            // One that stays only costs the next start another whole read.
+            let _ = std::fs::remove_file(&note);
+            return Ok(StateDbCheck::Sound);
+        }
         Err(error) => error,
     };
     if !is_corrupt_state_db_error(&error) {
@@ -92,6 +127,7 @@ pub fn move_corrupt_state_db_aside(state_dir: &std::path::Path) -> Result<StateD
     // asks the engine to check the files on disk against the server's content once the first pull is in
     // (`EngineBridge::check_after_rebuild`). A marker that cannot be written leaves them held, as before: never lost.
     crate::moved_aside::move_state_db(state_dir, &aside)?;
+    let _ = std::fs::remove_file(&note);
     tracing::warn!("state.db was corrupt; moved aside, the next sign-in starts fresh");
     Ok(StateDbCheck::MovedAside(aside))
 }

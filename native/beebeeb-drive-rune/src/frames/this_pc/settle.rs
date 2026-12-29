@@ -36,10 +36,10 @@ pub const DOWNLOAD_TITLE: &str = "Download again?";
 pub fn keep_line(exit: Exit) -> Option<&'static str> {
     Some(match exit {
         Exit::KeepBoth => {
-            concat!("Keep both saves ", beebeeb_engine::device_word!(), "'s version next to the original, with ", beebeeb_engine::device_word!(), "'s name and the time added.")
+            concat!("Keep both saves ", beebeeb_engine::device_word!(), "'s version as a new file next to the original, or in Files when you can't add to that folder any more.")
         }
         Exit::KeepOther => {
-            concat!("Keeping the other one keeps the version in Beebeeb and puts ", beebeeb_engine::device_word!(), "'s version in Changes not sent, in Beebeeb's app data.")
+            concat!("Keeping the other one keeps the version in Beebeeb and puts ", beebeeb_engine::device_word!(), "'s version in a folder outside Beebeeb. Settings, Sync and ", beebeeb_engine::file_manager!(), ", shows it.")
         }
         Exit::KeepThisPcs => concat!("Keeping ", beebeeb_engine::device_word!(), "'s sends it as the newest version; the other stays in the file's history."),
         Exit::UploadAsNew => {

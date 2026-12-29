@@ -58,8 +58,10 @@ use staged::StagedUse;
 
 /// mac-252: the bytes `open_file_in_memory` downloaded, kept in memory only (never written anywhere) so the next open of
 /// the same version is served from here while Finder's copy stays dataless. At most [`OPENED_KEEP_FILES`] files and
-/// [`OPENED_KEEP_BYTES`] in all, oldest out first; wiped when the session ends ([`wipe_opened_copies`]).
+/// [`OPENED_KEEP_BYTES`] per account, oldest out first; wiped when the session ends ([`wipe_opened_copies`]).
 struct OpenedKept {
+    /// The account it was opened in: a session's number alone says nothing about another account's.
+    of: std::sync::Weak<AccountRuntime>,
     session: SessionGeneration,
     file_id: String,
     version: i64,
@@ -70,30 +72,62 @@ static OPENED_KEPT: std::sync::Mutex<Vec<OpenedKept>> = std::sync::Mutex::new(Ve
 const OPENED_KEEP_FILES: usize = 4;
 const OPENED_KEEP_BYTES: usize = 64 * 1024 * 1024;
 
-fn keep_opened_copy(session: SessionGeneration, file_id: &str, version: i64, bytes: &[u8]) {
+fn keep_opened_copy(
+    acct: &Arc<AccountRuntime>,
+    session: SessionGeneration,
+    file_id: &str,
+    version: i64,
+    bytes: &[u8],
+) {
     if version <= 0 || bytes.len() > OPENED_KEEP_BYTES {
         return;
     }
     let Ok(mut held) = OPENED_KEPT.lock() else { return };
-    held.retain(|k| !(k.file_id == file_id && k.session == session));
-    held.push(OpenedKept { session, file_id: file_id.to_string(), version, bytes: Zeroizing::new(bytes.to_vec()) });
-    // Oldest out first (dropping wipes the bytes).
-    while held.len() > OPENED_KEEP_FILES || held.iter().map(|k| k.bytes.len()).sum::<usize>() > OPENED_KEEP_BYTES {
-        held.remove(0);
+    let of = Arc::downgrade(acct);
+    // What an account that is gone left goes too.
+    held.retain(|k| {
+        k.of.strong_count() > 0 && !(k.of.ptr_eq(&of) && k.file_id == file_id && k.session == session)
+    });
+    held.push(OpenedKept {
+        of: of.clone(),
+        session,
+        file_id: file_id.to_string(),
+        version,
+        bytes: Zeroizing::new(bytes.to_vec()),
+    });
+    // This account's oldest out first (dropping wipes the bytes).
+    loop {
+        let (files, size) = held
+            .iter()
+            .filter(|k| k.of.ptr_eq(&of))
+            .fold((0usize, 0usize), |(files, size), k| (files + 1, size + k.bytes.len()));
+        if files <= OPENED_KEEP_FILES && size <= OPENED_KEEP_BYTES {
+            break;
+        }
+        let Some(oldest) = held.iter().position(|k| k.of.ptr_eq(&of)) else { break };
+        held.remove(oldest);
     }
 }
 
-fn opened_copy(session: SessionGeneration, file_id: &str, version: i64) -> Option<Zeroizing<Vec<u8>>> {
+fn opened_copy(
+    acct: &Arc<AccountRuntime>,
+    session: SessionGeneration,
+    file_id: &str,
+    version: i64,
+) -> Option<Zeroizing<Vec<u8>>> {
+    let of = Arc::downgrade(acct);
     let held = OPENED_KEPT.lock().ok()?;
     held.iter()
-        .find(|k| k.session == session && k.file_id == file_id && k.version == version)
+        .find(|k| k.of.ptr_eq(&of) && k.session == session && k.file_id == file_id && k.version == version)
         .map(|k| k.bytes.clone())
 }
 
-/// The session ended (lock, sign-out, account switch): every kept open is wiped.
-pub(super) fn wipe_opened_copies() {
+/// The session of `acct` ended (lock, sign-out, account switch): every open kept for it is wiped.
+pub(super) fn wipe_opened_copies(acct: &Arc<AccountRuntime>) {
+    let of = Arc::downgrade(acct);
     if let Ok(mut held) = OPENED_KEPT.lock() {
-        held.clear();
+        // Only what belongs to another account that is still there stays.
+        held.retain(|k| k.of.strong_count() > 0 && !k.of.ptr_eq(&of));
     }
 }
 
@@ -312,6 +346,9 @@ pub struct StagedSave {
     /// is that opening's own ([`super::viewer_edit_api::EditFacts::own`]). `false`: read for no opening, or the save
     /// is held back (parked), and a save after it is refused until it is settled.
     pub continued: bool,
+    /// The save was made in this app's own editor. `false`: another program made it, or it is not known (a save an
+    /// earlier version of the app queued, a new file's own upload).
+    pub own: bool,
 }
 
 /// What reading the copy on this computer came to.
@@ -690,7 +727,7 @@ impl<C: CredentialStores> Engine<C> {
                 .and_then(Result::ok)
                 .flatten()
                 .map(|contract| contract.current_version)
-            && let Some(bytes) = opened_copy(turn, file_id, version)
+            && let Some(bytes) = opened_copy(&self.acct, turn, file_id, version)
             && bytes.len() as u64 <= max_bytes
             && u64::try_from(entry.size_bytes).ok() == Some(bytes.len() as u64)
         {
@@ -1171,7 +1208,7 @@ impl<C: CredentialStores> Engine<C> {
         self.prove_local_copy(file_id, version_before, max_bytes, cancel, &bytes);
         // mac-252: only where Finder's copy is the local one (a Mac); elsewhere the copy on disk answers.
         if crate::file_provider_port::local_copies_are_finders() {
-            keep_opened_copy(session, file_id, version_before, &bytes);
+            keep_opened_copy(&self.acct, session, file_id, version_before, &bytes);
             // Mac-269: Finder keeps the file downloaded too, for the next open after a relaunch.
             crate::file_provider_port::request_finder_download(file_id);
         }
@@ -1183,32 +1220,56 @@ impl<C: CredentialStores> Engine<C> {
 mod opened_kept_tests {
     use super::*;
 
-    // One test: the store is process-wide, so parallel tests would wipe each other's entries.
+    fn account(id: &str) -> Arc<AccountRuntime> {
+        Arc::new(AccountRuntime::new(crate::account::AccountId(id.into())))
+    }
+
     #[test]
     fn serves_same_version_and_session_only_bounded_and_wiped() {
-        wipe_opened_copies();
+        let acct = account("opened-kept");
         let s = SessionGeneration::for_test(7);
-        keep_opened_copy(s, "f1", 3, b"abc");
-        assert_eq!(opened_copy(s, "f1", 3).as_deref().map(|v| v.as_slice()), Some(&b"abc"[..]));
+        keep_opened_copy(&acct, s, "f1", 3, b"abc");
+        assert_eq!(opened_copy(&acct, s, "f1", 3).as_deref().map(|v| v.as_slice()), Some(&b"abc"[..]));
         // The row moved on / another file: not served.
-        assert!(opened_copy(s, "f1", 4).is_none());
-        assert!(opened_copy(s, "f2", 3).is_none());
+        assert!(opened_copy(&acct, s, "f1", 4).is_none());
+        assert!(opened_copy(&acct, s, "f2", 3).is_none());
         // Another session generation: not served.
         let other = SessionGeneration::for_test(8);
-        assert!(opened_copy(other, "f1", 3).is_none());
+        assert!(opened_copy(&acct, other, "f1", 3).is_none());
         // No version known: nothing kept.
-        keep_opened_copy(s, "f9", 0, b"x");
-        assert!(opened_copy(s, "f9", 0).is_none());
+        keep_opened_copy(&acct, s, "f9", 0, b"x");
+        assert!(opened_copy(&acct, s, "f9", 0).is_none());
         // At most four files, oldest out first.
         for i in 0..6 {
-            keep_opened_copy(s, &format!("g{i}"), 1, b"z");
+            keep_opened_copy(&acct, s, &format!("g{i}"), 1, b"z");
         }
-        assert!(opened_copy(s, "g0", 1).is_none() && opened_copy(s, "g1", 1).is_none());
-        assert!(opened_copy(s, "g2", 1).is_some() && opened_copy(s, "g5", 1).is_some());
-        // The session end wipes it all.
-        wipe_opened_copies();
-        assert!(OPENED_KEPT.lock().unwrap().is_empty());
-        assert!(opened_copy(s, "g5", 1).is_none());
+        assert!(opened_copy(&acct, s, "g0", 1).is_none() && opened_copy(&acct, s, "g1", 1).is_none());
+        assert!(opened_copy(&acct, s, "g2", 1).is_some() && opened_copy(&acct, s, "g5", 1).is_some());
+        // The session end wipes all of this account's.
+        wipe_opened_copies(&acct);
+        assert!(opened_copy(&acct, s, "g5", 1).is_none());
+    }
+
+    /// Two accounts with the same session number, file and version: each finds, bounds and wipes only its own.
+    #[test]
+    fn a_copy_belongs_to_its_account() {
+        let first = account("opened-kept-first");
+        let second = account("opened-kept-second");
+        let s = SessionGeneration::for_test(7);
+        keep_opened_copy(&first, s, "f1", 3, b"first");
+        keep_opened_copy(&second, s, "f1", 3, b"second");
+        assert_eq!(opened_copy(&first, s, "f1", 3).as_deref().map(|v| v.as_slice()), Some(&b"first"[..]));
+        assert_eq!(opened_copy(&second, s, "f1", 3).as_deref().map(|v| v.as_slice()), Some(&b"second"[..]));
+        // The end of the first's session.
+        wipe_opened_copies(&first);
+        assert!(opened_copy(&first, s, "f1", 3).is_none());
+        assert_eq!(opened_copy(&second, s, "f1", 3).as_deref().map(|v| v.as_slice()), Some(&b"second"[..]));
+        // More files of the first than one account keeps.
+        for i in 0..5 {
+            keep_opened_copy(&first, s, &format!("g{i}"), 1, b"z");
+        }
+        assert!(opened_copy(&first, s, "g0", 1).is_none());
+        assert_eq!(opened_copy(&second, s, "f1", 3).as_deref().map(|v| v.as_slice()), Some(&b"second"[..]));
     }
 }
 

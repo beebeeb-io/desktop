@@ -114,13 +114,13 @@ on Beebeeb is as it was."
 (`settle.rs`), drawn from the kit as the Files two-versions card (DW-0429) and the Remove-all ask are:
 - Choose: "Two versions", the file's name, one line per answer offered, then the answers the row lists in the order
   Keep both (default) · Keep the other · Keep this PC's, and Cancel. Keep the other's line says where this PC's version
-  goes: "Changes not sent, in Beebeeb's app data".
+  goes: "a folder outside Beebeeb. Settings, Sync and File Explorer, shows it."
 - Remove: "Remove this change?" · "This PC no longer has its bytes. The file on Beebeeb stays as it is." · Remove from
   the list · Cancel (no default answer: a stray Enter removes nothing).
 - Choose on a file that is not sent (0.9.4): "Upload as a new file?", the file's name, one line of what happens, then
   Upload as a new file (default) and Cancel.
 - Cancel, Esc and a press outside change nothing. The question closes when its problem leaves the list or the section
-  closes. What an answer did is said in the window's toast ("This PC's version is in Changes not sent, in Beebeeb's app
-  data.", "This change moved since you saw it. Nothing was changed.", …).
+  closes. What an answer did is said in the window's toast ("This PC's version is kept. Settings, Sync and File
+  Explorer, shows the folder.", "This change moved since you saw it. Nothing was changed.", …).
 The board has no frame for either card; the integrator's compare.sh covers DW-0428 and DW-1301, whose scenes hold no
 parked row and draw as before.

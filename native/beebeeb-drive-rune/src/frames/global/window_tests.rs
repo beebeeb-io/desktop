@@ -311,6 +311,10 @@ fn every_sentence_fits_the_smallest_window() {
     // The longest figures the sentences can carry beside the board's samples.
     let mut many = board::sync_problem();
     many.sync_problems = 1_000_000;
+    let start_off = super::GlobalStatus {
+        start_off: Some(super::start_off::WORDS),
+        ..super::GlobalStatus::default()
+    };
     for status in [
         board::offline(),
         board::sync_problem(),
@@ -319,6 +323,7 @@ fn every_sentence_fits_the_smallest_window() {
         board::signed_out(),
         board::backup_problem(),
         many,
+        start_off,
     ] {
         let mut state = init();
         state.global = Ui::new(Box::new(GlobalFixture::of(status.clone())));

@@ -28,6 +28,7 @@ Modules 1–40, sorted by path.
 | `link.rs` | Copy link, and what a link that was asked for answers. | — |
 | `link_tests.rs` | Copy link and the Share dialog's link over a source that answers later (as the engine's does): nothing is said and nothing is copied at the | — |
 | `list.rs` | The list of the Files frames (`.mk-listwrap`): the design system's headers and row, with what these frames add: several selected rows, Ctrl | — |
+| `list_pictures_tests.rs` | Tests of the files' own pictures in the list and in the details panel: which rows ask for one, what a row shows until it is here, and what t | — |
 | `local.rs` | What this PC holds of the selection: Keep on this PC, Remove from this PC, Free up space. | — |
 | `local_tests.rs` | A source that answers later (as the engine's does), and what the window draws and says of its answers: per item, from what the engine report | — |
 | `long_list.rs` | Long content and thumbnails in the Files list (DW-0420b, DW-0421): a folder of 212 items, names longer than a row, the letters that jump to | NAME_MAX, shortened |
@@ -45,4 +46,3 @@ Modules 1–40, sorted by path.
 | `outcomes.rs` | What a source says of each item of an action it answered later: one entry per item asked. | — |
 | `pins.rs` | Pinned folders in the Files window: "Pin to sidebar" / "Unpin from sidebar" in the file menu and the Details pane, and a pinned folder opene | MAX_PINS |
 | `pins_tests.rs` | Pinned folders: Pin to sidebar / Unpin from sidebar in the file menu, the sidebar's Pinned list, the limit. | — |
-| `preview.rs` | Preview in the window (DW-0408), and what it says of a file it cannot show (DW-0408b). | — |

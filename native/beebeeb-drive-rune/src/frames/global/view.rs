@@ -21,6 +21,7 @@ fn banner_el(kind: BannerKind, status: &source::GlobalStatus, t: &Theme) -> El {
         BannerKind::Offline => (Tone::Neutral, &global_icons::OFFLINE),
         BannerKind::NotShared => (Tone::Neutral, &icons::SHARED),
         BannerKind::Update => (Tone::Neutral, &crate::frames::tray::icons::DOWNLOAD),
+        BannerKind::StartOff => (Tone::Neutral, &crate::theme::icons_settings::POWER),
     };
     // The update's button and cross follow where it stands.
     let update = status.update.as_ref().filter(|_| kind == BannerKind::Update);

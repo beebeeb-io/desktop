@@ -57,7 +57,7 @@ fn recovery(store: &Arc<Store>) -> Recovery {
 }
 
 fn editor(store: &Arc<Store>) -> TextDraft {
-    TextDraft::new(recovery(store), Some("someone".into()), FILE, "saved", "saved", 3, false)
+    TextDraft::new(recovery(store), Some("someone".into()), FILE, "saved", "saved", 3, None, false)
 }
 
 #[test]
@@ -111,10 +111,12 @@ fn a_save_under_newer_typing_moves_the_draft_to_the_new_version() {
     let draft = editor(&store);
     draft.note("sent and more", true);
     assert!(draft.shared.seal());
-    draft.saved("sent", 4);
+    draft.saved("sent", 4, Some("w".into()));
     assert!(!draft.safe(), "the draft still names the earlier version");
     assert!(draft.shared.seal());
     assert_eq!(store.text(), Some((4, "sent and more".into())));
+    let kept = recovery(&store).text(FILE).ok().flatten().expect("offered");
+    assert_eq!(kept.after.as_deref(), Some("w"), "typed after that save");
 }
 
 #[test]
@@ -127,7 +129,7 @@ fn a_restored_draft_keeps_its_version_and_goes_with_an_undo_to_the_saved_text() 
     let kept = recovery(&store).text(FILE).ok().flatten().expect("offered");
     assert_eq!((kept.text.as_str(), kept.base), ("typed", 3));
     // The file is at another version now.
-    let draft = TextDraft::new(recovery(&store), None, FILE, "newer", &kept.text, kept.base, true);
+    let draft = TextDraft::new(recovery(&store), None, FILE, "newer", &kept.text, kept.base, None, true);
     assert!(draft.safe(), "it is on this PC already");
     draft.note("typed, more", true);
     assert!(draft.shared.seal());

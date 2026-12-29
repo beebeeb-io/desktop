@@ -277,6 +277,64 @@ impl Pc {
     }
 }
 
+/// While the store does not let the session token go, a waiting account keeps everything; afterwards it signs out.
+#[test]
+fn account_switch_a_refused_sign_out_of_a_waiting_account_changes_nothing() {
+    let pc = Pc::new();
+    pc.first_sign_in(A, &A_KEY);
+    pc.engine.add_another_account().unwrap();
+    pc.first_sign_in(B, &B_KEY);
+    let items = pc.engine.stores.len();
+    pc.engine.stores.refuse_token_deletes(true);
+
+    assert_eq!(pc.engine.sign_out_parked_account(A), Err(SwitchRefused::Store));
+    assert_eq!(pc.engine.stores.len(), items);
+    assert_eq!(pc.listed(), vec![(B.to_string(), true), (A.to_string(), false)], "A still waits");
+    assert_eq!(pc.kept_key(A), Some(A_KEY.to_vec()), "with its key");
+    assert!(!pc.note().exists());
+
+    pc.engine.stores.refuse_token_deletes(false);
+    assert_eq!(pc.engine.sign_out_parked_account(A), Ok(()));
+    assert_eq!(pc.kept_key(A), None);
+}
+
+/// The token went, the key stayed and no note could be written: the answer says it is unfinished, and the same press
+/// finishes it later.
+#[test]
+fn account_switch_a_sign_out_that_stopped_part_way_says_so() {
+    let pc = Pc::new();
+    pc.first_sign_in(A, &A_KEY);
+    pc.engine.add_another_account().unwrap();
+    pc.first_sign_in(B, &B_KEY);
+    // The note is written here first, then renamed: a folder in its place refuses it.
+    let in_the_way = pc.engine.config.state_dir.join("accounts-to-forget.new");
+    std::fs::create_dir_all(&in_the_way).unwrap();
+    pc.engine.stores.refuse_key_deletes(true);
+
+    assert_eq!(pc.engine.sign_out_parked_account(A), Err(SwitchRefused::StoreHalfway));
+    assert_eq!(pc.engine.switch_account(A), Err(SwitchRefused::NotOnThisPc), "its token is gone");
+    assert_eq!(pc.kept_key(A), Some(A_KEY.to_vec()));
+
+    std::fs::remove_dir(&in_the_way).unwrap();
+    pc.engine.stores.refuse_key_deletes(false);
+    assert_eq!(pc.engine.sign_out_parked_account(A), Ok(()));
+    assert_eq!(pc.kept_key(A), None);
+}
+
+#[test]
+fn only_a_refusal_that_touched_nothing_says_so() {
+    for why in [
+        SwitchRefused::NotOnThisPc,
+        SwitchRefused::UnsavedEdits,
+        SwitchRefused::EngineStillRunning,
+        SwitchRefused::CurrentUnknown,
+        SwitchRefused::Store,
+        SwitchRefused::StoreHalfway,
+    ] {
+        assert_eq!(why.words().contains("Nothing was changed"), why == SwitchRefused::Store, "{}", why.kind());
+    }
+}
+
 /// The next start removes the key the store kept; the account in use is untouched.
 #[test]
 fn account_switch_the_next_start_removes_what_the_store_kept() {

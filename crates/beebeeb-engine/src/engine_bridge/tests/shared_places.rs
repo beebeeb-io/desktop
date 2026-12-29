@@ -980,37 +980,205 @@ async fn a_file_of_an_ended_share_with_a_change_stays_on_the_pc() {
     drop(pc.server.finish());
 }
 
-/// A share ends while a change of a file in it, made in the app, waits: its bytes are in the staged copy only. It rests
-/// with a way out that keeps them, also after the next refresh and the next start.
+impl Pc {
+    /// A share with the files `ids`, `1.txt` and so on.
+    fn share_with(&self, ids: &[&str]) {
+        self.folder(FIRST, BUDGET, None, FIRST);
+        for (n, id) in ids.iter().enumerate() {
+            self.file(id, &format!("{BUDGET}/{}.txt", n + 1), FIRST, FIRST, FileStatus::Local);
+        }
+    }
+
+    /// The staged copy of the change `op_id`, with `words` in it.
+    fn staged(&self, op_id: &str, words: &str) -> PathBuf {
+        let copy = self.temp.path().join(format!("staged-{op_id}"));
+        std::fs::write(&copy, words).unwrap();
+        let path = copy.to_string_lossy().into_owned();
+        self.bridge.db.track_staged_payload(&path, Some("viewer-edit"), false).unwrap();
+        self.queue(op_id, &format!("file-of-{op_id}"));
+        let set = format!("UPDATE operation_queue SET payload_path = '{path}' WHERE op_id = '{op_id}'");
+        self.bridge.db.test_execute(&set).unwrap();
+        copy
+    }
+
+    /// An edit of `file_id` made in the sync folder.
+    fn edit(&self, op_id: &str, file_id: &str, words: &str) -> PathBuf {
+        let copy = self.staged(op_id, words);
+        let set = format!("UPDATE operation_queue SET file_id = '{file_id}' WHERE op_id = '{op_id}'");
+        self.bridge.db.test_execute(&set).unwrap();
+        copy
+    }
+
+    /// A save of `file_id` made in the app; its write id is `w-` and `op_id`. `after`: the write id it was made on.
+    fn save(&self, op_id: &str, file_id: &str, words: &str, after: Option<&str>) -> PathBuf {
+        let copy = self.edit(op_id, file_id, words);
+        let after = after.map_or("NULL".to_string(), |write_id| format!("'{write_id}'"));
+        let set = format!(
+            "UPDATE operation_queue SET write_id = 'w-{op_id}', write_origin = 'minted', base_version = 1,
+                                        after_write_id = {after} WHERE op_id = '{op_id}'"
+        );
+        self.bridge.db.test_execute(&set).unwrap();
+        copy
+    }
+
+    /// The own files that wait to be sent, by name, each with the words in its staged copy.
+    fn own_files(&self) -> BTreeMap<String, String> {
+        let mut own = BTreeMap::new();
+        for row in self.bridge.db.list_files().unwrap() {
+            let contract = self.bridge.db.get_file_contract_state(&row.file_id).unwrap().unwrap();
+            if contract.namespace != Namespace::MyFiles {
+                continue;
+            }
+            assert_eq!(contract.parent_id, None);
+            for op in self.bridge.db.list_operations_for_file(&row.file_id).unwrap() {
+                let words = std::fs::read_to_string(op.payload_path.unwrap()).unwrap();
+                assert!(own.insert(row.path.clone(), words).is_none(), "one create for each");
+            }
+        }
+        own
+    }
+
+    fn is_gone(&self, op_id: &str) -> bool {
+        self.bridge.db.get_operation(op_id).unwrap().is_none()
+    }
+}
+
+fn words_of(own: &BTreeMap<String, String>) -> Vec<&str> {
+    let mut words: Vec<&str> = own.values().map(String::as_str).collect();
+    words.sort_unstable();
+    words
+}
+
+/// A share ends while a change of a file in it, made in the app, waits: its bytes are in the staged copy only. They become
+/// an own file at the top, and nothing of the share stays.
 #[tokio::test]
-async fn a_change_made_in_the_app_outlives_the_end_of_its_share() {
+async fn a_change_made_in_the_app_goes_to_the_own_files_when_its_share_ends() {
     let pc = Pc::new();
-    pc.folder(FIRST, BUDGET, None, FIRST);
-    pc.file("file-1", &format!("{BUDGET}/1.txt"), FIRST, FIRST, FileStatus::Local);
-    pc.file("file-2", &format!("{BUDGET}/2.txt"), FIRST, FIRST, FileStatus::Local);
-    let copy = pc.temp.path().join("staged");
-    std::fs::write(&copy, b"my words").unwrap();
-    let staged = copy.to_string_lossy().into_owned();
-    pc.bridge.db.track_staged_payload(&staged, Some("viewer-edit"), false).unwrap();
-    pc.queue("save", "file-1");
-    let save = "UPDATE operation_queue SET write_id = 'w-save', write_origin = 'minted', base_version = 1";
-    pc.bridge.db.test_execute(&format!("{save}, payload_path = '{staged}'")).unwrap();
+    pc.share_with(&["home-1", "home-2"]);
+    let copy = pc.save("home-save", "home-1", "my words", None);
+    // "Available offline" and a download come after the save.
+    for kind in ["pin_tree", "hydrate_file"] {
+        let later = format!("INSERT INTO operation_queue (op_id, kind, file_id) VALUES ('{kind}', '{kind}', 'home-1')");
+        pc.bridge.db.test_execute(&later).unwrap();
+    }
 
     pc.shared(&[]);
-    // Each round "Available offline" and a download come after the save: also once it rests.
-    for round in 0..2 {
-        for kind in ["pin_tree", "hydrate_file"] {
-            let later = format!("INSERT INTO operation_queue (op_id, kind, file_id) VALUES ('{kind}-{round}', '{kind}', 'file-1')");
-            pc.bridge.db.test_execute(&later).unwrap();
-        }
+    // The second refresh changes nothing.
+    let mut first = None;
+    for _ in 0..2 {
         pc.refresh().await;
-        assert!(pc.bridge.db.get_file("file-1").unwrap().is_some(), "the changed file keeps its row");
-        assert!(pc.bridge.db.get_file("file-2").unwrap().is_none(), "the other one goes");
-        let exits = pc.bridge.db.park_exits("save").unwrap();
-        assert!(exits.contains(&crate::state_db::ParkExit::KeepOther), "{exits:?}");
+        assert!(pc.bridge.db.get_file("home-1").unwrap().is_none());
+        assert!(pc.bridge.db.get_file("home-2").unwrap().is_none());
+        assert_eq!(pc.own_files(), BTreeMap::from([("1.txt".to_string(), "my words".to_string())]));
+        assert!(pc.is_gone("home-save") && !copy.exists());
+        let new_id = crate::engine_bridge::went_home("home-1").expect("the file it became");
+        assert_eq!(pc.path(&new_id), "1.txt");
+        assert_eq!(beebeeb_core::item_id::item_class(&new_id).unwrap(), beebeeb_core::item_id::ItemClass::Owner);
+        assert_eq!(first.get_or_insert_with(|| new_id.clone()), &new_id);
     }
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_change_of_an_ended_share_gets_the_name_of_a_copy_when_its_own_is_taken() {
+    let pc = Pc::new();
+    pc.share_with(&["taken-1"]);
+    let own = FileEntry {
+        file_id: "taken-own".into(),
+        path: "1.txt".into(),
+        status: FileStatus::Local,
+        size_bytes: 5,
+        modified_at: 1,
+        content_hash: None,
+        remote_updated_at: 1,
+        parent_id: None,
+        item_kind: ItemKind::File,
+    };
+    pc.bridge.db.upsert_file(&own).unwrap();
+    pc.save("taken-save", "taken-1", "my words", None);
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    let files = pc.own_files();
+    assert_eq!(words_of(&files), ["my words"]);
+    let name = files.keys().next().unwrap();
+    assert!(name.starts_with("1 (") && name.ends_with(").txt"), "{name}");
+    assert_eq!(pc.path("taken-own"), "1.txt");
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn two_saves_of_an_ended_share_are_one_file_only_when_the_second_names_the_first() {
+    for named in [true, false] {
+        let pc = Pc::new();
+        let (file, one, two) = (format!("two-{named}"), format!("one-{named}"), format!("second-{named}"));
+        pc.share_with(&[&file]);
+        let first = pc.save(&one, &file, "first words", None);
+        let after = format!("w-{one}");
+        let second = pc.save(&two, &file, "second words", named.then_some(after.as_str()));
+
+        pc.shared(&[]);
+        pc.refresh().await;
+        let files = pc.own_files();
+        let want: &[&str] = if named { &["second words"] } else { &["first words", "second words"] };
+        assert_eq!(words_of(&files), want);
+        assert_eq!(files["1.txt"], "second words", "the newest has the name");
+        assert!(pc.is_gone(&one) && pc.is_gone(&two));
+        assert!(!first.exists() && !second.exists());
+        assert!(pc.bridge.db.get_file(&file).unwrap().is_none());
+        let went = crate::engine_bridge::went_home(&file).unwrap();
+        assert_eq!(pc.path(&went), "1.txt", "the file is the newest one's");
+        drop(pc.server.finish());
+    }
+}
+
+/// A save made in the app and a later edit in the sync folder know nothing of each other: both are kept.
+#[tokio::test]
+async fn a_save_and_a_later_edit_in_the_folder_become_a_file_each() {
+    let pc = Pc::new();
+    pc.share_with(&["both-1"]);
+    pc.save("both-save", "both-1", "from the app", None);
+    pc.edit("both-edit", "both-1", "from the folder");
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!(words_of(&pc.own_files()), ["from the app", "from the folder"]);
+    assert!(pc.is_gone("both-save") && pc.is_gone("both-edit"));
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_change_of_an_ended_share_with_a_damaged_copy_rests_with_its_ways_out() {
+    let pc = Pc::new();
+    pc.share_with(&["damaged-1"]);
+    let copy = pc.save("damaged-save", "damaged-1", "my words", None);
+    pc.bridge.db.set_staged_payload_hash(&copy.to_string_lossy(), &sha256_hex(b"other words")).unwrap();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert!(pc.own_files().is_empty());
+    assert!(pc.bridge.db.get_file("damaged-1").unwrap().is_some());
+    assert_eq!(
+        pc.bridge.db.park_exits("damaged-save").unwrap(),
+        [crate::state_db::ParkExit::KeepBoth, crate::state_db::ParkExit::KeepOther]
+    );
     assert!(pc.bridge.db.engine_start_repair().unwrap().released_payloads.is_empty());
     assert_eq!(std::fs::read(&copy).unwrap(), b"my words");
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_change_of_an_ended_share_that_is_being_sent_is_left_alone() {
+    let pc = Pc::new();
+    pc.share_with(&["sent-1"]);
+    let copy = pc.save("sent-save", "sent-1", "my words", None);
+    pc.bridge.db.test_execute("UPDATE operation_queue SET claim_id = 'claimed'").unwrap();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert!(pc.own_files().is_empty());
+    assert!(pc.bridge.db.get_file("sent-1").unwrap().is_some());
+    assert!(!pc.is_gone("sent-save") && copy.exists());
     drop(pc.server.finish());
 }
 
@@ -1032,4 +1200,346 @@ async fn a_copy_of_an_ended_share_outside_the_folder_goes() {
     assert!(pc.bridge.db.get_file("file-1").unwrap().is_none());
     assert!(!copy.exists());
     drop(pc.server.finish());
+}
+
+impl Pc {
+    /// A new item at `path`, not sent yet, with its create in the queue; a file with `words` in its staged copy. Its id.
+    fn new_item(&self, op_id: &str, path: &str, parent: &str, words: Option<&str>) -> String {
+        let master = beebeeb_core::kdf::MasterKey::from_bytes([111u8; 32]);
+        let id = beebeeb_core::item_id::NewItemId::foreign(&master).unwrap().as_str().to_string();
+        let kind = if words.is_some() { ItemKind::File } else { ItemKind::Folder };
+        let entry = FileEntry {
+            file_id: id.clone(),
+            path: path.into(),
+            status: if words.is_some() { FileStatus::Uploading } else { FileStatus::Local },
+            size_bytes: words.map_or(0, |words| words.len() as i64),
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 0,
+            parent_id: None,
+            item_kind: kind.clone(),
+        };
+        let change = |contract: &mut FileContractState| {
+            contract.namespace = Namespace::MyFiles;
+            contract.parent_id = Some(parent.into());
+            contract.permission_bits = PERMISSION_READ | PERMISSION_WRITE;
+            contract.item_kind = kind;
+            contract.current_version = 0;
+        };
+        self.bridge.db.upsert_file_with_contract(&entry, change).unwrap();
+        let payload_path = words.map(|words| {
+            let copy = self.temp.path().join(format!("staged-{op_id}"));
+            std::fs::write(&copy, words).unwrap();
+            let copy = copy.to_string_lossy().into_owned();
+            self.bridge.db.track_staged_payload(&copy, Some("viewer-edit"), false).unwrap();
+            copy
+        });
+        let metadata = serde_json::json!({
+            "operation": if words.is_some() { "create_file" } else { "create_folder" },
+            "name_encrypted": "x",
+            "shared_root_id": FIRST,
+            "share_id": format!("invite-{FIRST}"),
+            "permission_bits": 3,
+        });
+        let op = PendingOperation {
+            op_id: op_id.into(),
+            kind: if words.is_some() { OperationKind::UploadVersion } else { OperationKind::CreateFolder },
+            file_id: Some(id.clone()),
+            parent_id: Some(parent.into()),
+            target_path: Some(path.into()),
+            metadata_json: Some(metadata.to_string()),
+            payload_path,
+            base_version: None,
+            base_object_version_id: None,
+            attempts: 3,
+            max_attempts: 8,
+            next_retry_at: i64::MAX,
+            last_error: Some("permission_denied".into()),
+            backup_source_key: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        self.bridge.db.enqueue_operation(&op).unwrap();
+        id
+    }
+
+    fn parent(&self, id: &str) -> Option<String> {
+        self.bridge.db.get_file_contract_state(id).unwrap().unwrap().parent_id
+    }
+
+    /// The create `op_id` goes to `parent`, names no share and is due.
+    fn is_an_own_create(&self, op_id: &str, parent: Option<&str>) -> PendingOperation {
+        let op = self.bridge.db.get_operation(op_id).unwrap().expect("its create is in the queue");
+        assert_eq!(op.parent_id.as_deref(), parent, "{op_id}");
+        assert_eq!((op.attempts, op.last_error.as_deref()), (0, None), "{op_id}");
+        assert!(op.next_retry_at <= now_secs(), "{op_id}");
+        let metadata: serde_json::Value = serde_json::from_str(op.metadata_json.as_deref().unwrap()).unwrap();
+        for field in ["shared_root_id", "share_id", "permission_bits"] {
+            assert!(metadata.get(field).is_none(), "{op_id}: {field}");
+        }
+        op
+    }
+}
+
+/// A share ends while a file made in it waits: the file is an own one at the top, and nothing of the share stays.
+#[tokio::test]
+async fn a_new_file_in_an_ended_share_goes_to_the_own_files() {
+    let pc = Pc::new();
+    pc.share_with(&["old-file"]);
+    let new = pc.new_item("make", &format!("{BUDGET}/new.txt"), FIRST, Some("my words"));
+
+    pc.shared(&[]);
+    // The second refresh changes nothing.
+    for _ in 0..2 {
+        pc.refresh().await;
+        assert_eq!((pc.path(&new).as_str(), pc.parent(&new)), ("new.txt", None));
+        let op = pc.is_an_own_create("make", None);
+        assert_eq!(op.target_path.as_deref(), Some("new.txt"));
+        let metadata: serde_json::Value = serde_json::from_str(op.metadata_json.as_deref().unwrap()).unwrap();
+        assert_ne!(metadata["name_encrypted"], "x", "its name is sealed again");
+        assert_eq!(std::fs::read(op.payload_path.unwrap()).unwrap(), b"my words");
+        let contract = pc.bridge.db.get_file_contract_state(&new).unwrap().unwrap();
+        assert_eq!(contract.permission_bits, PERMISSION_READ | PERMISSION_WRITE | PERMISSION_OWNER);
+        assert!(pc.bridge.db.get_file(FIRST).unwrap().is_none());
+        assert!(pc.bridge.db.get_file("old-file").unwrap().is_none());
+    }
+    drop(pc.server.finish());
+}
+
+/// The list names a new file from the start of its upload. One that was cut off is still a new item here: it goes too.
+#[tokio::test]
+async fn a_new_file_whose_upload_was_cut_off_goes_to_the_own_files() {
+    let pc = Pc::new();
+    pc.share_with(&[]);
+    let new = pc.new_item("make", &format!("{BUDGET}/new.txt"), FIRST, Some("my words"));
+    let half = serde_json::json!({ "id": new, "is_folder": false, "is_uploading": true, "size_bytes": 8 });
+    pc.server.state.lock().unwrap().in_the_share = Some(vec![half]);
+    let invite = serde_json::json!({ "status": "approved", "id": "invite", "file_id": FIRST, "is_folder_share": true, "can_write": true });
+    let root = shared_roots_from_invite_response(&serde_json::json!({ "invites": [invite] })).remove(0);
+    let keys = serde_json::json!({ "keys": [] });
+    let looked = pc.bridge.refresh_shared_folder_children(&root, BUDGET.into(), &[1; 32], &keys, 1, &mut 0).await.unwrap();
+    assert!(looked.unwrap().0.contains(&new), "the list names it");
+    let contract = pc.bridge.db.get_file_contract_state(&new).unwrap().unwrap();
+    assert_eq!(contract.namespace, Namespace::MyFiles, "not an item of the share before it landed");
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!((pc.path(&new).as_str(), pc.parent(&new)), ("new.txt", None));
+    let op = pc.is_an_own_create("make", None);
+    assert_eq!(std::fs::read(op.payload_path.unwrap()).unwrap(), b"my words");
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_new_folder_in_an_ended_share_goes_with_what_is_in_it() {
+    let pc = Pc::new();
+    pc.share_with(&[]);
+    let plans = pc.new_item("plans", &format!("{BUDGET}/Plans"), FIRST, None);
+    let inner = pc.new_item("inner", &format!("{BUDGET}/Plans/Inner"), &plans, None);
+    let file = pc.new_item("file", &format!("{BUDGET}/Plans/Inner/a.txt"), &inner, Some("my words"));
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!((pc.path(&plans).as_str(), pc.parent(&plans)), ("Plans", None));
+    assert_eq!((pc.path(&inner).as_str(), pc.parent(&inner)), ("Plans/Inner", Some(plans.clone())));
+    assert_eq!((pc.path(&file).as_str(), pc.parent(&file)), ("Plans/Inner/a.txt", Some(inner.clone())));
+    pc.is_an_own_create("plans", None);
+    pc.is_an_own_create("inner", Some(&plans));
+    pc.is_an_own_create("file", Some(&inner));
+    assert!(pc.bridge.db.get_file(FIRST).unwrap().is_none());
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_new_document_in_an_ended_share_goes_with_its_save() {
+    let pc = Pc::new();
+    pc.share_with(&[]);
+    let new = pc.new_item("make", &format!("{BUDGET}/new.txt"), FIRST, Some("as made"));
+    let saved = pc.save("new-save", &new, "my words", None);
+    let set = format!("UPDATE operation_queue SET parent_id = '{FIRST}' WHERE op_id = 'new-save'");
+    pc.bridge.db.test_execute(&set).unwrap();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!(pc.path(&new), "new.txt");
+    pc.is_an_own_create("make", None);
+    let save = pc.bridge.db.get_operation("new-save").unwrap().expect("the save is in the queue");
+    assert_eq!((save.file_id.as_deref(), save.parent_id), (Some(new.as_str()), None));
+    assert_eq!(std::fs::read(&saved).unwrap(), b"my words");
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn many_new_files_of_an_ended_share_go_into_one_new_folder() {
+    for many in [12, 10] {
+        let pc = Pc::new();
+        pc.share_with(&[]);
+        let new: Vec<String> = (0..many)
+            .map(|n| pc.new_item(&format!("make-{n}"), &format!("{BUDGET}/{n}.jpg"), FIRST, Some("a photo")))
+            .collect();
+
+        pc.shared(&[]);
+        pc.refresh().await;
+        let rows = pc.bridge.db.list_files().unwrap();
+        let folders: Vec<_> = rows.iter().filter(|row| row.item_kind == ItemKind::Folder).collect();
+        if many == 10 {
+            assert!(folders.is_empty());
+        } else {
+            assert_eq!(folders.len(), 1);
+            assert_eq!((folders[0].path.as_str(), pc.parent(&folders[0].file_id)), ("Budget", None));
+        }
+        let parent = folders.first().map(|folder| folder.file_id.clone());
+        for (n, id) in new.iter().enumerate() {
+            let path = if parent.is_some() { format!("Budget/{n}.jpg") } else { format!("{n}.jpg") };
+            assert_eq!((pc.path(id), pc.parent(id)), (path, parent.clone()));
+            pc.is_an_own_create(&format!("make-{n}"), parent.as_deref());
+        }
+        drop(pc.server.finish());
+    }
+}
+
+#[tokio::test]
+async fn a_new_file_of_an_ended_share_gets_the_name_of_a_copy_when_its_own_is_taken() {
+    let pc = Pc::new();
+    pc.share_with(&[]);
+    let own = FileEntry {
+        file_id: "own-new".into(),
+        path: "New.txt".into(),
+        status: FileStatus::Local,
+        size_bytes: 5,
+        modified_at: 1,
+        content_hash: None,
+        remote_updated_at: 1,
+        parent_id: None,
+        item_kind: ItemKind::File,
+    };
+    pc.bridge.db.upsert_file(&own).unwrap();
+    let new = pc.new_item("make", &format!("{BUDGET}/new.txt"), FIRST, Some("my words"));
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    let name = pc.path(&new);
+    assert!(name.starts_with("new (") && name.ends_with(").txt"), "{name}");
+    assert_eq!(pc.is_an_own_create("make", None).target_path, Some(name));
+    assert_eq!(pc.path("own-new"), "New.txt");
+    drop(pc.server.finish());
+}
+
+#[tokio::test]
+async fn a_new_item_of_an_ended_share_that_is_being_sent_stays() {
+    let pc = Pc::new();
+    pc.share_with(&[]);
+    let plans = pc.new_item("plans", &format!("{BUDGET}/Plans"), FIRST, None);
+    let file = pc.new_item("file", &format!("{BUDGET}/Plans/a.txt"), &plans, Some("my words"));
+    pc.bridge.db.test_execute("UPDATE operation_queue SET claim_id = 'claimed' WHERE op_id = 'file'").unwrap();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!((pc.path(&plans), pc.parent(&plans).as_deref()), (format!("{BUDGET}/Plans"), Some(FIRST)));
+    assert_eq!(pc.path(&file), format!("{BUDGET}/Plans/a.txt"));
+    assert_eq!(pc.path(FIRST), BUDGET);
+
+    // Not any more: the next refresh takes both.
+    pc.bridge.db.test_execute("UPDATE operation_queue SET claim_id = NULL").unwrap();
+    pc.refresh().await;
+    assert_eq!((pc.path(&plans).as_str(), pc.path(&file).as_str()), ("Plans", "Plans/a.txt"));
+    assert!(pc.bridge.db.get_file(FIRST).unwrap().is_none());
+    drop(pc.server.finish());
+}
+
+impl Pc {
+    /// The lines of Sync history for what went to the own files, the newest first: id, name and place.
+    fn told_in_the_history(&self) -> Vec<(String, String, Option<String>)> {
+        let events = self.bridge.db.list_recent_local_activity(50).unwrap();
+        events
+            .into_iter()
+            .filter(|event| event.event_type == LocalActivityKind::TakenHome)
+            .map(|event| (event.file_id.unwrap(), event.file_name, event.rel_path))
+            .collect()
+    }
+}
+
+/// A save of an ended share is told once, and Sync history has one line with the new file.
+#[tokio::test]
+async fn a_save_that_went_to_the_own_files_is_told_once_and_in_the_history() {
+    let pc = Pc::new();
+    pc.share_with(&["told-1"]);
+    pc.save("told-save", "told-1", "my words", None);
+    crate::engine_bridge::take_home_untold();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert!(crate::engine_bridge::take_home_untold());
+    assert!(!crate::engine_bridge::take_home_untold());
+    let new_id = crate::engine_bridge::went_home("told-1").expect("the file it became");
+    let line = (new_id, "1.txt".to_string(), Some("1.txt".to_string()));
+    assert_eq!(pc.told_in_the_history(), std::slice::from_ref(&line));
+
+    pc.refresh().await;
+    assert!(!crate::engine_bridge::take_home_untold(), "nothing went now");
+    assert_eq!(pc.told_in_the_history(), [line]);
+    drop(pc.server.finish());
+}
+
+/// Many new files of one folder went into one new folder: one line, the folder's.
+#[tokio::test]
+async fn new_files_that_went_into_one_folder_are_one_line_in_the_history() {
+    let pc = Pc::new();
+    pc.share_with(&[]);
+    let mut new = String::new();
+    for n in 0..11 {
+        new = pc.new_item(&format!("many-{n}"), &format!("{BUDGET}/new {n}.txt"), FIRST, Some("my words"));
+    }
+    crate::engine_bridge::take_home_untold();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert!(crate::engine_bridge::take_home_untold());
+    let folder = pc.parent(&new).expect("the new folder");
+    assert_eq!(pc.told_in_the_history(), [(folder, "Budget".to_string(), Some("Budget".to_string()))]);
+    drop(pc.server.finish());
+}
+
+/// No share ended, and then one ended with nothing in it that waited: nobody is told anything.
+#[tokio::test]
+async fn a_refresh_that_took_nothing_to_the_own_files_tells_nothing() {
+    let pc = Pc::new();
+    pc.share_with(&["quiet-1"]);
+    crate::engine_bridge::take_home_untold();
+
+    for shares in [&[FIRST][..], &[]] {
+        pc.shared(shares);
+        pc.refresh().await;
+        assert!(!crate::engine_bridge::take_home_untold());
+        assert!(pc.told_in_the_history().is_empty());
+    }
+    drop(pc.server.finish());
+}
+
+/// The newest save has no bytes here any more: the one before it goes to the account's own files.
+#[tokio::test]
+async fn an_older_save_goes_home_when_the_copy_of_the_newest_is_gone() {
+    let pc = Pc::new();
+    pc.share_with(&["older-1"]);
+    pc.save("older-first", "older-1", "whole words", None);
+    let gone = pc.save("older-second", "older-1", "lost words", Some("w-older-first"));
+    std::fs::remove_file(gone).unwrap();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!(pc.own_files().into_values().collect::<Vec<_>>(), ["whole words"]);
+}
+
+/// A folder that is shared on its own and lies in a folder whose share ended: what is in it is still shared.
+#[tokio::test]
+async fn what_is_in_a_folder_shared_on_its_own_has_not_ended() {
+    let pc = Pc::new();
+    pc.folder("outer", "Shared with me/Outer", None, "outer");
+    pc.folder("inner", "Shared with me/Inner", None, "inner");
+    pc.file("in-inner", "Shared with me/Inner/a.txt", "inner", "outer", FileStatus::Local);
+    let active = ["inner".to_string()];
+    pc.bridge.db.purge_ended_shares(&active, &[], 1).unwrap();
+    assert!(pc.bridge.db.get_file("outer").unwrap().is_none());
+    let item = pc.bridge.db.get_file_contract_state("in-inner").unwrap().expect("it is still shared");
+    assert_eq!(item.shared_root_id.as_deref(), Some("inner"), "its own share's next list judges it");
 }

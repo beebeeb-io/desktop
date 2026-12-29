@@ -64,6 +64,8 @@ pub mod fill_guard;
 pub mod stale_ranges;
 // Win-27: the one-time repair at start of the copies 0.9.x left with a zero tail.
 pub mod repair_zero_tail;
+// At a start: the files that were written last have their whole content.
+pub mod after_a_stop;
 // LD-0105 W2: the streaming fetch (range sessions, cancel, open completion, W3's decline).
 pub mod streaming;
 // LD-0105 S0: a fetch's byte progress reported to Cloud Files.

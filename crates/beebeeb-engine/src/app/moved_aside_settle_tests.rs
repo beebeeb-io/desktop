@@ -214,3 +214,43 @@ fn a_corrupt_database_stays_while_its_copies_cannot_be_kept() {
         assert!(!copy.exists() && !aside.exists());
     });
 }
+
+/// A page of rows is damaged and the list still says whose it is: what it had to send is that account's, also when another
+/// one signed in.
+#[test]
+fn what_a_damaged_list_of_another_account_had_to_send_is_not_the_sessions() {
+    with_settings(|| {
+        let pc = Pc::new();
+        pc.sign_in(&other());
+        let copy = staged(&pc, "12121212-plain", b"typed, never sent");
+        let aside = pc.engine.config.state_dir.join("state.db.corrupt");
+        {
+            let db = StateDb::open(&aside).unwrap();
+            db.set_owner(&owner()).unwrap();
+            for n in 0..400 {
+                let queued = queued(&format!("op-{n}"), OperationKind::UploadVersion, "marker-file", None);
+                db.enqueue_operation(&PendingOperation { last_error: Some("marker-".repeat(20)), ..queued }).unwrap();
+            }
+            let conn = db.hold_lock_for_test();
+            let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).unwrap();
+            assert_eq!(busy, 0, "the whole log is in the database");
+        }
+        let mut bytes = std::fs::read(&aside).unwrap();
+        let page_size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        let pages = bytes.chunks_mut(page_size).skip(1).filter(|page| page.windows(14).any(|part| part == b"marker-marker-"));
+        assert!(pages.map(|page| page[..100].fill(0xFF)).count() > 0);
+        std::fs::write(&aside, bytes).unwrap();
+        let damaged = StateDb::open(&aside).unwrap();
+        assert!(damaged.waiting_rows_and_copies().is_err(), "what it had to send cannot be read");
+        assert_eq!(damaged.owner().unwrap(), Some(owner()), "whose it is can");
+        drop(damaged);
+
+        let _ = pc.start();
+        let told = kept(&pc);
+        assert_eq!((told.files, told.of_another_account), (1, true));
+        assert!(!copy.exists());
+        let settings = DesktopConfig::load_for(&TEST).unwrap();
+        assert_eq!(settings.kept_unsent_for(&owner()).len(), 1, "its own account is shown the folder");
+        assert!(settings.kept_unsent_for(&other()).iter().all(|(_, own)| !own), "and the other is never told it is theirs");
+    });
+}

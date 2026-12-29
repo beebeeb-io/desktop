@@ -6,6 +6,8 @@ Modules 103–137, sorted by path.
 
 | Module | Purpose | Public API |
 |---|---|---|
+| `media_tests.rs` | Slice M7: `EngineViewerSource` playing, against an engine of the test's own (`World`), a real `PlayerHandle` and a helper that is a fake (`F | — |
+| `mod.rs` | The bridge between the engine crate and the native shell's trait system. | EngineSignInSource (13), EngineGlobalSource (2), EngineTraySource (5) |
 | `new_app_note.rs` | The note 0.8.25 left when it updated to this app (`update-handoff.json`, beside the settings file): the Files window says once that this is | — |
 | `notifications.rs` | The notices outside the window: the one function that shows them ([`show`]), and what the one about files only the person can open yet in a | — |
 | `office_host.rs` | The app's side of the Office helper: one confined renderer per open document, every answer checked before use, killed on close, lock and sig | Anchor (10), CellData (7), CellRange (4), DocKind (7), DroppedPart, EditKind, EditOp (23), Edited (11), HitMode, OutlineEntry (3), PageSize (2), Purpose (5), … (+9 more) |
@@ -39,5 +41,3 @@ Modules 103–137, sorted by path.
 | `setup_passkey.rs` | First-run step 1, "Add a passkey" (DW-0201), with the account password (owner ruling: a passkey change proves the password). | — |
 | `setup_passkey_tests.rs` | Step 1, "Add a passkey", on the engine double of `setup_tests.rs`: the password, then the list read under the session of the press, then the | — |
 | `setup_previews.rs` | First-run step 4 (DW-0204, and its compare view DW-0209) on the real engine: photo previews. | — |
-| `setup_previews_tests.rs` | First-run step 4 on the real engine (`setup_previews.rs`), against the setup double: the step follows the read of the account's setting (loa | — |
-| `setup_tests.rs` | The first run on the real engine (`EngineSetupSource`): against a double of the engine handle (what each step reads and sends, every refusal | — |

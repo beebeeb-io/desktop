@@ -48,6 +48,9 @@ pub(crate) enum Kind {
     /// DW-0531: files only the person can open yet wait in a folder they share. Under the switch of "Files need a
     /// decision". A click opens the question (`engine_host::notifications::clicked`).
     NotSharedYet,
+    /// What was changed or made in a share that ended is in the account's own files. No row of its own, as
+    /// [`Kind::DeleteRefused`].
+    NowInFiles,
 }
 
 /// This PC's notification switches ([`DesktopConfig`]'s `notify_*`), the ones a toast honours.
@@ -86,6 +89,7 @@ pub(crate) fn kind_of(notice: &Notice) -> Kind {
         Notice::DeleteRefused { shared: true } => Kind::SomebodyElses,
         Notice::MovedOwnerOnly => Kind::MovedOwnerOnly,
         Notice::NotSharedYet => Kind::NotSharedYet,
+        Notice::NowInFiles => Kind::NowInFiles,
     }
 }
 
@@ -106,6 +110,7 @@ impl Kind {
             Kind::SomebodyElses => "somebody-elses",
             Kind::MovedOwnerOnly => "moved-owner-only",
             Kind::NotSharedYet => "not-shared-yet",
+            Kind::NowInFiles => "now-in-files",
         }
     }
 
@@ -123,6 +128,7 @@ impl Kind {
             "somebody-elses" => Kind::SomebodyElses,
             "moved-owner-only" => Kind::MovedOwnerOnly,
             "not-shared-yet" => Kind::NotSharedYet,
+            "now-in-files" => Kind::NowInFiles,
             _ => return None,
         })
     }
@@ -139,7 +145,7 @@ impl Kind {
             | Kind::DeleteRefused
             | Kind::SomebodyElses => Route::section(Section::SyncHistory),
             Kind::MovedOwnerOnly | Kind::NotSharedYet => Route::section(Section::Shared),
-            Kind::Security | Kind::SignInRequest | Kind::SyncFinished | Kind::LocalSpace => {
+            Kind::Security | Kind::SignInRequest | Kind::SyncFinished | Kind::LocalSpace | Kind::NowInFiles => {
                 Route::section(Section::Files)
             }
         }
@@ -157,7 +163,11 @@ pub(crate) fn wanted(kind: Kind, switches: &Switches) -> bool {
         Kind::NeedsDecision | Kind::NotSharedYet => switches.needs_decision,
         Kind::LocalSpace => switches.local_space,
         Kind::BackupAttention => switches.backup_attention,
-        Kind::ServiceFolder | Kind::DeleteRefused | Kind::SomebodyElses | Kind::MovedOwnerOnly => true,
+        Kind::ServiceFolder
+        | Kind::DeleteRefused
+        | Kind::SomebodyElses
+        | Kind::MovedOwnerOnly
+        | Kind::NowInFiles => true,
     }
 }
 
@@ -216,6 +226,10 @@ pub(crate) fn words(kind: Kind) -> Words {
         Kind::NotSharedYet => Words {
             title: crate::engine_host::notifications::TITLE,
             body: crate::engine_host::notifications::BODY,
+        },
+        Kind::NowInFiles => Words {
+            title: "Not shared with you any more",
+            body: "What you changed or made there and was not sent yet is in Files.",
         },
     }
 }

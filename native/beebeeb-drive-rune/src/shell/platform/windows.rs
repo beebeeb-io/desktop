@@ -260,6 +260,10 @@ impl Platform for WindowsPlatform {
         Ok(())
     }
 
+    fn autostart_left_off(&self) -> Result<bool, PlatformError> {
+        Ok(reg_read_string(autostart::RUN_KEY, run_value_name())?.is_none())
+    }
+
     fn adopt_autostart(&self) -> Result<bool, PlatformError> {
         apply_autostart(Wish::Adopt)
     }

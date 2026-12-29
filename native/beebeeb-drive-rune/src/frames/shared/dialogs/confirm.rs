@@ -12,20 +12,11 @@ use crate::theme::tokens::Theme;
 use crate::ui::settings_notice::{Tone, tile_sized};
 use rune::{El, el};
 
-/// What Leave does: on a Mac a shared item can only be looked at, so no changed copy stays.
-#[cfg(target_os = "macos")]
+/// What Leave does, and where what was not sent goes.
 const LEAVE_BODY: &str = concat!(
     "It leaves your Shared list and ",
     beebeeb_engine::device_word!(),
-    ", and you can no longer open it. Whoever shared it can invite you again."
-);
-#[cfg(not(target_os = "macos"))]
-const LEAVE_BODY: &str = concat!(
-    "It leaves your Shared list and ",
-    beebeeb_engine::device_word!(),
-    ", and you can no longer open it. A copy you changed stays on ",
-    beebeeb_engine::device_word!(),
-    ". Whoever shared it can invite you again."
+    ", and you can no longer open it. What you changed or made there and was not sent yet goes to Files. Whoever shared it can invite you again."
 );
 
 /// The alert of a `Confirm*` dialog.

@@ -45,4 +45,4 @@ Modules 1–40, sorted by path.
 | `name_unreadable.rs` | dc-136b: a row whose newest server name could not be decrypted (an old client, a wrong key, a damaged blob). | — |
 | `new_folder_id.rs` | A new folder that was not sent and was moved into a folder somebody else shared, or out of one, gets another id: an item has another kind of | — |
 | `new_in_share.rs` | New files and folders in a folder somebody else shared with this account: where one is, by the rows of the folders above it, and the change | — |
-| `only_here.rs` | What the account's list does not name, or names in an older version, after the account's data was put back from a copy: nobody deleted it. | — |
+| `new_items_home.rs` | New items in a folder whose share ended go to the account's own top level, with what is in them and with what is queued for them (`engine_br | — |

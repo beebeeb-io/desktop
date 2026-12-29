@@ -1,6 +1,6 @@
 //! The first run on this computer, for a host without a UI toolkit (the native first-run steps): whether it is
 //! still to do, marking it done, the sync folder a person chooses in it, and the one switch of its steps that
-//! lives in the settings file (notifications).
+//! lives in the settings file (notifications), and the mark that Beebeeb said it doesn't open at login.
 //!
 //! "Still to do" is the settings file's `native_setup_done` (sync-start contract §5.1): [`decide_first_run`]
 //! writes it once when the native app first opens on this computer (done for an install whose settings already
@@ -65,6 +65,25 @@ impl<C: CredentialStores> Engine<C> {
             config.native_setup_done = Some(true);
             changed
         })
+    }
+
+    /// Whether nothing is to be said about a Beebeeb that doesn't open at login: it was said here or chosen here, or
+    /// this computer's first run, which asks it, is still to do. Settings that cannot be read: nothing is said.
+    pub fn start_off_told(&self) -> bool {
+        DesktopConfig::load_for(self.identity).map_or(true, |config| {
+            config.native_setup_done != Some(true) || config.start_at_login_told
+        })
+    }
+
+    /// WRITES the settings file: it was said, or chosen. A mark of this computer, not of an account: no session is
+    /// asked.
+    pub fn tell_start_off(&self) -> Result<(), SetupRefused> {
+        DesktopConfig::update_for(self.identity, |config| {
+            let changed = !config.start_at_login_told;
+            config.start_at_login_told = true;
+            (changed, ())
+        })
+        .map_err(|_| SetupRefused::Settings)
     }
 
     /// The sync folder the settings name, if they name one. `Err`: the settings could not be read.

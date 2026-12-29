@@ -274,6 +274,39 @@ fn a_settings_save_never_reads_or_writes_the_menu_bar_hint() {
 }
 
 #[test]
+fn start_at_login_told_defaults_false_and_round_trips() {
+    // A fresh config, and a file that has no such key (every install before this one): nothing was said yet.
+    assert!(!DesktopConfig::default().start_at_login_told);
+    let cfg: DesktopConfig = toml::from_str("").expect("parse empty toml");
+    assert!(!cfg.start_at_login_told);
+
+    let cfg = DesktopConfig {
+        start_at_login_told: true,
+        ..DesktopConfig::default()
+    };
+    let back: DesktopConfig = toml::from_str(&toml::to_string_pretty(&cfg).expect("serialize")).expect("parse");
+    assert!(back.start_at_login_told);
+}
+
+#[test]
+fn a_settings_save_never_reads_or_writes_the_start_at_login_mark() {
+    // The mark belongs to the line in Files, not to Settings: the settings DTO has no field for it, so no save can
+    // flip it.
+    let cfg = DesktopConfig {
+        start_at_login_told: true,
+        ..DesktopConfig::default()
+    };
+    let dto = DesktopSettings::from(&cfg);
+    assert!(!serde_json::to_string(&dto).unwrap().contains("start_at_login"));
+    let mut other = DesktopConfig::default();
+    other.apply_settings(dto);
+    assert!(
+        !other.start_at_login_told,
+        "applying the settings of a config that was told leaves the mark alone"
+    );
+}
+
+#[test]
 fn known_folder_backup_round_trips_through_toml() {
     // Missing key (older file) → empty vec via #[serde(default)].
     let cfg: DesktopConfig = toml::from_str("").expect("parse empty toml");

@@ -191,6 +191,17 @@ fn a_same_or_older_version_is_not_newer() {
 }
 
 #[test]
+fn ten_comes_after_nine() {
+    let over = |offered: &'static str, installed: &str| {
+        let mut app = Unpacked::honest();
+        app.offered = offered;
+        check_bundle_with(&app, &app.app(), version(installed)).map(|checked| checked.version())
+    };
+    assert_eq!(over("0.9.10", "0.9.9"), Ok(version("0.9.10")));
+    assert_eq!(over("0.9.9", "0.9.10"), Err(MacRefusal::NotNewer));
+}
+
+#[test]
 fn a_version_that_is_not_the_offered_one_or_is_unreadable_is_refused() {
     let mut app = Unpacked::honest();
     app.offered = "0.9.4";

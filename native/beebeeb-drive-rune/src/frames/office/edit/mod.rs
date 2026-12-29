@@ -7,6 +7,7 @@ use beebeeb_office_protocol::office::{EditKind, Edited, Marks, PageRect};
 use rune::{Cx, El, Tx, col};
 
 use crate::State;
+use crate::frames::viewers::place;
 use crate::frames::viewers::{self, Ui, source::EditAnswer};
 use crate::theme::tokens;
 
@@ -53,6 +54,8 @@ pub struct EditUi {
     pub uploading: bool,
     /// ... or that nothing sends: the file is a new one in a folder somebody else shared.
     pub only_here: bool,
+    /// The last save is a new file in Files: the one that is open can not be changed any more.
+    pub in_files: bool,
     /// The person saw that a save of this document was refused (DW-1554), and no later save is stored: dropping the
     /// edit drops that save too.
     pub refusal_seen: bool,
@@ -99,6 +102,7 @@ impl EditUi {
             queued: None,
             uploading: false,
             only_here: false,
+            in_files: false,
             refusal_seen: false,
             has_keyboard: false,
             preedit: None,
@@ -193,15 +197,23 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
                 edit.stopped = true;
                 edit.cell_sent = None;
             }
-            EditAnswer::Restored { at, content } => edit.on_restored(at, content),
+            EditAnswer::Restored { at, content } => {
+                // The new helper stands at the document's beginning.
+                if ui.office.back.is_none() {
+                    ui.office.back = place::Back::of(&ui.file.body, edit.caret.as_ref());
+                }
+                edit.on_restored(at, content);
+            }
             EditAnswer::CopyTooLarge => {
                 clipboard::cancel_cut();
                 ui.toast = Some(crate::frames::viewers::source::COPY_TOO_LARGE.to_string());
             }
+            EditAnswer::NotDone => ui.toast = Some(crate::frames::viewers::source::NOT_DONE.to_string()),
         }
     }
     ui.office.edit = Some(edit);
     changed |= sheet::give_back(ui, tx);
+    place::tell(ui);
     if save {
         ui.office_save_kept();
     } else if ui

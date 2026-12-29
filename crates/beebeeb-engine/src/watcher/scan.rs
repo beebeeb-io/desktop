@@ -586,6 +586,8 @@ pub(super) async fn scan_loop(
                     tracing::debug!("enumeration scan loop shutting down");
                     set_changes_pending(false);
                     local_folders::set_scan_runs(false);
+                    // A step that runs while the app stops does not wait for a scan that never comes.
+                    bridge.trash_hold.scans_run(false);
                     return;
                 }
                 _ = tokio::time::sleep_until(wake) => {}
@@ -661,6 +663,10 @@ pub(super) async fn scan_loop(
         {
             Ok((kept, kept_feed)) => {
                 bridge.trash_hold.scan_ended(scan_began);
+                // A scan that stopped at its cap for new uploads has not looked at everything.
+                if !kept.owe_full && !kept.owe_listed {
+                    bridge.trash_hold.look_ended(scan_began);
+                }
                 memo = kept;
                 // RC5-1: what was waiting has been looked at (and queued) now; only what came in since still waits.
                 set_changes_pending(kept_feed.named());

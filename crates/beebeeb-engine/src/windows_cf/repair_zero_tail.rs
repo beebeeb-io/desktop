@@ -131,13 +131,18 @@ pub fn repair_all(db: &StateDb, sync_root: &Path, stop: &dyn Fn() -> bool) -> ru
 
 /// One file (see the module doc).
 pub fn repair(db: &StateDb, row: &ZeroTailCandidate, path: &Path) -> ZeroTail {
+    repair_tail(db, row, path, false)
+}
+
+/// [`repair`]; `full_page`: a last page that is full is looked at too (`after_a_stop`).
+pub(super) fn repair_tail(db: &StateDb, row: &ZeroTailCandidate, path: &Path, full_page: bool) -> ZeroTail {
     // This process's own fetch of the file is refused while the pass holds it, and the read below is never a fetch:
     // a placeholder not wholly on disk is not a broken copy (its tail is fetched whole by this build).
     let _scope = crate::no_fetch_scope::enter(&[row.file_id.as_str()]);
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return ZeroTail::Fine("missing");
     };
-    if meta.len() % PAGE == 0 {
+    if meta.len() % PAGE == 0 && !full_page {
         return ZeroTail::Fine("aligned");
     }
     if i64::try_from(meta.len()).ok() != Some(row.size_bytes) {
@@ -161,7 +166,7 @@ pub fn repair(db: &StateDb, row: &ZeroTailCandidate, path: &Path) -> ZeroTail {
         // anything below opens the path again.
         Ok(mut file) => unsafe {
             let handle = HANDLE(file.as_raw_handle());
-            repair_under(db, row, handle, &mut file, seq_before, &mut pin_lost)
+            repair_under(db, row, handle, &mut file, full_page, seq_before, &mut pin_lost)
         },
         Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => return ZeroTail::Later("in_use"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ZeroTail::Fine("missing"),
@@ -180,6 +185,7 @@ unsafe fn repair_under(
     row: &ZeroTailCandidate,
     handle: HANDLE,
     file: &mut std::fs::File,
+    full_page: bool,
     seq_before: i64,
     pin_lost: &mut Option<CF_PIN_STATE>,
 ) -> ZeroTail {
@@ -189,7 +195,7 @@ unsafe fn repair_under(
     if !super::placeholders::held_fully_on_disk(file) {
         return ZeroTail::Fine("not_wholly_on_disk");
     }
-    match tail_is_zero(file) {
+    match tail_is_zero(file, full_page) {
         Some(true) => {}
         Some(false) => return ZeroTail::Fine("tail_has_data"),
         None => return ZeroTail::Later("read"),
@@ -232,10 +238,14 @@ unsafe fn repair_under(
 }
 
 /// Whether every byte after the last full 4 KiB page of `file` is zero, read through its handle (the placeholder is
-/// wholly on disk, so nothing is fetched). `None` when it cannot be read.
-fn tail_is_zero(file: &mut std::fs::File) -> Option<bool> {
+/// wholly on disk, so nothing is fetched). `full_page`: a file of whole pages is judged by its last one; without it such
+/// a file has no tail. `None` when it cannot be read.
+pub(super) fn tail_is_zero(file: &mut std::fs::File, full_page: bool) -> Option<bool> {
     let len = file.metadata().ok()?.len();
-    let tail = len % PAGE;
+    let tail = match len % PAGE {
+        0 if full_page => PAGE.min(len),
+        tail => tail,
+    };
     if tail == 0 {
         return Some(false);
     }

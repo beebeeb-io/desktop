@@ -41,9 +41,9 @@ impl From<PlatformError> for ActionError {
 pub enum Away {
     /// No input on this PC for this long, counted from no earlier than the session last opened.
     Idle(std::time::Duration),
-    /// The main window closed to the tray: the person left Beebeeb.
+    /// The person left Beebeeb: the main window closed to the tray, or the display went off.
     LeftTheApp,
-    /// The operating system's session was locked (Windows: Win+L, or its own lock).
+    /// The operating system's session was locked (Windows: Win+L, or its own lock; a Mac: its locked screen).
     SessionLocked,
 }
 

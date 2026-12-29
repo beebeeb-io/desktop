@@ -143,6 +143,9 @@ pub struct EngineBridge {
 /// stay in this facade, and inherent impls may span modules.
 mod lifecycle;
 mod upload;
+// A small picture of a photo: sent, and once more after an answer that passes.
+mod thumbnail_send;
+pub(crate) use thumbnail_send::send_picture;
 // Chunk format v2 on the upload path: the resume rule and the completion name.
 mod upload_v2;
 use upload_v2::SharedMaterial;
@@ -218,6 +221,13 @@ pub(crate) use share_places::{SharesIn, is_another_items_folder, is_no_row_there
 #[cfg(all(target_os = "windows", test))]
 pub(crate) use share_places::{folder_for_tests, share_folders};
 mod shared_roots;
+// 0.9.10: what the account changed in a share that ended goes to its own top level.
+mod share_home;
+mod home_told; // The person reads it: one notice, and a line in Sync history for each.
+pub(crate) use home_told::{note_home, take_home_untold};
+#[cfg(test)]
+pub(crate) use share_home::set_shares_read_for_test;
+pub(crate) use share_home::{CopyPlace, home_name, place_of_a_copy, shares_read_since, went_home};
 pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};
 use shared_roots::own_key_of_shared_name;
 // S6: a kept file this PC does not hold is fetched again.

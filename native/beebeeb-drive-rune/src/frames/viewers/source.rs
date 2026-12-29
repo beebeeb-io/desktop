@@ -318,15 +318,19 @@ impl Body {
     }
 
     /// The person's place in an open Office document, carried from `old` (the body on screen) into this new body of
-    /// the SAME open file (`Ui::pump`: a page, the outline or cells came): the page, the zoom and the outline pane of a
-    /// document; the slide, the zoom and Present of a deck; the tab, the scroll, the selection of a sheet (same sheet
-    /// only). Another pair of kinds carries nothing, and nothing else is ever carried (media, PDF, text: as handed).
+    /// the SAME open file (`Ui::pump`: a page, the outline or cells came): the page, how far the stage is scrolled and is
+    /// still to go back to, the zoom (and whether it is the fitted one) and the outline pane of a document; the slide, the
+    /// zoom and Present of a deck; the tab, the scroll, the selection of a sheet (same sheet only). Another pair of kinds
+    /// carries nothing, and nothing else is ever carried (media, PDF, text: as handed).
     pub fn carry_view(&mut self, old: &Body) {
         match (self, old) {
             (Body::Doc(new), Body::Doc(old)) => {
                 new.page = old.page.clamp(1, new.view.pages.max(1));
                 new.at = old.at;
                 new.view.zoom = old.view.zoom;
+                new.fit = old.fit;
+                new.scroll_y = old.scroll_y;
+                new.restore = old.restore;
                 new.outline_open = old.outline_open;
             }
             (Body::Deck(new), Body::Deck(old)) => {
@@ -428,6 +432,15 @@ pub enum StillOpen {
     NotNow,
 }
 
+/// Why a save made a new file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beside {
+    /// Nothing is written over a received file.
+    Received,
+    /// The file can not be changed any more: the new one is in Files.
+    NotYours,
+}
+
 /// What a change that left the window's thread became, read by [`ViewerSource::settled`].
 pub enum Settled {
     /// Available offline was changed (`done`), or refused: `on` is what was asked.
@@ -477,6 +490,8 @@ pub enum Settled {
     /// mac-263 (M77): the upload of an earlier `Queued`/`Uploading` save landed as version `version`: the status
     /// line and toast say "saved as version N" in place; nothing reloads.
     Landed { version: u32 },
+    /// The file of the save that waited is not here any more. `copy`: that save is a new file in Files.
+    NotHere { copy: bool },
 }
 
 /// Which it is, with its version and the kind of its body: never the file's name, a device's name or the words
@@ -498,6 +513,7 @@ impl fmt::Debug for Settled {
             Settled::SavedRevision(revision) => write!(f, "SavedRevision({}, {})", revision.revision, revision.content),
             Settled::Said(_) => f.write_str("Said"),
             Settled::Landed { version } => write!(f, "Landed(version {version})"),
+            Settled::NotHere { copy } => write!(f, "NotHere(copy {copy})"),
         }
     }
 }
@@ -673,10 +689,15 @@ pub enum EditAnswer {
     Restored { at: String, content: Option<u64> },
     /// The selection is too big to copy at all (not even as text): said as [`COPY_TOO_LARGE`].
     CopyTooLarge,
+    /// A tool the person pressed cannot be done there: said as [`NOT_DONE`].
+    NotDone,
 }
 
 /// What is said when the helper cannot copy the selection (`Error{TooLarge}` to a `Copy`).
 pub const COPY_TOO_LARGE: &str = "Too much to copy at once";
+
+/// What is said when the helper refuses a tool (it gives no reason).
+pub const NOT_DONE: &str = "That couldn't be done here.";
 
 /// A snapshot of an earlier, unsaved editing of the file that this PC kept (the words say when: "09:41").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -850,9 +871,9 @@ pub trait ViewerSource {
     fn settled(&mut self, _file_id: &str) -> Option<Settled> {
         None
     }
-    /// The last save made a new file next to a received one. Answers once.
-    fn saved_beside(&mut self) -> bool {
-        false
+    /// The last save made a new file, and why, when that was not the person's own choice. Answers once.
+    fn saved_beside(&mut self) -> Option<Beside> {
+        None
     }
     /// Whether `set_offline` answers by [`ViewerSource::settled`]: the switch moves when the engine did, not at the
     /// press.
@@ -961,6 +982,8 @@ pub trait ViewerSource {
     fn recovery_pending(&self) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// The kept editings of `ids` whose file is not here any more become files of the account, by a worker. Default: nothing.
+    fn drafts_go_home(&self, _ids: Vec<String>) {}
     /// How long until this source next reads whether a newer version arrived (DW-1519), while it reads one: the
     /// window asks to be woken then, so the banner comes without a press. `None`: it does not read.
     fn next_check(&self) -> Option<std::time::Duration> {

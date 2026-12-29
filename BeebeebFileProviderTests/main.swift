@@ -1228,6 +1228,16 @@ check("changes are reported one page of the log at a time, each with its own anc
     try expect(empty.anchor == nil && !empty.moreComing, "an empty log has no anchor")
 }
 
+check("the question for the working set says so, a folder's does not") {
+    let asked = XPCBridge.changesRequest(sinceAnchor: "41", limit: 100, workingSet: true)["ListChanges"] as? [String: Any]
+    try expect(asked?["working_set"] as? Bool == true, "the working set's question says so")
+    try expect(asked?["since_anchor"] as? String == "41" && asked?["limit"] as? Int == 100, "from where, and how many")
+    let folder = XPCBridge.changesRequest(sinceAnchor: "41", limit: 100, workingSet: false)["ListChanges"] as? [String: Any]
+    try expect(folder != nil && folder?["working_set"] == nil, "a folder's question does not name the field")
+    let first = XPCBridge.changesRequest(sinceAnchor: nil, limit: 100, workingSet: true)["ListChanges"] as? [String: Any]
+    try expect(first != nil && first?["since_anchor"] == nil, "without an anchor there is none in the request")
+}
+
 check("1697: page tokens — system initial pages decode to offset 0, minted tokens resume, garbage restarts") {
     try expect(FileProviderEnumerator.pageOffset(NSFileProviderPage(Data(NSFileProviderPage.initialPageSortedByName as NSData))) == 0, "InitialPageSortedByName is a fresh start")
     try expect(FileProviderEnumerator.pageOffset(NSFileProviderPage(Data(NSFileProviderPage.initialPageSortedByDate as NSData))) == 0, "InitialPageSortedByDate is a fresh start")

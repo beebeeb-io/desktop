@@ -1,7 +1,7 @@
 //! Task 2530 (wave 2, slice S3): the ways out of a parked upload that This PC's Sync history offers, beyond the stale
 //! base the conflict window decides ([`DECIDABLE_PARKED_SQL`], unchanged). One closed list per way out:
 //! - Keep the other (`EngineBridge::resolve_parked` `Remote`): `predecessor_lost`, `permission_denied`.
-//! - Keep both (`resolve_parked` `Both`): `predecessor_lost`.
+//! - Keep both (`resolve_parked` `Both`): `predecessor_lost`, `permission_denied`.
 //! - Try again: `rekey_failed`, made due now with its base and its bytes as they are. A write the server refused
 //!   (`permission_denied`) too, but the list offers it only for one that nothing else settles: a row has one button, and
 //!   Keep the other is behind it.
@@ -21,6 +21,7 @@ use super::*;
 
 /// The parked ops Keep the other may settle beyond the stale base, as the alias `this`. The guards are
 /// [`DECIDABLE_PARKED_SQL`]'s but the version past the base; the classes are a closed list.
+/// A download and a switch of Available offline are no change of the file.
 pub(super) const DECIDABLE_PARKED_ANY_SQL: &str = "this.kind = 'upload_version' AND this.write_id IS NOT NULL
     AND this.last_error_class IN ('predecessor_lost', 'permission_denied') AND this.attempts >= this.max_attempts
     AND this.paused_reason IS NULL AND this.claim_id IS NULL AND this.base_version IS NOT NULL
@@ -28,7 +29,8 @@ pub(super) const DECIDABLE_PARKED_ANY_SQL: &str = "this.kind = 'upload_version' 
     AND NOT EXISTS (SELECT 1 FROM upload_resume AS resume
                     WHERE resume.op_id = this.op_id AND resume.completed_version IS NOT NULL)
     AND NOT EXISTS (SELECT 1 FROM operation_queue AS later
-                    WHERE later.file_id = this.file_id AND later.op_id != this.op_id AND later.rowid > this.rowid)
+                    WHERE later.file_id = this.file_id AND later.op_id != this.op_id AND later.rowid > this.rowid
+                      AND later.kind NOT IN ('hydrate_file', 'pin_tree'))
     AND EXISTS (SELECT 1 FROM files AS file WHERE file.file_id = this.file_id AND file.status != 'trashing')
     AND NOT EXISTS (
         WITH RECURSIVE above(id, depth) AS (
@@ -42,21 +44,28 @@ pub(super) const DECIDABLE_PARKED_ANY_SQL: &str = "this.kind = 'upload_version' 
             OR EXISTS (SELECT 1 FROM operation_queue AS moving
                        WHERE moving.file_id = above.id AND moving.kind IN ('trash_file', 'move_file', 'rename_file')))";
 
-/// Keep both takes fewer classes than Keep the other: a write the server refused (`permission_denied`) would be
-/// refused again as a new file in the same folder.
-const KEEP_BOTH_ONLY_SQL: &str = "this.last_error_class = 'predecessor_lost'";
+/// Keep both takes the classes of Keep the other: the new file of a change the server refused goes to the account's own
+/// top level (`engine_bridge::share_home::place_of_a_copy`), never into the folder that refused it.
+const KEEP_BOTH_ONLY_SQL: &str = "this.last_error_class IN ('predecessor_lost', 'permission_denied')";
 
 /// A park Try again may make due again, as the alias `this`: one that could not be prepared, or one the server refused
-/// (it is asked again, with the same base: a file that changed since then stops it as a stale base). Never a delete.
+/// (it is asked again, with the same base: a file that changed since then stops it as a stale base). Never a delete, and
+/// never a refused write behind a later one that was refused too: that one is settled. Behind one that waits for it Try
+/// again stays, as that one's only way on.
 const TRY_AGAIN_PARKED_SQL: &str = "(this.last_error_class = 'rekey_failed'
          OR (this.last_error_class = 'permission_denied' AND this.kind != 'trash_file'
-             AND EXISTS (SELECT 1 FROM files AS file WHERE file.file_id = this.file_id AND file.status != 'trashing')))
+             AND EXISTS (SELECT 1 FROM files AS file WHERE file.file_id = this.file_id AND file.status != 'trashing')
+             AND NOT EXISTS (SELECT 1 FROM operation_queue AS later
+                             WHERE later.file_id = this.file_id AND later.rowid > this.rowid
+                               AND later.kind IN ('upload_version', 'upload_file')
+                               AND later.last_error_class = 'permission_denied' AND later.attempts >= later.max_attempts)))
     AND this.attempts >= this.max_attempts AND this.paused_reason IS NULL AND this.claim_id IS NULL
     AND NOT EXISTS (SELECT 1 FROM upload_resume AS resume
                     WHERE resume.op_id = this.op_id AND resume.completed_version IS NOT NULL)";
 
 /// A `payload_missing` park Remove from the list may retire, as the alias `this` (its staged copy is checked apart, in
 /// the same transaction): a modify with a write id, parked, unclaimed, no completion recorded, nothing queued after it.
+/// A download and a switch of Available offline are no change of the file.
 const REMOVABLE_PARKED_SQL: &str = "this.kind = 'upload_version' AND this.write_id IS NOT NULL
     AND this.last_error_class = 'payload_missing' AND this.attempts >= this.max_attempts
     AND this.paused_reason IS NULL AND this.claim_id IS NULL AND this.base_version IS NOT NULL
@@ -64,7 +73,8 @@ const REMOVABLE_PARKED_SQL: &str = "this.kind = 'upload_version' AND this.write_
     AND NOT EXISTS (SELECT 1 FROM upload_resume AS resume
                     WHERE resume.op_id = this.op_id AND resume.completed_version IS NOT NULL)
     AND NOT EXISTS (SELECT 1 FROM operation_queue AS later
-                    WHERE later.file_id = this.file_id AND later.op_id != this.op_id AND later.rowid > this.rowid)";
+                    WHERE later.file_id = this.file_id AND later.op_id != this.op_id AND later.rowid > this.rowid
+                      AND later.kind NOT IN ('hydrate_file', 'pin_tree'))";
 
 /// macOS: a File Provider write's place is the system's own copy of the change, so a missing staged copy never means
 /// the change's bytes are gone (`engine_bridge::upload::landing_wrote_the_place`). Remove from the list is never offered

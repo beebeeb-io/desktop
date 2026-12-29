@@ -661,7 +661,8 @@ fn photos_shows_0_fixture_days_on_a_live_engine() {
     );
     assert_eq!(s.photos.source.days(None).len(), 0);
     assert_eq!(s.photos.source.devices().len(), 0);
-    // The grid's thumbnails are the engine's too: no board sample, nothing arrived.
+    // The grid's and the list's thumbnails are the engine's too: real ones, no board sample, nothing arrived.
+    assert!(s.global.grid.thumbs.real());
     assert!(!s.global.grid.thumbs.arrived("an-invented-id"));
     assert_eq!(s.global.grid.thumbs.sample("an-invented-id"), None);
 }

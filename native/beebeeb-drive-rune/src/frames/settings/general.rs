@@ -54,6 +54,15 @@ fn starts_with() -> &'static str {
     }
 }
 
+/// The login row's second line: what is so while the switch is on, and while it is off.
+fn login_says(on: bool) -> &'static str {
+    if on {
+        starts_with()
+    } else {
+        "After a restart nothing syncs until you open it"
+    }
+}
+
 /// Check for updates' second line: where the check stands, without a closing full stop.
 fn check_says(ui: &SettingsUi, version: &str) -> String {
     let a = ui.source.about();
@@ -102,7 +111,7 @@ pub fn pane(ui: &SettingsUi, t: &Theme) -> (El, Option<El>) {
             grid_kit::row(
                 "row-general-login",
                 Row::new(&ic::POWER, "Open Beebeeb when you log in", End::Switch { on: login, enabled: true })
-                    .description(starts_with()),
+                    .description(login_says(login)),
                 t,
             )
             .on_press(move |s: &mut State| s.settings.drive.set_open_at_login(!login)),
@@ -527,6 +536,12 @@ mod tests {
         assert_eq!(ThemeChoice::Dark.says_on(Os::Mac), "Always dark.");
         #[cfg(target_os = "macos")]
         assert_eq!(ThemeChoice::System.says(), "Follows macOS.");
+    }
+
+    #[test]
+    fn the_login_row_says_what_is_so() {
+        assert_eq!(super::login_says(true), super::starts_with());
+        assert_eq!(super::login_says(false), "After a restart nothing syncs until you open it");
     }
 
     /// Every settings frame, drawn with this Mac's words, holds no Windows-only word.

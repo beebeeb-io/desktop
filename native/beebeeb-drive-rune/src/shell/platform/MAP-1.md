@@ -22,6 +22,7 @@ Modules 1–41, sorted by path.
 | `macos_open_url_tests.rs` | The Mac web opener: it asks `NSWorkspace` (the seam) for each allowed address and refuses the rest; and every external-link row of Settings | — |
 | `macos_panels.rs` | macOS pickers that work under the App Sandbox: the native NSOpenPanel / NSSavePanel (the "user selected read-write" entitlement covers what | — |
 | `macos_preview.rs` | What a Mac shows by itself (dm-70, dm-74): whether AVFoundation plays a file, whether Quick Look previews a type, and the two ways the syste | — |
+| `macos_screen_lock.rs` | What a Mac says when nobody is at it: its screen was locked, its display went to sleep, it goes to sleep itself. | — |
 | `macos_stream.rs` | A recording or a video that plays on a Mac while its bytes still come in: an `AVURLAsset` with a scheme of our own, whose bytes AVFoundation | — |
 | `macos_touchid.rs` | Touch ID as the macOS half of `windows_hello.rs` (its `imp` on macOS, included there by path: this file names nothing but `super`, so `examp | — |
 | `macos_tray.rs` | macOS menu-bar b (DM-1201…): an `NSStatusItem` with the template image (macOS tints it), the model's tooltip, a left click that reports [`Tr | — |
@@ -46,4 +47,3 @@ Modules 1–41, sorted by path.
 | `windows_tray.rs` | Windows: the b in the notification area (`Shell_NotifyIconW`). | — |
 | `windows_tray_tests.rs` | A harness for the tray's window procedure: a real hidden window on the test's own thread, a fake shell that re-enters the procedure the way | — |
 | `windows_verbs.rs` | Slice B6 (plan40 batch 1): Beebeeb's four items in File Explorer's classic menu (DW-1183, "Show more options"): Share with Beebeeb…, Copy Be | — |
-| `windows_verbs_tests.rs` | Slice B6 on Windows (this module is compiled on Windows only): which paths the launch Explorer started reads, the registry values of the men | — |

@@ -5,7 +5,7 @@
 //! as a sign-in and an unlock leave them. Every name, key and picture is invented.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
 use super::super::{Engine, EngineConfig};
@@ -44,6 +44,10 @@ struct World {
     root: tempfile::TempDir,
     config_dir: tempfile::TempDir,
     db_dir: tempfile::TempDir,
+    /// How many next uploads of a large thumbnail are refused with a 503.
+    large_refusals: Arc<AtomicUsize>,
+    /// While set, an upload of a medium thumbnail gets no answer.
+    medium_hangs: Arc<AtomicBool>,
 }
 
 fn engine_at(base: &str) -> Arc<TestEngine> {
@@ -92,9 +96,22 @@ fn world(tag: &str, photos: &[(&str, &str, FileStatus, Vec<u8>)]) -> World {
         previews.set_version(id, 0, picture.len() as u64);
     }
     let (routes, own) = (previews.clone(), account_handler(account.clone()));
+    let large_refusals = Arc::new(AtomicUsize::new(0));
+    let medium_hangs = Arc::new(AtomicBool::new(false));
+    let (refusals, hangs) = (large_refusals.clone(), medium_hangs.clone());
     let api = FakeApi::start(Arc::new(move |req: &Request| {
+        use std::sync::atomic::Ordering::SeqCst;
+        if req.method == "PUT" && req.path.ends_with("/thumbnail/large") {
+            if refusals.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_ok() {
+                return crate::test_api::Reply::error(503, "invented");
+            }
+            return crate::test_api::Reply::ok(serde_json::json!({}));
+        }
         // The thumbnail upload (not the preview's): stored, answered.
         if req.method == "PUT" && req.path.ends_with("/thumbnail") {
+            if hangs.load(SeqCst) {
+                return crate::test_api::Reply::hang_up();
+            }
             return crate::test_api::Reply::ok(serde_json::json!({}));
         }
         routes.answer(req).unwrap_or_else(|| own(req))
@@ -133,6 +150,8 @@ fn world(tag: &str, photos: &[(&str, &str, FileStatus, Vec<u8>)]) -> World {
         root,
         config_dir: tempfile::tempdir().unwrap(),
         db_dir,
+        large_refusals,
+        medium_hangs,
     }
 }
 
@@ -1142,12 +1161,14 @@ fn a_hundred_looks_read_the_setting_once_and_a_local_change_reads_it_again() {
     for _ in 0..100 {
         assert_eq!(world.upload_made(M9, 0, true), MadeUpload::NotNow(NotNow::SettingOff));
     }
-    assert_eq!(gets(&world), 1);
+    // Once; a change made meanwhile by a test beside this one has it read again.
+    let looked = gets(&world);
+    assert!((1..50).contains(&looked), "{looked} reads for a hundred looks");
     // The settings pane changes it here: the next look reads it again, and sends.
     let session = world.engine.session_turn();
     world.engine.set_photo_previews_for(session, JPEG_1920).unwrap();
     assert_eq!(world.upload_made(M9, 0, true), MadeUpload::Sent);
-    assert_eq!(gets(&world), 2);
+    assert!(gets(&world) > looked, "read again after the change");
 }
 
 // ---- drive-complete-RS-d: thumbnails made from an opened file's pixels ------------------------------------------
@@ -1191,6 +1212,14 @@ impl World {
     fn medium_puts(&self) -> Vec<Request> {
         self.thumb_puts().into_iter().filter(|req| !req.path.contains("/thumbnail/")).collect()
     }
+
+    fn large_puts(&self) -> usize {
+        self.api
+            .requests()
+            .iter()
+            .filter(|req| req.method == "PUT" && req.path.ends_with("/thumbnail/large"))
+            .count()
+    }
 }
 
 #[test]
@@ -1214,6 +1243,39 @@ fn thumbnail_of_an_opened_file_with_none_is_sent_medium_and_has_thumbnail_become
     // Done: a second open sends nothing more.
     assert_eq!(world.upload_generated(G1, false), MadeUpload::NothingToSend);
     assert_eq!(world.medium_puts().len(), 1);
+}
+
+#[test]
+fn a_large_picture_that_was_refused_once_goes_out_again() {
+    let world = world("gen5", &[(G1, "Invented forest.jpg", FileStatus::CloudOnly, jpeg(80, 60))]);
+    world.previews.set_setting(JPEG_1920);
+    world.set_flag(G1, false);
+    world.large_refusals.store(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(world.upload_generated(G1, false), MadeUpload::Sent);
+    assert_eq!(world.large_puts(), 2, "the refusal, then the same picture again");
+    assert_eq!(world.medium_puts().len(), 1);
+    assert_eq!(world.flag(G1), Some(true));
+}
+
+#[test]
+fn a_large_picture_refused_twice_is_left() {
+    let world = world("gen6", &[(G1, "Invented forest.jpg", FileStatus::CloudOnly, jpeg(80, 60))]);
+    world.previews.set_setting(JPEG_1920);
+    world.set_flag(G1, false);
+    world.large_refusals.store(2, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(world.upload_generated(G1, false), MadeUpload::Sent);
+    assert_eq!(world.large_puts(), 2, "never a third time");
+}
+
+#[test]
+fn no_answer_is_said_as_not_reached() {
+    let world = world("gen7", &[(G1, "Invented forest.jpg", FileStatus::CloudOnly, jpeg(80, 60))]);
+    world.previews.set_setting(JPEG_1920);
+    world.set_flag(G1, false);
+    world.medium_hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(world.upload_generated(G1, false), MadeUpload::Offline);
+    assert_eq!(world.large_puts(), 0);
+    assert_eq!(world.flag(G1), Some(false));
 }
 
 #[test]

@@ -149,19 +149,20 @@ flowchart TD
   (`reveal_target`); anything else, or a folder that is gone, answers
   **"That folder isn’t on this Mac any more. It may have been moved or deleted."** Dismiss forgets, never deletes.
 
-### 9. Copies kept by a conflict decision ("Keep the other", `kept_conflict_copies`)
+### 9. Copies kept by a conflict decision ("Keep the other", `kept_copies_of`)
 - On a Mac a parked write's bytes are its staged copy. "Keep the other" first keeps the Mac's bytes in a new event
   folder under `Changes not sent`, under the file's path, and adds the copy to its OWN list in one durable save
   (never the sign-out's one folder slot, never its unfinished list). Any failure removes what it made, and the
   decision changes nothing.
-- Settings › Sync lists every kept copy, oldest first, until the person dismisses it. Dismiss forgets the copy from
-  the list and never deletes it. "Show in Finder" reveals only a copy the list holds.
+- The list is kept per account. Settings › Sync and Finder shows the account that is open its five newest folders, until
+  the person dismisses them. Dismiss forgets the folder from the list and never deletes it. "Show in Finder" reveals
+  only a folder the list holds.
 - A decision that changed something signals the File Provider (Finder reads the item again; a signal the bridge gate
   does not deliver is owed to the next tick) and tells an open Sync tab to read its rows again.
 
 ### 10. 0.8.x data on a Mac at the in-place upgrade
 A Mac on 0.8.x may hold all four keys in `desktop.toml`: `kept_unsynced_folder`, `kept_unsent_folder`,
-`kept_unsent_unfinished`, `kept_conflict_copies`. The engine's settings type already reads every one of them
+`kept_unsent_unfinished`, `kept_conflict_copies`. The engine's settings type reads every one of them
 (`crates/beebeeb-engine/src/config/types.rs`, the `kept_*` fields). The native macOS app must show each non-empty
 one in Settings › Sync and let the person dismiss it (forget, never delete); where a row offers "Show in Finder", it
 reveals only that row's saved folder or listed copy. Rules 7–9.

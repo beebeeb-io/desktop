@@ -57,11 +57,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use beebeeb_engine::account::SessionGeneration;
+use beebeeb_engine::app::drafts_home::DraftsHome;
 use beebeeb_engine::app::photos_api::ThumbCut;
 use beebeeb_engine::app::viewer_api::{
     LocalCopy, OnThisPc, OpenFileError, OpenFileFacts, OpenedFile, StagedSave, picture_at_half,
 };
-use beebeeb_engine::app::viewer_edit_api::{EditFacts, EditRefused, NewCopy, SaveEnd};
+use beebeeb_engine::app::viewer_edit_api::{EditFacts, EditRefused, NewCopy, NotHere, SaveEnd};
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::file_ops;
 use beebeeb_engine::preview_store::PictureSlot;
@@ -73,7 +74,7 @@ use beebeeb_office_protocol::office::{EditKind, EditOp, HitMode, Template};
 use crate::frames::viewers::kinds::{self, PdfDoc, PhotoDoc, Picture, Viewer};
 #[allow(unused_imports)] // the text readers moved to `viewer_text.rs`; tests reach them through `super::*`.
 use crate::frames::viewers::source::{
-    Body, Cut, Details, EditAnswer, Elsewhere, Keep, MdDoc, NoPreview, OpenError, OpenFile, Origin, PageState, SaveOutcome,
+    Beside, Body, Cut, Details, EditAnswer, Elsewhere, Keep, MdDoc, NoPreview, OpenError, OpenFile, Origin, PageState, SaveOutcome,
     Settled, Stopped, TextDoc, Truncated, ViewerSource, plain_lines,
 };
 
@@ -133,6 +134,12 @@ pub const SHOWN_LINES: usize = 500;
 pub const SHOWN_BYTES: usize = 64_000;
 /// A Markdown note over this is shown as its text, not rendered (the note is parsed whenever it is drawn).
 pub const MARKDOWN_RENDER_MAX: usize = 256_000;
+
+/// What a new file at the account's own top level is made of ([`ViewerEngine::save_at_the_top`]).
+pub enum AtTheTop<'a> {
+    Text(&'a str),
+    Office(&'a zeroize::Zeroizing<Vec<u8>>),
+}
 
 /// What the adapter asks of the engine. The running app's is [`LiveViewerEngine`]; the tests' is a double with
 /// hooks, so each rule here is tested without a network.
@@ -298,6 +305,14 @@ pub trait ViewerEngine: Send + Sync + 'static {
     }
     /// [`Engine::viewer_opening_starts_over`]: Keep theirs, the window holds nothing of the opening's earlier saves.
     fn starts_over(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) {}
+    /// [`Engine::viewer_opening_restores`]. Memory only.
+    fn restores(&self, _session: SessionGeneration, _file_id: &str, _opening: u64, _after: Option<&str>) -> bool {
+        false
+    }
+    /// [`Engine::viewer_unlanded_save`]. Memory only.
+    fn unlanded_save(&self, _session: SessionGeneration, _file_id: &str, _opening: u64) -> Option<String> {
+        None
+    }
     /// [`Engine::save_office_for`], under the engine's opening `opening`. A worker's.
     fn save_office(
         &self,
@@ -378,6 +393,25 @@ pub trait ViewerEngine: Send + Sync + 'static {
     ) -> Result<(), beebeeb_engine::app::office_recovery::RecoveryRefused> {
         Err(beebeeb_engine::app::office_recovery::RecoveryRefused::NotSignedIn)
     }
+    /// [`Engine::follow_landed_snapshot_for`]. A worker's.
+    fn recovery_follow(
+        &self,
+        _session: SessionGeneration,
+        _file_id: &str,
+    ) -> Result<(), beebeeb_engine::app::office_recovery::RecoveryRefused> {
+        Ok(())
+    }
+    /// [`Engine::drafts_go_home`]. A worker's. Default: nothing to do.
+    fn drafts_go_home(
+        &self,
+        _session: SessionGeneration,
+        _ids: &[String],
+        _since: std::time::Instant,
+        _device: &str,
+        _hhmm: &str,
+    ) -> DraftsHome {
+        DraftsHome::Done(0)
+    }
     /// [`Engine::save_text_copy_for`], for the opening `opening` that answers. A worker's.
     fn save_copy(
         &self,
@@ -387,6 +421,21 @@ pub trait ViewerEngine: Send + Sync + 'static {
         _device: &str,
         _hhmm: &str,
         _opening: u64,
+    ) -> Result<NewCopy, EditRefused> {
+        Err(EditRefused::Failed)
+    }
+    /// [`Engine::not_here_any_more`]. A worker's. Default: not known.
+    fn not_here(&self, _session: SessionGeneration, _file_id: &str) -> Option<NotHere> {
+        None
+    }
+    /// [`Engine::save_text_at_the_top_for`] or [`Engine::save_office_at_the_top_for`]. A worker's.
+    fn save_at_the_top(
+        &self,
+        _session: SessionGeneration,
+        _name: &str,
+        _bytes: AtTheTop<'_>,
+        _device: &str,
+        _hhmm: &str,
     ) -> Result<NewCopy, EditRefused> {
         Err(EditRefused::Failed)
     }
@@ -842,6 +891,24 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         self.engine.save_text_copy_for(session, file_id, text, device, hhmm, opening)
     }
 
+    fn not_here(&self, session: SessionGeneration, file_id: &str) -> Option<NotHere> {
+        self.engine.not_here_any_more(session, file_id)
+    }
+
+    fn save_at_the_top(
+        &self,
+        session: SessionGeneration,
+        name: &str,
+        bytes: AtTheTop<'_>,
+        device: &str,
+        hhmm: &str,
+    ) -> Result<NewCopy, EditRefused> {
+        match bytes {
+            AtTheTop::Text(text) => self.engine.save_text_at_the_top_for(session, name, text, device, hhmm),
+            AtTheTop::Office(bytes) => self.engine.save_office_at_the_top_for(session, name, bytes, device, hhmm),
+        }
+    }
+
     fn received(&self, session: SessionGeneration, file_id: &str) -> bool {
         self.engine.came_through_a_request(session, file_id)
     }
@@ -870,6 +937,14 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
 
     fn starts_over(&self, session: SessionGeneration, file_id: &str, opening: u64) {
         self.engine.viewer_opening_starts_over(session, file_id, opening)
+    }
+
+    fn restores(&self, session: SessionGeneration, file_id: &str, opening: u64, after: Option<&str>) -> bool {
+        self.engine.viewer_opening_restores(session, file_id, opening, after)
+    }
+
+    fn unlanded_save(&self, session: SessionGeneration, file_id: &str, opening: u64) -> Option<String> {
+        self.engine.viewer_unlanded_save(session, file_id, opening)
     }
 
     fn save_office(
@@ -953,6 +1028,25 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
         file_id: &str,
     ) -> Result<(), beebeeb_engine::app::office_recovery::RecoveryRefused> {
         self.engine.discard_office_snapshot_for(session, file_id)
+    }
+
+    fn recovery_follow(
+        &self,
+        session: SessionGeneration,
+        file_id: &str,
+    ) -> Result<(), beebeeb_engine::app::office_recovery::RecoveryRefused> {
+        self.engine.follow_landed_snapshot_for(session, file_id)
+    }
+
+    fn drafts_go_home(
+        &self,
+        session: SessionGeneration,
+        ids: &[String],
+        since: std::time::Instant,
+        device: &str,
+        hhmm: &str,
+    ) -> DraftsHome {
+        self.engine.drafts_go_home(session, ids, since, device, hhmm)
     }
 }
 
@@ -1045,6 +1139,8 @@ pub struct EngineViewerSource<E: ViewerEngine> {
     office: viewer_office::Office,
     /// The text editor's draft, while the text editor is open (`viewer_office/text_draft.rs`).
     draft: Option<viewer_office::text_draft::TextDraft>,
+    /// The write the text's kept draft was typed after, from the look that offered it until its Restore.
+    kept_after: std::sync::Mutex<Option<String>>,
 }
 
 impl<C: CredentialStores + 'static> EngineViewerSource<LiveViewerEngine<C>> {
@@ -1375,6 +1471,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             media: viewer_media::Media::default(),
             office: viewer_office::Office::default(),
             draft: None,
+            kept_after: Default::default(),
         }
     }
 
@@ -1615,6 +1712,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                                 Ok(read) => (read.session, read.bytes, read.origin),
                                 Err(error) => return (Err(error), None),
                             };
+                        // Before the text is on screen and its draft is looked at. Refused: the draft asks once more
+                        // than it had to.
+                        if matches!(shows, Shows::Text | Shows::Markdown) {
+                            let _ = engine.recovery_follow(session, &file_id);
+                        }
                         // A picture with no server thumbnail gets one made from these bytes (on a worker of its own).
                         if !cancel.load(Ordering::SeqCst) {
                             engine.opened(session, &file_id, &bytes);
@@ -2063,8 +2165,8 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         self.office_settled(file_id)
     }
 
-    fn saved_beside(&mut self) -> bool {
-        self.changes.beside.swap(false, Ordering::SeqCst)
+    fn saved_beside(&mut self) -> Option<Beside> {
+        self.changes.take_beside()
     }
 
     fn can_edit(&self, file_id: &str) -> bool {
@@ -2149,7 +2251,11 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
 
     fn draft_saved(&mut self, sent: &str, base: u32) {
         if let Some(draft) = &self.draft {
-            draft.saved(sent, i64::from(base));
+            let after = self
+                .open
+                .as_ref()
+                .and_then(|open| self.engine.unlanded_save(open.session, &open.file_id, open.epoch));
+            draft.saved(sent, i64::from(base), after);
         }
     }
 
@@ -2179,6 +2285,10 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
     fn recovery_pending(&self) -> Vec<(String, String)> {
         let pending = self.office_recovery_pending();
         pending.into_iter().map(|kept| (kept.file_id, kept.at)).collect()
+    }
+
+    fn drafts_go_home(&self, ids: Vec<String>) {
+        self.office_drafts_go_home(ids);
     }
 
     fn save_document(&mut self, file_id: &str, base: u32) -> SaveOutcome {

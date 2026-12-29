@@ -77,6 +77,8 @@ pub fn spawn(bridge: Arc<EngineBridge>, sync_root: PathBuf) -> Option<WatcherHan
         "sync-root upload driver started (CF NOTIFY dispatch + enumeration scan)"
     );
 
+    // Before the first queue step: what was put back while the app was closed is looked at first.
+    bridge.trash_hold.scans_run(true);
     tokio::spawn(debounce_loop(
         bridge.clone(),
         sync_root.clone(),

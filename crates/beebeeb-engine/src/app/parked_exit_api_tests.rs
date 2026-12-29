@@ -10,11 +10,14 @@ use super::*;
 use crate::account::SessionTransition;
 use crate::account_binding::Identity;
 use crate::app::EngineConfig;
+use crate::config::CONFIG_DIR_OVERRIDE;
 use crate::host::ChannelHost;
 use crate::identity::TEST;
 use crate::session::Session;
 use crate::signin::memory_store::MemoryCredentials;
-use crate::state_db::{FileEntry, FileStatus, ItemKind, StateDb};
+use crate::state_db::{
+    FileContractState, FileEntry, FileStatus, ItemKind, Namespace, PERMISSION_READ, StateDb,
+};
 use crate::test_api::FakeApi;
 use crate::test_api::fake_account::{FakeAccount, TEST_PHRASE, account_handler};
 
@@ -167,6 +170,186 @@ fn keep_the_other_keeps_this_pcs_bytes_in_changes_not_sent_then_the_write_goes()
         "under the file's own path"
     );
     assert!(!still_queued(&rig), "then the write goes");
+}
+
+/// Run `test` with a settings file of its own.
+fn with_own_settings(test: impl FnOnce()) {
+    let settings = tempfile::tempdir().unwrap();
+    CONFIG_DIR_OVERRIDE.sync_scope(settings.path().to_path_buf(), test);
+}
+
+/// Keep the other for `op`; the folder of its event, as Settings names it.
+fn keep_the_other(rig: &Rig, op: &str) -> String {
+    let done = rig
+        .engine
+        .settle_parked_with(rig.session, op, ParkedPick::KeepOther, Some(1), "PC", Some(&rig.kept))
+        .unwrap();
+    let Settled::KeptOther { kept } = done else {
+        panic!("kept the other: {done:?}")
+    };
+    let event = kept.strip_prefix(&rig.kept).unwrap().components().next().unwrap();
+    rig.kept.join(event).to_string_lossy().into_owned()
+}
+
+/// A second file with a parked save, `parked-2`, beside the one of [`rig`].
+fn park_a_second(rig: &Rig) {
+    const SECOND: &str = "a0000000-0000-4000-8000-000000002531";
+    let staged = rig.staged.with_file_name("staged-copy-2");
+    std::fs::write(&staged, THIS_PC).unwrap();
+    rig.engine
+        .local_state_for_changes()
+        .unwrap()
+        .with(|db| {
+            db.upsert_file(&FileEntry {
+                file_id: SECOND.into(),
+                path: "Invented/second.txt".into(),
+                status: FileStatus::Error,
+                size_bytes: 10,
+                modified_at: 1_794_000_000,
+                content_hash: None,
+                remote_updated_at: 1_794_000_000,
+                parent_id: None,
+                item_kind: ItemKind::File,
+            })
+            .unwrap();
+            db.test_execute(&format!(
+                "UPDATE files SET current_version = 1 WHERE file_id = '{SECOND}'"
+            ))
+            .unwrap();
+            db.test_execute(&format!(
+                "INSERT INTO operation_queue (op_id, kind, file_id, target_path, metadata_json, payload_path,
+                                              base_version, attempts, max_attempts, next_retry_at, last_error,
+                                              last_error_class, created_at, updated_at, write_id, write_origin)
+                 VALUES ('parked-2', 'upload_version', '{SECOND}', 'Invented/second.txt', '{{}}', '{}', 1,
+                         25, 25, 0, 'permission_denied', 'permission_denied', 5, 5, 'w-parked-2', 'minted')",
+                staged.to_string_lossy()
+            ))
+            .unwrap();
+        })
+        .unwrap();
+}
+
+#[test]
+fn the_folder_of_a_kept_version_is_named_until_it_is_dismissed() {
+    with_own_settings(|| {
+        let rig = rig("permission_denied", true);
+        let first = keep_the_other(&rig, "parked");
+        assert_eq!(
+            rig.engine.kept_unsent_folders_for(rig.session),
+            [(first.clone(), true)]
+        );
+        let held = files_under(std::path::Path::new(&first));
+        assert_eq!(held.len(), 1);
+        assert_eq!(std::fs::read(&held[0]).unwrap(), THIS_PC);
+
+        park_a_second(&rig);
+        let second = keep_the_other(&rig, "parked-2");
+        assert_ne!(first, second, "each keep has a folder of its own");
+        assert_eq!(
+            rig.engine.kept_unsent_folders_for(rig.session),
+            [(second.clone(), true), (first.clone(), true)]
+        );
+
+        rig.engine.forget_kept_unsent_folder_for(rig.session, &second).unwrap();
+        assert_eq!(
+            rig.engine.kept_unsent_folders_for(rig.session),
+            [(first, true)]
+        );
+        assert!(std::path::Path::new(&second).is_dir(), "the folder stays");
+    });
+}
+
+#[test]
+fn another_account_is_not_shown_the_folder_of_a_kept_version() {
+    with_own_settings(|| {
+        let rig = rig("permission_denied", true);
+        let folder = keep_the_other(&rig, "parked");
+        sign_out(&rig.engine);
+        let (other, _phrase) = FakeAccount::register("another@example.eu", "an invented password", TEST_PHRASE);
+        let session = sign_in(&rig.engine, &other);
+        assert!(rig.engine.kept_unsent_folders_for(session).is_empty());
+        rig.engine.forget_kept_unsent_folder_for(session, &folder).unwrap();
+        sign_out(&rig.engine);
+        let again = sign_in(&rig.engine, &rig.account);
+        assert_eq!(rig.engine.kept_unsent_folders_for(again), [(folder, true)]);
+    });
+}
+
+/// The settings file cannot be written: no copy stays that nobody is told of, and the change is still listed.
+#[test]
+fn a_kept_version_that_cannot_be_noted_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_folder = dir.path().join("a-file");
+    std::fs::write(&not_a_folder, b"x").unwrap();
+    let rig = rig("permission_denied", true);
+    CONFIG_DIR_OVERRIDE.sync_scope(not_a_folder, || {
+        assert_eq!(
+            rig.engine
+                .settle_parked_with(
+                    rig.session,
+                    "parked",
+                    ParkedPick::KeepOther,
+                    Some(1),
+                    "PC",
+                    Some(&rig.kept)
+                )
+                .unwrap_err(),
+            SettleRefused::CopyFailed
+        );
+    });
+    assert!(still_queued(&rig));
+    assert!(files_under(&rig.kept).is_empty(), "the copy went again");
+    assert_eq!(std::fs::read(&rig.staged).unwrap(), THIS_PC);
+}
+
+/// The file is in a folder somebody else shared, where the account may only look.
+fn in_a_shared_folder(rig: &Rig) {
+    let share = "a0000000-0000-4000-8000-0000000025aa";
+    let shared = |contract: &mut FileContractState| {
+        contract.namespace = Namespace::SharedWithMe;
+        contract.shared_root_id = Some(share.into());
+        contract.permission_bits = PERMISSION_READ;
+    };
+    rig.engine
+        .local_state_for_changes()
+        .unwrap()
+        .with(|db| {
+            let mut row = db.get_file(FILE).unwrap().unwrap();
+            row.path = "Shared with me/Invented/notes.txt".into();
+            let folder = FileEntry {
+                file_id: share.into(),
+                path: "Shared with me/Invented".into(),
+                status: FileStatus::Local,
+                size_bytes: 0,
+                item_kind: ItemKind::Folder,
+                ..row.clone()
+            };
+            db.upsert_file_with_contract(&folder, |contract| {
+                shared(contract);
+                contract.item_kind = ItemKind::Folder;
+            })
+            .unwrap();
+            db.upsert_file_with_contract(&row, |contract| {
+                shared(contract);
+                contract.parent_id = Some(share.into());
+                contract.current_version = 1;
+            })
+            .unwrap();
+        })
+        .unwrap();
+}
+
+/// Keep both on a change the folder does not take any more says that the new file is not beside the original.
+#[test]
+fn keep_both_on_a_refused_change_says_that_the_file_is_in_the_own_files() {
+    let rig = rig("permission_denied", true);
+    in_a_shared_folder(&rig);
+    let done = rig
+        .engine
+        .settle_parked_with(rig.session, "parked", ParkedPick::KeepBoth, Some(1), "PC", Some(&rig.kept))
+        .unwrap();
+    assert_eq!(done, Settled::KeptBoth { beside: false });
+    assert!(!still_queued(&rig));
 }
 
 #[test]

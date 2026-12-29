@@ -6,7 +6,8 @@
 //!   file's version the row was read at. Keep the other first copies this PC's bytes into "Changes not sent" (on
 //!   Windows and Linux the account's own folder in the engine's local state folder, `changes_not_sent_in`; on macOS
 //!   the sign-out keep's place), an event folder named for the time, the file's path under it, as the macOS keep lays
-//!   it out; it checks the copy is listed whole under the name meant, and only then lets the write go.
+//!   it out; it checks the copy is listed whole under the name meant, notes the event folder for the account
+//!   (`config/kept_unsent.rs`, shown in Settings), and only then lets the write go.
 //! - Remove from the list: `StateDb::remove_parked_without_bytes`, only while no bytes of the change are on this PC.
 //! - 0.9.4, for what this device holds and does not send (`held:…`, no queued change): Keep both on a held edit and
 //!   Upload as a new file; 0.9.5: Download again (`engine_bridge/held_exits.rs`).
@@ -24,8 +25,10 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use crate::account::SessionGeneration;
+use crate::account_binding::Identity;
 use crate::api_client::ApiClient;
 use crate::app::{CredentialStores, Engine, LocalStateRefused};
+use crate::config::DesktopConfig;
 use crate::engine_bridge::{EngineBridge, HeldSettled, ParkedChoice, ParkedResolution};
 use crate::state_db::RemoveParked;
 
@@ -53,8 +56,9 @@ pub enum Settled {
     SentAgain,
     /// Keep the other: this PC's bytes are kept in "Changes not sent" (`kept`), and the file reads Beebeeb's version.
     KeptOther { kept: PathBuf },
-    /// Keep both: this PC's bytes are queued as a new file beside the original.
-    KeptBoth,
+    /// Keep both: this PC's bytes are queued as a new file, `beside` the original, else at the top of the account's own
+    /// files.
+    KeptBoth { beside: bool },
     /// Upload as a new file: its bytes are in a new file beside it, which is sent.
     SentAsNew,
     /// Download again: the part on this device is given up; the file is fetched now, or when it is opened.
@@ -342,6 +346,7 @@ impl<C: CredentialStores> Engine<C> {
         let hhmm = chrono::Local::now().format("%H.%M").to_string();
         let event = crate::sign_out::kept_names::event_folder_name(chrono::Local::now());
         let mut copy_failed = false;
+        let owner = self.session_identity().ok();
         let done = state
             .with_shared(|db| {
                 let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
@@ -349,7 +354,11 @@ impl<C: CredentialStores> Engine<C> {
                 let mut keep_copy = |source: &Path, rel: &str| -> anyhow::Result<PathBuf> {
                     let kept = kept_root
                         .ok_or_else(|| io::Error::other("no folder for kept changes"))
-                        .and_then(|root| keep_in_changes_not_sent(root, &event, op_id, rel, source));
+                        .and_then(|root| {
+                            let kept = keep_in_changes_not_sent(root, &event, op_id, rel, source)?;
+                            self.note_kept_copy(owner.as_ref(), root, &kept)?;
+                            Ok(kept)
+                        });
                     copy_failed = kept.is_err();
                     Ok(kept?)
                 };
@@ -361,13 +370,37 @@ impl<C: CredentialStores> Engine<C> {
             Ok(ParkedResolution::KeptOther { kept_copy }) => Settled::KeptOther {
                 kept: PathBuf::from(kept_copy),
             },
-            Ok(ParkedResolution::KeptBoth { .. }) => Settled::KeptBoth,
+            Ok(ParkedResolution::KeptBoth { beside, .. }) => Settled::KeptBoth { beside },
             Ok(ParkedResolution::Moved) => return Ok(Settled::Moved),
             Err(_) if copy_failed => return Err(SettleRefused::CopyFailed),
             Err(_) => return Err(SettleRefused::Failed),
         };
         self.request_resnapshot();
         Ok(settled)
+    }
+
+    /// Note the event folder of `kept`, a copy [`keep_in_changes_not_sent`] just made under `root`, for `owner`: Settings
+    /// names it from then on, also after a stop. The folder is read from `kept` (it may be `event (2)`). When it cannot be
+    /// noted, the event folder goes again (it is new, and only holds a copy of bytes still in the queue).
+    fn note_kept_copy(&self, owner: Option<&Identity>, root: &Path, kept: &Path) -> io::Result<()> {
+        let event_dir = kept
+            .strip_prefix(root)
+            .ok()
+            .and_then(|inside| inside.components().next())
+            .map(|first| root.join(first))
+            .ok_or_else(|| io::Error::other("the kept copy is in no folder of its own"))?;
+        let noted = owner.zip(event_dir.to_str()).is_some_and(|(owner, folder)| {
+            DesktopConfig::update_for(self.identity, |config| {
+                let noted = config.note_kept_copy(owner, folder.to_string());
+                (noted, noted)
+            })
+            .unwrap_or(false)
+        });
+        if !noted {
+            let _ = std::fs::remove_dir_all(&event_dir);
+            return Err(io::Error::other("the folder of the kept copy could not be noted"));
+        }
+        Ok(())
     }
 
     /// 0.9.4: `pick` for a row of what this device holds and does not send. The scan sends the new file; the engine is
@@ -396,7 +429,7 @@ impl<C: CredentialStores> Engine<C> {
                 let file_id = problem.strip_prefix("held:").unwrap_or(problem);
                 (
                     bridge.keep_held_edit_beside(&root, file_id, shown, device, &hhmm),
-                    Settled::KeptBoth,
+                    Settled::KeptBoth { beside: true },
                 )
             }
             (ParkedPick::DownloadAgain, None, _) => {

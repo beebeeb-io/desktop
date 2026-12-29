@@ -189,15 +189,22 @@ fn landed(rig: &Rig, op_id: &str, version: i64) {
     set_version(&rig.db, version);
 }
 
-/// The session's turn moves on, as at a lock: every record of the openings is dropped. The same window goes on after it,
-/// under a new opening.
+/// The session's turn moves on, as at a lock: every record of the openings is dropped.
+fn session_moves_on(engine: &TestEngine) {
+    let _writes = engine.writes.write().unwrap();
+    engine
+        .acct
+        .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
+}
+
+/// The session's turn moves on, and the same window goes on after it under a new opening.
 fn lock_and_unlock(rig: &mut Rig) {
-    {
-        let _writes = rig.engine.writes.write().unwrap();
-        rig.engine
-            .acct
-            .advance_session_generation_holding_session_write_lock(SessionTransition::Write);
-    }
+    session_moves_on(&rig.engine);
+    window_goes_on(rig);
+}
+
+/// The same window goes on for the session of now, under a new opening.
+fn window_goes_on(rig: &mut Rig) {
     let earlier = rig.opening;
     rig.session = rig.engine.session_turn();
     rig.opening = rig.engine.viewer_opening(rig.session, DOC);
@@ -350,6 +357,71 @@ fn a_save_that_landed_under_a_lock_is_the_openings_own() {
     assert_eq!(end, Ok(SaveEnd::Queued { base: 5 }));
 }
 
+/// The session moves on right after a save was stored: the save is answered as stored, and the opening that goes on knows
+/// it as its own, so the next save goes after it.
+#[test]
+fn a_save_stored_as_the_lock_comes_is_answered_as_stored() {
+    let mut rig = rig();
+    let engine = rig.engine.clone();
+    AFTER_ACCEPT.with(|act| *act.borrow_mut() = Some(Box::new(move || session_moves_on(&engine))));
+    let end = rig
+        .engine
+        .save_office_for(rig.session, DOC, &package("mine"), 4, rig.opening);
+    assert_eq!(end, Ok(SaveEnd::Queued { base: 4 }));
+    assert_ne!(rig.engine.session_turn(), rig.session, "the session moved on during the save");
+    let first = op_ids(&rig);
+    assert_eq!(first.len(), 1, "stored once");
+    window_goes_on(&mut rig);
+    let second = save(&rig, "typed", 4);
+    assert_eq!(op_ids(&rig), vec![first[0].clone(), second]);
+}
+
+/// A save of the opening `epoch`, noted after the session of that opening ended.
+fn late_save(session: SessionGeneration, epoch: u64) -> QueuedSave {
+    QueuedSave {
+        session,
+        epoch,
+        base: 4,
+        op_id: "an-invented-late-op".into(),
+        token: None,
+        elsewhere: false,
+    }
+}
+
+/// The ops the opening on screen knows, and those its record still has to ask about.
+fn known(rig: &Rig) -> (Vec<String>, Vec<String>) {
+    let store = &rig.engine.acct.viewer_saves;
+    let all = store.0.lock().unwrap();
+    let record = all.get(DOC).filter(|saves| saves.epoch == rig.opening).expect("the opening's record");
+    let carried = record.carried.iter().map(|save| save.op_id.clone()).collect();
+    drop(all);
+    (store.ops_of(DOC, rig.opening), carried)
+}
+
+/// A save noted under the opening before a lock, once the window went on under a new one: it is the new one's too, once.
+#[test]
+fn a_save_noted_late_reaches_the_opening_that_goes_on() {
+    let mut rig = rig();
+    let late = late_save(rig.session, rig.opening);
+    lock_and_unlock(&mut rig);
+    for _ in 0..2 {
+        assert!(!remember_queued(&rig.engine.acct.viewer_saves, DOC, late.clone()), "the earlier record is gone");
+        let once = vec![late.op_id.clone()];
+        assert_eq!(known(&rig), (once.clone(), once));
+    }
+}
+
+/// An opening that shows the other version now gets no save of the opening before it, however late that is noted.
+#[test]
+fn an_opening_that_started_over_gets_no_late_save() {
+    let mut rig = rig();
+    let late = late_save(rig.session, rig.opening);
+    lock_and_unlock(&mut rig);
+    rig.engine.viewer_opening_starts_over(rig.session, DOC, rig.opening);
+    remember_queued(&rig.engine.acct.viewer_saves, DOC, late);
+    assert_eq!(known(&rig), (Vec::new(), Vec::new()));
+}
+
 /// Two saves on their way at a lock, the first of them landed: its version is the window's own, the second is still
 /// waited for, and a third goes after it.
 #[test]
@@ -478,4 +550,47 @@ fn an_accept_that_writes_nothing_leaves_the_refused_save() {
     assert_eq!(outcome, AcceptOutcome::CopyGone);
     assert!(released.is_empty());
     assert_eq!(op_ids(&rig), vec![first]);
+}
+
+#[test]
+fn the_save_that_is_typed_after_is_named_until_it_landed() {
+    let mut rig = rig();
+    let named = |rig: &Rig| rig.engine.viewer_unlanded_save(rig.session, DOC, rig.opening);
+    assert_eq!(named(&rig), None, "nothing saved");
+    let op = save(&rig, "mine", 4);
+    let write = rig.db.held_write(DOC).unwrap().expect("the save's write").write_id;
+    assert_eq!(named(&rig), Some(write.clone()));
+    lock_and_unlock(&mut rig);
+    assert_eq!(named(&rig), Some(write), "a lock changes nothing of it");
+    landed(&rig, &op, 5);
+    rig.engine.edit_facts_for(rig.session, DOC, rig.opening).unwrap();
+    assert_eq!(named(&rig), None);
+}
+
+#[test]
+fn a_draft_typed_after_a_save_names_the_version_it_became() {
+    use crate::app::office_recovery::{RecoveryEntry, split_after, stamp_draft};
+    let rig = rig();
+    let op = save(&rig, "mine", 4);
+    let write = rig.db.held_write(DOC).unwrap().expect("the save's write").write_id;
+    let typed = package("typed");
+    rig.engine
+        .put_office_snapshot_for(rig.session, DOC, 4, &stamp_draft(Some(&write), None, &typed))
+        .unwrap();
+    let entry = || -> RecoveryEntry {
+        let entries = rig.engine.office_snapshots_for(rig.session).unwrap();
+        entries.into_iter().find(|entry| entry.file_id == DOC).expect("the draft")
+    };
+    let kept = entry();
+    rig.engine.follow_landed_snapshot_for(rig.session, DOC).unwrap();
+    assert_eq!(entry(), kept, "the save still waits");
+    assert_eq!(kept.base, 4);
+
+    landed(&rig, &op, 5);
+    rig.engine.follow_landed_snapshot_for(rig.session, DOC).unwrap();
+    let followed = entry();
+    assert_eq!((followed.base, followed.saved_at), (5, kept.saved_at));
+    let plain = rig.engine.take_office_snapshot_for(rig.session, DOC).unwrap();
+    assert_eq!(split_after(&plain), (None, typed.as_slice()));
+    rig.engine.discard_office_snapshot_for(rig.session, DOC).unwrap();
 }

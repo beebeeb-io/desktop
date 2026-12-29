@@ -252,17 +252,21 @@ impl<E: Decisions> FoundWhilePausedSource<E> {
         let (engine, tx) = (self.engine.clone(), self.tx.clone());
         on_worker("kept-folders", move || {
             let turn = engine.turn();
-            let there = |folder: &str| std::path::Path::new(folder).is_dir();
-            let unsent = engine.unsent_folders(turn).into_iter().filter(|(folder, _)| there(folder));
-            let kept = engine.kept_folder(turn).ok().map(|folder| folder.to_string_lossy().into_owned());
-            let folders = unsent
-                .map(|(folder, own)| (if own { Which::Unsent } else { Which::UnsentOfSomebody }, folder))
-                .chain(kept.map(|folder| (Which::NotUploaded, folder)))
-                .map(|(which, folder)| KeptFolder { which, folder })
-                .collect();
-            let _ = tx.send(Answer::Folders(turn, folders));
+            let _ = tx.send(Answer::Folders(turn, folders_now(&*engine, turn)));
         });
     }
+}
+
+/// The kept folders that are there now, as lines. BLOCKS (the disk): a worker's.
+fn folders_now<E: Decisions>(engine: &E, turn: SessionGeneration) -> Vec<KeptFolder> {
+    let there = |folder: &str| std::path::Path::new(folder).is_dir();
+    let unsent = engine.unsent_folders(turn).into_iter().filter(|(folder, _)| there(folder));
+    let kept = engine.kept_folder(turn).ok().map(|folder| folder.to_string_lossy().into_owned());
+    unsent
+        .map(|(folder, own)| (if own { Which::Unsent } else { Which::UnsentOfSomebody }, folder))
+        .chain(kept.map(|folder| (Which::NotUploaded, folder)))
+        .map(|(which, folder)| KeptFolder { which, folder })
+        .collect()
 }
 
 impl<E: Decisions> Here for FoundWhilePausedSource<E> {
@@ -294,8 +298,16 @@ impl<E: Decisions> Here for FoundWhilePausedSource<E> {
     fn dismiss(&mut self, folder: &KeptFolder) {
         let Some(turn) = self.folders_turn else { return };
         self.folders.retain(|held| held != folder);
-        let (engine, folder) = (self.engine.clone(), folder.clone());
-        on_worker("kept-folder-dismiss", move || engine.forget_folder(turn, folder.which, &folder.folder));
+        self.out += 1;
+        let (engine, tx, folder) = (self.engine.clone(), self.tx.clone(), folder.clone());
+        on_worker("kept-folder-dismiss", move || {
+            // One at a time, so the last answer is of the last dismiss.
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            engine.forget_folder(turn, folder.which, &folder.folder);
+            // The next one comes up.
+            let _ = tx.send(Answer::Folders(turn, folders_now(&*engine, turn)));
+        });
     }
 
     fn pump(&mut self) -> Pumped {

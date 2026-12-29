@@ -561,14 +561,15 @@ pub(crate) fn with_startup_guard(status: crate::engine_status::StatusPayload) ->
 /// a sign-out revokes the callback bridge it holds); one that stopped or panicked leaves freeing
 /// held until the next engine start's pass has walked every row.
 #[cfg(target_os = "windows")]
-pub(super) fn spawn_startup_guard(sync_root: PathBuf) {
+pub(super) fn spawn_startup_guard(sync_root: PathBuf, came_last: crate::state_db::CameLast) {
     let generation = crate::unknown_check::STARTUP_GUARD.begin();
     let guard_root = sync_root;
     tokio::spawn(async move {
-        // Win-27: then, once per state database, the repair of the copies 0.9.x left with a zero tail.
+        // Then, once per state database, the zero tail repair; then the files that came here last.
         let pass = tokio::task::spawn_blocking(move || {
             crate::windows_cf::guard_unknown_placeholders(&guard_root, generation);
             crate::windows_cf::repair_zero_tail::repair_once(&guard_root);
+            crate::windows_cf::after_a_stop::look_again(&guard_root, &came_last);
         });
         if let Err(e) = pass.await {
             crate::unknown_check::STARTUP_GUARD.abandon(generation);

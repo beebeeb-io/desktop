@@ -674,17 +674,27 @@ fn row_stamp_at(db: &crate::state_db::StateDb, rel: &str) -> Option<u64> {
     row_seen_at(db, rel).map(|seen| seen.stamp)
 }
 
-/// [`row_stamp_at`], and whether an online-only file alone is there. Never said while any entry is not at its row's place.
+/// [`row_stamp_at`], and whether an online-only file alone is there. While entries wait at other places, only for one at
+/// its own row's place.
 fn row_seen_at(db: &crate::state_db::StateDb, rel: &str) -> Option<crate::state_db::RowSeen> {
     if !db.any_moved_place().ok()? {
         return db.file_row_seen_by_path(rel).ok().flatten();
     }
     let row = db.get_file_by_disk_path(rel).ok().flatten()?;
-    let stamp = db.file_row_stamp_by_path(&row.path).ok().flatten()?;
+    let seen = db.file_row_seen_by_path(&row.path).ok().flatten()?;
     Some(crate::state_db::RowSeen {
-        stamp,
-        online_only: None,
+        stamp: seen.stamp,
+        online_only: seen.online_only.filter(|_| is_at_its_rows_place(db, &row, rel)),
     })
+}
+
+/// Whether the entry at `rel` on disk is where its `row` says, while entries of other items wait at other places. Every
+/// doubt is a no: a line that is not judged, or whose entry is not found, can be about any entry.
+fn is_at_its_rows_place(db: &crate::state_db::StateDb, row: &crate::state_db::FileEntry, rel: &str) -> bool {
+    let rel = rel.trim_matches('/');
+    row.path.trim_matches('/') == rel
+        && matches!(db.any_entry_to_find(), Ok(false))
+        && matches!(db.disk_path_of(&row.file_id, &row.path), Ok(place) if place.trim_matches('/') == rel)
 }
 
 /// Win-32: whether only rows of trashed items are at `file_path`.

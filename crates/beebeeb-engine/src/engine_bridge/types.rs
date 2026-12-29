@@ -332,8 +332,13 @@ pub enum ParkedResolution {
     Rebased { version: i64 },
     /// The Mac's bytes are kept at `kept_copy`, and the system reads the server's version.
     KeptOther { kept_copy: String },
-    /// The Mac's bytes are queued as the new file `name`, beside the original.
-    KeptBoth { file_id: String, name: String },
+    /// The Mac's bytes are queued as the new file `name`.
+    KeptBoth {
+        file_id: String,
+        name: String,
+        /// Next to the original; else in the account's own top level.
+        beside: bool,
+    },
     /// The write moved since the review was read: nothing changed.
     Moved,
 }

@@ -76,7 +76,7 @@ fn ops_in_queue(bridge: &EngineBridge) -> i64 {
 #[test]
 fn keep_the_other_on_a_permission_park_keeps_the_bytes_first() {
     let (dir, bridge, op_id, staged) = parked("permission_denied", 1);
-    assert_eq!(bridge.db.park_exits(&op_id).unwrap(), vec![ParkExit::KeepOther]);
+    assert_eq!(bridge.db.park_exits(&op_id).unwrap(), vec![ParkExit::KeepBoth, ParkExit::KeepOther]);
 
     let mut failing = |_: &Path, _: &str| -> anyhow::Result<PathBuf> { anyhow::bail!("no room to keep it") };
     assert!(
@@ -173,6 +173,7 @@ fn a_widened_choice_keeps_the_old_guards() {
         ("predecessor_lost", ParkedChoice::Remote, ParkExit::KeepOther),
         ("predecessor_lost", ParkedChoice::Both, ParkExit::KeepBoth),
         ("permission_denied", ParkedChoice::Remote, ParkExit::KeepOther),
+        ("permission_denied", ParkedChoice::Both, ParkExit::KeepBoth),
     ] {
         let (dir, bridge, op_id, staged) = parked(class, 1);
         assert!(
@@ -261,7 +262,7 @@ fn rekey_try_again_keeps_base_and_bytes() {
 }
 
 /// Keep both on a lost predecessor queues this PC's bytes as a new file named for this PC and the time, and retires
-/// the write in the same transaction; a refused write (403) is not offered Keep both and is `Moved`.
+/// the write in the same transaction.
 #[test]
 fn keep_both_on_a_lost_predecessor_queues_a_new_file() {
     let (_dir, bridge, op_id, _staged) = parked("predecessor_lost", 1);
@@ -269,7 +270,12 @@ fn keep_both_on_a_lost_predecessor_queues_a_new_file() {
     let done = bridge
         .resolve_parked(&op_id, ParkedChoice::Both, Some(1), &mut keep, "PC", "10.00")
         .unwrap();
-    let ParkedResolution::KeptBoth { file_id, name } = done else {
+    let ParkedResolution::KeptBoth {
+        file_id,
+        name,
+        beside: true,
+    } = done
+    else {
         panic!("kept both: {done:?}")
     };
     assert_eq!(name, "notes (PC, 10.00).txt");
@@ -283,13 +289,143 @@ fn keep_both_on_a_lost_predecessor_queues_a_new_file() {
         THIS_PC,
         "the new file is this PC's bytes"
     );
+}
 
-    let (_dir, bridge, op_id, _staged) = parked("permission_denied", 1);
-    assert_eq!(
-        bridge
-            .resolve_parked(&op_id, ParkedChoice::Both, Some(1), &mut keep, "PC", "10.00")
-            .unwrap(),
-        ParkedResolution::Moved
+/// `FILE` is in a folder somebody else shared, where the account may only look.
+fn in_a_shared_folder(bridge: &EngineBridge) {
+    let share = "25300000-0000-4000-8000-0000000000aa";
+    let folder = FileEntry {
+        file_id: share.into(),
+        path: "Shared with me/Plans".into(),
+        status: FileStatus::Local,
+        size_bytes: 0,
+        modified_at: 1,
+        content_hash: None,
+        remote_updated_at: 1,
+        parent_id: None,
+        item_kind: ItemKind::Folder,
+    };
+    let shared = |contract: &mut FileContractState| {
+        contract.namespace = Namespace::SharedWithMe;
+        contract.shared_root_id = Some(share.into());
+        contract.permission_bits = PERMISSION_READ;
+    };
+    bridge
+        .db
+        .upsert_file_with_contract(&folder, |contract| {
+            shared(contract);
+            contract.item_kind = ItemKind::Folder;
+        })
+        .unwrap();
+    let mut row = bridge.db.get_file(FILE).unwrap().unwrap();
+    row.path = "Shared with me/Plans/notes.txt".into();
+    bridge
+        .db
+        .upsert_file_with_contract(&row, |contract| {
+            shared(contract);
+            contract.parent_id = Some(share.into());
+            contract.current_version = 1;
+        })
+        .unwrap();
+}
+
+/// A change the server refused in a shared folder is not sent into that folder again.
+#[test]
+fn keep_both_on_a_refused_change_makes_the_file_at_the_own_top_level() {
+    let (_dir, bridge, op_id, staged) = parked("permission_denied", 1);
+    in_a_shared_folder(&bridge);
+    let mut keep = |_: &Path, _: &str| -> anyhow::Result<PathBuf> { anyhow::bail!("not asked") };
+    let done = bridge
+        .resolve_parked(&op_id, ParkedChoice::Both, Some(1), &mut keep, "PC", "10.00")
+        .unwrap();
+    let ParkedResolution::KeptBoth {
+        file_id,
+        name,
+        beside: false,
+    } = done
+    else {
+        panic!("kept both: {done:?}")
+    };
+    assert_eq!(name, "notes.txt", "the name is free there");
+    let row = bridge.db.get_file(&file_id).unwrap().unwrap();
+    assert_eq!((row.path.as_str(), row.parent_id), ("notes.txt", None));
+    assert!(bridge.db.get_operation(&op_id).unwrap().is_none(), "the write is retired");
+    assert!(!staged.exists(), "its copy goes after the new one is queued");
+    let copy = bridge.db.list_operations_for_file(&file_id).unwrap().remove(0);
+    assert_eq!(std::fs::read(copy.payload_path.unwrap()).unwrap(), THIS_PC);
+}
+
+/// An operation of `kind` on the file, after what is queued.
+fn queue_after(bridge: &EngineBridge, kind: &str) {
+    let sql = format!("INSERT INTO operation_queue (op_id, kind, file_id) VALUES ('{kind}', '{kind}', '{FILE}')");
+    bridge.db.test_execute(&sql).unwrap();
+}
+
+#[test]
+fn a_download_and_a_pin_do_not_hide_the_ways_out() {
+    for (class, version, exits) in [
+        ("permission_denied", 1, vec![ParkExit::KeepBoth, ParkExit::KeepOther]),
+        ("stale_base", 2, vec![ParkExit::KeepBoth, ParkExit::KeepOther, ParkExit::KeepThisPcs]),
+    ] {
+        let (_dir, bridge, op_id, _staged) = parked(class, version);
+        queue_after(&bridge, "hydrate_file");
+        queue_after(&bridge, "pin_tree");
+        assert_eq!(bridge.db.park_exits(&op_id).unwrap(), exits, "{class}");
+    }
+}
+
+/// A second refused save of the file, after `first`: its write id is `w-second`. `named`: it was made on the first one.
+fn a_second_refused_save(dir: &Path, bridge: &EngineBridge, first: &str, named: bool) -> PathBuf {
+    let copy = dir.join("second");
+    std::fs::write(&copy, b"edited once more").unwrap();
+    let path = copy.to_string_lossy().into_owned();
+    bridge.db.track_staged_payload(&path, Some("viewer-edit"), false).unwrap();
+    let sql = format!(
+        "INSERT INTO operation_queue (op_id, kind, file_id, payload_path, base_version, attempts, max_attempts,
+                                      last_error, last_error_class, write_id, write_origin, after_write_id)
+         SELECT 'second', kind, file_id, '{path}', base_version, max_attempts, max_attempts,
+                'permission_denied', 'permission_denied', 'w-second', 'minted', {}
+         FROM operation_queue WHERE op_id = '{first}'",
+        if named { "write_id" } else { "NULL" }
     );
-    assert!(bridge.db.get_operation(&op_id).unwrap().is_some());
+    bridge.db.test_execute(&sql).unwrap();
+    copy
+}
+
+#[test]
+fn an_older_refused_save_offers_no_try_again_behind_a_newer_refused_one() {
+    let (dir, bridge, op_id, _staged) = parked("permission_denied", 1);
+    a_second_refused_save(dir.path(), &bridge, &op_id, false);
+    assert!(bridge.db.park_exits(&op_id).unwrap().is_empty(), "the newer one is settled first");
+    assert_eq!(
+        bridge.db.park_exits("second").unwrap(),
+        vec![ParkExit::KeepBoth, ParkExit::KeepOther]
+    );
+    // One that only waits for the older one leaves it its way on.
+    bridge
+        .db
+        .test_execute("UPDATE operation_queue SET last_error_class = 'predecessor_parked' WHERE op_id = 'second'")
+        .unwrap();
+    assert_eq!(bridge.db.park_exits(&op_id).unwrap(), vec![ParkExit::TryAgain]);
+}
+
+#[test]
+fn keep_the_other_takes_the_saves_its_change_names() {
+    for named in [true, false] {
+        let (dir, bridge, op_id, staged) = parked("permission_denied", 1);
+        let copy = a_second_refused_save(dir.path(), &bridge, &op_id, named);
+        let kept = dir.path().join("kept");
+        let mut keep = |source: &Path, _: &str| -> anyhow::Result<PathBuf> {
+            std::fs::copy(source, &kept)?;
+            Ok(kept.clone())
+        };
+        let done = bridge
+            .resolve_parked("second", ParkedChoice::Remote, Some(1), &mut keep, "PC", "10.00")
+            .unwrap();
+        assert!(matches!(done, ParkedResolution::KeptOther { .. }), "{done:?}");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"edited once more");
+        assert!(bridge.db.get_operation("second").unwrap().is_none() && !copy.exists());
+        assert_eq!(bridge.db.get_operation(&op_id).unwrap().is_none(), named, "one it does not name stays");
+        assert_eq!(staged.exists(), !named, "and so does its copy");
+    }
 }

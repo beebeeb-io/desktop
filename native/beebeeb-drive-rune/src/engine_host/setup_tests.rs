@@ -48,6 +48,8 @@ struct Fake {
     marked: Mutex<Vec<SessionGeneration>>,
     /// Every notifications write: its session and its value.
     notified: Mutex<Vec<(SessionGeneration, bool)>>,
+    /// How often it was noted that the person said no to open at login.
+    told: AtomicUsize,
     folder: Mutex<Option<PathBuf>>,
     /// The sync folder the settings name.
     settings_folder: Mutex<Result<Option<PathBuf>, SetupRefused>>,
@@ -120,6 +122,7 @@ fn fake() -> Arc<Fake> {
         writes: Mutex::new(Ok(())),
         marked: Mutex::default(),
         notified: Mutex::default(),
+        told: AtomicUsize::new(0),
         folder: Mutex::new(Some(PathBuf::from("an-invented-folder"))),
         // A PC whose settings name the sync folder: the first run has nothing to ask.
         settings_folder: Mutex::new(Ok(Some(PathBuf::from("an-invented-folder")))),
@@ -162,6 +165,9 @@ impl Fake {
 }
 
 impl SetupEngine for Fake {
+    fn mark_start_off_told(&self) {
+        self.told.fetch_add(1, Ordering::SeqCst);
+    }
     fn binds_previews(&self) -> bool {
         self.previews.lock().unwrap().is_some()
     }
@@ -631,10 +637,12 @@ fn open_at_login_is_the_platforms_entry_and_the_answer_is_what_the_entry_is() {
         set.source.take_outcomes(),
         [Outcome::switched(Switch::OpenAtLogin, true, Some(true))]
     );
+    assert_eq!(set.engine.told.load(Ordering::SeqCst), 0, "on is nothing to say");
     set.source.set_open_at_login(false);
     settle(&mut set, 2);
     assert_eq!(set.platform.autostart_writes(), [true, false]);
     assert_eq!(set.source.take_outcomes()[0].now, Some(false));
+    assert_eq!(set.engine.told.load(Ordering::SeqCst), 1, "off is an answer");
 
     // A platform that cannot change the entry: not done, and what is drawn is not the value that was asked for.
     let mut set = set_on(fake(), FakePlatform::unbuilt());
@@ -643,6 +651,7 @@ fn open_at_login_is_the_platforms_entry_and_the_answer_is_what_the_entry_is() {
     let outcome = set.source.take_outcomes().swap_remove(0);
     assert!(!outcome.done);
     assert_ne!(outcome.now, Some(true));
+    assert_eq!(set.engine.told.load(Ordering::SeqCst), 0);
 }
 
 #[test]

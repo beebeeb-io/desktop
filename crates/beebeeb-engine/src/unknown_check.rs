@@ -1246,7 +1246,7 @@ mod tests {
         let production = runner_production();
         let at = |needle: &str| production.find(needle).unwrap_or_else(|| panic!("{needle} not found"));
         let seed = at("crate::windows_cf::seed_placeholders(bridge.clone(), &sync_root);");
-        let guard = at("spawn_startup_guard(sync_root.clone());");
+        let guard = at("spawn_startup_guard(sync_root.clone(), came_last);");
         let tick = at("let mut tick = tokio::time::interval(TICK_INTERVAL);");
         let after = |from: usize, needle: &str| {
             from + production[from..]
@@ -1287,7 +1287,7 @@ mod tests {
         let production = runner_production();
         let at = |needle: &str| production.find(needle).unwrap_or_else(|| panic!("{needle} not found"));
         let seed = at("crate::windows_cf::seed_placeholders(bridge.clone(), &sync_root);");
-        let guard = at("spawn_startup_guard(sync_root.clone());");
+        let guard = at("spawn_startup_guard(sync_root.clone(), came_last);");
         let watcher = at("let _upload_watcher = crate::watcher::spawn(bridge.clone(), sync_root.clone());");
         let tick = at("let mut tick = tokio::time::interval(TICK_INTERVAL);");
         assert!(

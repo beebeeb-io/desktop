@@ -4,8 +4,8 @@
 //!
 //! - The id asked about must be a FILE of the signed-in account's local state, read through the account-bound
 //!   handle first: an id of another account, a folder or an id nothing here holds sends nothing.
-//!   A file in the Backups folder is changed by its backup alone: its versions are listed, a restore is
-//!   [`VersionsRefused::Protected`] and sends nothing.
+//!   A file in the Backups folder is changed by its backup alone: its versions are listed and the list says so
+//!   ([`FileVersions::protected`]), a restore is [`VersionsRefused::Protected`] and sends nothing.
 //! - The list is sorted here, current version first, then the newest; its dates and sizes are the server's.
 //! - A restore makes one more version on the server, so it is sent at most once per call and never repeated: what
 //!   is known of it is said exactly. An answer that came back and refused it is [`VersionsRefused::Call`] (it was
@@ -42,6 +42,8 @@ pub struct FileVersions {
     pub session: SessionGeneration,
     /// The current version first, then the newest first.
     pub versions: Vec<VersionEntry>,
+    /// The file is in a backup: only the backup changes it, so no version of it can be restored here.
+    pub protected: bool,
 }
 
 /// How many versions, never their dates: a `{:?}` prints no content of a file's history.
@@ -50,6 +52,7 @@ impl std::fmt::Debug for FileVersions {
         f.debug_struct("FileVersions")
             .field("session", &self.session)
             .field("versions", &self.versions.len())
+            .field("protected", &self.protected)
             .finish()
     }
 }
@@ -90,6 +93,18 @@ fn kind_of_engine(error: &EngineError) -> AccountCallError {
     }
 }
 
+/// `None`: no such file in this local state. `Some(true)`: a file of a backup, which only the backup changes.
+fn in_a_backup(db: &crate::state_db::StateDb, file_id: &str) -> Option<bool> {
+    match db.get_file(file_id) {
+        Ok(Some(entry)) if !entry.is_dir() => {
+            let own = crate::backup_protect::own_backups();
+            let rel = entry.path.trim_matches('/');
+            Some(crate::backup_protect::protected_reason(db, &own, rel, Mutation::Write).is_some())
+        }
+        _ => None,
+    }
+}
+
 impl<C: CredentialStores> Engine<C> {
     /// The versions of the file `file_id`, from the server (`GET /api/v1/files/{id}/versions`), for the session a
     /// person pressed under (`session` is [`Engine::session_turn`] as the host read it AT THE PRESS). The id must
@@ -104,12 +119,10 @@ impl<C: CredentialStores> Engine<C> {
         if state.session() != session {
             return Err(VersionsRefused::NotSignedIn);
         }
-        let is_file = state
-            .with(|db| matches!(db.get_file(file_id), Ok(Some(entry)) if !entry.is_dir()))
-            .map_err(local)?;
-        if !is_file {
-            return Err(VersionsRefused::NotFound);
-        }
+        let protected = state
+            .with(|db| in_a_backup(db, file_id))
+            .map_err(local)?
+            .ok_or(VersionsRefused::NotFound)?;
         drop(state);
         let id = file_id.to_string();
         let body = self
@@ -123,7 +136,11 @@ impl<C: CredentialStores> Engine<C> {
         if self.acct.while_session_is(&self.writes, session, |_| ()).is_none() {
             return Err(VersionsRefused::NotSignedIn);
         }
-        Ok(FileVersions { session, versions })
+        Ok(FileVersions {
+            session,
+            versions,
+            protected,
+        })
     }
 
     /// WRITES: make the version `version_id` of the file `file_id` the current one
@@ -153,18 +170,7 @@ impl<C: CredentialStores> Engine<C> {
         if state.session() != session {
             return Err(VersionsRefused::NotSignedIn);
         }
-        // `None`: no such file here. `Some(true)`: a file of a backup.
-        let protected = state
-            .with(|db| match db.get_file(file_id) {
-                Ok(Some(entry)) if !entry.is_dir() => {
-                    let own = crate::backup_protect::own_backups();
-                    let rel = entry.path.trim_matches('/');
-                    Some(crate::backup_protect::protected_reason(db, &own, rel, Mutation::Write).is_some())
-                }
-                _ => None,
-            })
-            .map_err(local)?;
-        match protected {
+        match state.with(|db| in_a_backup(db, file_id)).map_err(local)? {
             None => return Err(VersionsRefused::NotFound),
             Some(true) => return Err(VersionsRefused::Protected),
             Some(false) => {}

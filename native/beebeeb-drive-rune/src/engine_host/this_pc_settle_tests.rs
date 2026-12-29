@@ -30,7 +30,7 @@ fn parked(db: &StateDb, op: &str, file_id: &str, class: &str, staged: &str) {
     .unwrap();
 }
 
-/// A PC with one parked change, refused by the server (403): its way out is Keep the other.
+/// A PC with one parked change, refused by the server (403): its ways out are Keep both and Keep the other.
 fn refused_pc() -> (Arc<Fake>, tempfile::TempDir) {
     let fake = Fake::new();
     let dir = tempfile::tempdir().unwrap();
@@ -75,7 +75,7 @@ fn a_parked_change_offers_its_ways_out_and_settles_once_for_the_press() {
     let (fake, _dir) = refused_pc();
     let mut source = EngineThisPcSource::new(fake.clone());
     settle(&mut source);
-    assert_eq!(exits_of(&source, "op-p"), vec![Exit::KeepOther]);
+    assert_eq!(exits_of(&source, "op-p"), vec![Exit::KeepBoth, Exit::KeepOther]);
     assert!(
         !source.problems()[0].can_retry(),
         "no Try again the engine did not list"
@@ -109,7 +109,7 @@ fn a_late_settle_answer_is_dropped() {
     let (fake, _dir) = refused_pc();
     let mut source = EngineThisPcSource::new(fake.clone());
     settle(&mut source);
-    assert_eq!(exits_of(&source, "op-p"), vec![Exit::KeepOther]);
+    assert_eq!(exits_of(&source, "op-p"), vec![Exit::KeepBoth, Exit::KeepOther]);
 
     // Another session (a lock and an unlock, a sign-in) before the window's next pump saw it: the press carries the
     // old one.
@@ -131,7 +131,7 @@ fn a_late_settle_answer_is_dropped() {
     settle(&mut source);
     assert_eq!(
         exits_of(&source, "op-p"),
-        vec![Exit::KeepOther],
+        vec![Exit::KeepBoth, Exit::KeepOther],
         "read again for the session now: still there"
     );
 

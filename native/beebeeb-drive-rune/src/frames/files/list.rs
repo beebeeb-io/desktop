@@ -37,6 +37,11 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
         return skeleton_rows(&columns, s.skeleton_known(), t);
     }
     let count = s.listing.items.len();
+    if s.global.grid.thumbs.real() {
+        // Pictures of rows far out of view are let go; the selected file's stays, the panel shows it.
+        let selected = s.selected.and_then(|i| s.listing.items.get(i)).map(|item| item.id.as_str());
+        s.global.grid.release_far_rows(&s.listing.folder.id, &s.listing.items, selected);
+    }
     let t = *t;
     // What goes up and what comes down, by item: asked of the source once for all the rows drawn.
     let uploads: HashMap<String, UploadState> = s
@@ -130,7 +135,7 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
                                 Some(row) => row,
                                 None => {
                                     let k = format!("row-{shown}");
-                                    let tile = super::long_list::picture_tile(s, &k, item, &t);
+                                    let tile = super::long_list::picture_tile(s, &k, i, item, &t);
                                     let lit = s.is_selected(i) || dropping;
                                     let only_you = s.frames.shared.is_only_yours(&item.id);
                                     file_row_full(
@@ -183,7 +188,12 @@ pub fn rows(s: &State, cx: &mut Cx<State>, t: &Theme) -> El {
                     },
                 )
                 // Its keys are the places: the same for as many rows.
-                .virtual_rows_version((count, s.actions.board_first_row)),
+                .virtual_rows_version((count, s.actions.board_first_row))
+                // The rows around the view ask for their pictures. A folder of a backup draws icons (`protected.rs`):
+                // where it is scrolled to is noted, and nothing is built again for it.
+                .on_visible_rows(|s: &mut State, r: std::ops::Range<usize>| {
+                    s.global.grid.set_rows(r, &s.listing.items) && !s.in_protected_folder()
+                }),
         )
 }
 

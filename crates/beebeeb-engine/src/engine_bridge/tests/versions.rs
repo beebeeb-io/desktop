@@ -289,6 +289,13 @@ pub(super) fn versioned_server_answer(request: &RecordedRequest, s: &mut Version
             return http_json("200 OK", answer);
         }
     }
+    if method == "GET"
+        && path.starts_with("/api/v1/files?")
+        && path.contains("shared_folder_id=")
+        && let Some(items) = &s.in_the_share
+    {
+        return http_json("200 OK", serde_json::json!({ "files": items }));
+    }
     if method == "GET" && path == "/api/v1/shares/invites/incoming" {
         let body = s
             .incoming_invites

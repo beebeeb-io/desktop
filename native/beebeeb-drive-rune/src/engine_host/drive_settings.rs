@@ -355,6 +355,12 @@ pub trait DriveEngine: Send + Sync + 'static {
     fn set_metered_pause(&self, _session: SessionGeneration, _pause: bool) -> Result<(), String> {
         Err("not available".into())
     }
+    /// Nothing is to be said about a Beebeeb that doesn't open at login (`Engine::start_off_told`). A worker's.
+    fn start_off_told(&self) -> bool {
+        true
+    }
+    /// WRITES the settings file: it was said, or chosen (`Engine::tell_start_off`). A worker's.
+    fn tell_start_off(&self) {}
     /// Repair Beebeeb in File Explorer under `session`: sync stops and starts again, which registers the folder.
     /// BLOCKS: a worker's.
     fn repair_explorer(&self, session: SessionGeneration) -> Result<(), ExplorerChangeRefused>;
@@ -426,6 +432,13 @@ impl<C: CredentialStores> DriveEngine for Engine<C> {
     }
     fn syncing(&self) -> bool {
         self.is_syncing()
+    }
+    fn start_off_told(&self) -> bool {
+        Engine::start_off_told(self)
+    }
+    fn tell_start_off(&self) {
+        // Not written: it is said once more at the next start.
+        let _ = Engine::tell_start_off(self);
     }
     fn set_kept(&self, file_id: &str, kept: bool) -> Result<(), String> {
         Engine::set_kept(self, file_id, kept)
@@ -591,6 +604,12 @@ enum Ask {
     /// Whether Beebeeb opens at login, alone: General shows nothing else of this PC.
     AtLogin,
     OpenAtLogin(bool),
+    /// Whether the line that Beebeeb doesn't open at login is to be said.
+    StartNote,
+    /// That line was on screen, or was closed: it is not said again.
+    StartTold,
+    /// "Turn on" in that line.
+    StartOn,
     FreeUp,
     /// The preview store's figures, for Storage's Thumbnails and previews row.
     Previews,
@@ -664,6 +683,8 @@ enum Answer {
     /// The preview store's figures (`None`: it does not answer).
     Previews(Option<PreviewFigures>),
     OpenAtLogin(Option<bool>),
+    /// The line that Beebeeb doesn't open at login, or why turning it on did not work (`None`: nothing to say).
+    StartNote(Option<&'static str>),
     Keep(Keep),
     Insights(Insights, Option<(i64, i64)>),
     /// The account's use and quota, read alone (`Err`: Beebeeb did not say, and why).
@@ -693,6 +714,13 @@ struct Tagged {
     answer: Answer,
 }
 
+/// The line that Beebeeb doesn't open at login: asked once in a run of the app, then what it says.
+enum StartNote {
+    NotAsked,
+    Asked,
+    Known(Option<&'static str>),
+}
+
 /// Drive's settings panes on the real engine. See the module's doc.
 pub struct EngineDriveSettings<E: DriveEngine> {
     engine: Arc<E>,
@@ -710,6 +738,9 @@ pub struct EngineDriveSettings<E: DriveEngine> {
     inbox: mpsc::Receiver<Tagged>,
     on_pc: Option<OnThisPc>,
     open_at_login: Option<bool>,
+    start_note: StartNote,
+    /// The mark was sent to the settings file in this run.
+    start_told: bool,
     usage: Option<(i64, i64)>,
     /// The Trash's item count as Beebeeb last said it (`None`: not read, or not said).
     trash: Option<u64>,
@@ -887,6 +918,8 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             inbox,
             on_pc: None,
             open_at_login: None,
+            start_note: StartNote::NotAsked,
+            start_told: false,
             usage: None,
             trash: None,
             trash_bytes: None,
@@ -932,7 +965,8 @@ impl<E: DriveEngine> EngineDriveSettings<E> {
             previews: super::drive_previews::PreviewsHost::off(),
             thumb_repair: None,
         };
-        // Nothing is read at launch: a pane reads when it opens (`opened`), never before (module doc).
+        // Nothing is read here: a pane reads when it opens (`opened`), and the first `pump` with the vault open asks
+        // whether Beebeeb opens at login.
         source
     }
 
@@ -1333,7 +1367,19 @@ fn run<E: DriveEngine>(
     let refuse = |words| send(Answer::Refused(words));
     let reads = matches!(
         ask,
-        Ask::Tree | Ask::Sizes | Ask::Usage | Ask::Insights | Ask::Trash | Ask::AtLogin | Ask::Bandwidth | Ask::Previews
+        Ask::Tree
+            | Ask::Sizes
+            | Ask::Usage
+            | Ask::Insights
+            | Ask::Trash
+            | Ask::AtLogin
+            | Ask::Bandwidth
+            | Ask::Previews
+            // Nobody's press: nothing about them is refused in words.
+            | Ask::StartNote
+            | Ask::StartTold
+            // A press for this computer, not for an account: it counts also when a lock came right after it.
+            | Ask::StartOn
     );
     if !reads && !still_for(engine, &account) {
         // The account that asked has left, or the vault is locked: nothing is changed for whoever is here now.
@@ -1423,6 +1469,22 @@ fn run<E: DriveEngine>(
             if platform.set_autostart(on).is_err() {
                 log("drive settings: open at login was not changed");
                 refuse(OPEN_AT_LOGIN_FAILED);
+            } else if !on {
+                engine.tell_start_off();
+            }
+            send(Answer::OpenAtLogin(platform.autostart_enabled().ok()));
+        }
+        Ask::StartNote => {
+            let off = !engine.start_off_told() && platform.autostart_left_off().unwrap_or(false);
+            send(Answer::StartNote(off.then_some(crate::frames::global::start_off::WORDS)));
+        }
+        Ask::StartTold => engine.tell_start_off(),
+        Ask::StartOn => {
+            if platform.set_autostart(true).is_ok() {
+                engine.tell_start_off();
+            } else {
+                log("drive settings: open at login was not changed");
+                send(Answer::StartNote(Some(OPEN_AT_LOGIN_FAILED)));
             }
             send(Answer::OpenAtLogin(platform.autostart_enabled().ok()));
         }
@@ -1626,6 +1688,10 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             self.trash_bytes = None;
             self.previews_fig = None;
             self.open_at_login = None;
+            // One that is known stays: over a lock the line comes back, and `start_note` hides it meanwhile.
+            if matches!(self.start_note, StartNote::Asked) {
+                self.start_note = StartNote::NotAsked;
+            }
             self.usage = None;
             self.trash = None;
             self.usage_unreached = false;
@@ -1673,6 +1739,14 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
             }
             changed = true;
         }
+        // Once in a run of the app, as soon as somebody is signed in with the vault open.
+        if matches!(self.start_note, StartNote::NotAsked)
+            && self.seen.0 == GateState::Ready
+            && self.seen.1.is_some()
+            && self.send(Ask::StartNote)
+        {
+            self.start_note = StartNote::Asked;
+        }
         // A sync that ended (the engine's report leaves Syncing, or its first report) may have changed the figures:
         // they are old now, and are worked out again only for the pane that is shown.
         if view.reported != self.reported {
@@ -1698,7 +1772,12 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         }) = self.inbox.try_recv()
         {
             if generation != self.generation {
-                // Asked before the gate or the account changed: dropped, never drawn.
+                // Asked before the gate or the account changed: dropped, never drawn. Only that opening at login was not
+                // changed is kept: it is of this computer, and `start_note` hides it while the vault is locked.
+                if matches!(answer, Answer::StartNote(Some(OPEN_AT_LOGIN_FAILED))) {
+                    self.start_note = StartNote::Known(Some(OPEN_AT_LOGIN_FAILED));
+                    changed = true;
+                }
                 continue;
             }
             if matches!(answer, Answer::Done) {
@@ -1764,12 +1843,14 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
                 Answer::Metered(read) if number >= self.pressed.metered => self.metered_pause = read,
                 Answer::Previews(fig) if number >= self.pressed.previews => self.previews_fig = fig,
                 Answer::OpenAtLogin(on) if number >= self.pressed.at_login => self.open_at_login = on,
+                Answer::StartNote(note) if number >= self.pressed.at_login => self.start_note = StartNote::Known(note),
                 // Asked for before the last press on that control: the press's own answer follows.
                 Answer::Keep(_)
                 | Answer::Bandwidth(_)
                 | Answer::Metered(_)
                 | Answer::Previews(_)
                 | Answer::OpenAtLogin(_)
+                | Answer::StartNote(_)
                 | Answer::Done => {}
                 Answer::Repaired(repair) => self.repair = repair,
                 Answer::Speed(test) => self.speed_test_reported(test),
@@ -1981,7 +2062,39 @@ impl<E: DriveEngine> DriveSettings for EngineDriveSettings<E> {
         if self.change(Ask::OpenAtLogin(on)) {
             self.pressed.at_login = self.sent;
             self.open_at_login = Some(on);
+            self.start_note = StartNote::Known(None);
         }
+    }
+
+    fn start_note(&self) -> Option<&'static str> {
+        let StartNote::Known(Some(words)) = self.start_note else {
+            return None;
+        };
+        self.mine().then_some(words)
+    }
+
+    fn start_note_unseen(&self) -> bool {
+        !self.start_told && self.start_note().is_some()
+    }
+
+    fn start_note_shown(&mut self) {
+        if !self.start_told && self.send(Ask::StartTold) {
+            self.start_told = true;
+        }
+    }
+
+    /// The line goes at the press; when it did not work it comes back and says so, with the same button.
+    fn turn_start_on(&mut self) {
+        if self.change(Ask::StartOn) {
+            self.pressed.at_login = self.sent;
+            self.start_note = StartNote::Known(None);
+            self.open_at_login = Some(true);
+        }
+    }
+
+    fn close_start_note(&mut self) {
+        self.start_note_shown();
+        self.start_note = StartNote::Known(None);
     }
 
     /// Shown at the press; the handle's view says it once the settings file took it.

@@ -252,6 +252,12 @@ pub struct DesktopConfig {
     #[serde(default)]
     pub menu_bar_hint_seen: bool,
 
+    /// `true` once the person was told that Beebeeb doesn't open at login on this computer, or turned that off
+    /// themselves (the first setup, Settings): it is said once, never again. Like `menu_bar_hint_seen` it is not in
+    /// `DesktopSettings`: a Settings save must never flip it.
+    #[serde(default)]
+    pub start_at_login_told: bool,
+
     /// Last known Finder/File Provider setup status. This is persisted so
     /// a failed deferred setup remains visible after navigation or restart.
     #[serde(default)]
@@ -367,11 +373,13 @@ pub struct DesktopConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_unsent_unfinished: Vec<String>,
 
-    /// Task 2190 (D1, review-169 blocker): every copy "Keep the other" kept of a Mac's changes in the
-    /// Changes not sent folder, oldest first. Settings › Sync lists each one, with "Show in Finder",
-    /// until the person dismisses it. Its own list: never `kept_unsent_folder` (one slot, the
-    /// sign-out's) nor `kept_unsent_unfinished`, so a decision never hides a sign-out's folder and a
-    /// sign-out never mistakes a decision's copy for an unfinished one. Never logged.
+    /// Each account's folders with what "Keep the other" kept, by its owner tag, oldest first (config/kept_unsent.rs).
+    /// Never logged.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub kept_copies_of: std::collections::BTreeMap<String, Vec<String>>,
+
+    /// The copies "Keep the other" of 0.8 kept on a Mac, each by its full path, oldest first. Nobody can say whose they
+    /// are: shown by the folder they are in until it is dismissed (config/kept_unsent.rs). Never logged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_conflict_copies: Vec<String>,
 
@@ -530,6 +538,7 @@ impl Default for DesktopConfig {
             known_folder_onboarding_seen: false,
             native_setup_done: None,
             menu_bar_hint_seen: false,
+            start_at_login_told: false,
             finder_install_status: None,
             finder_install_last_error: None,
             finder_install_last_attempt_at: None,
@@ -549,6 +558,7 @@ impl Default for DesktopConfig {
             kept_unsent_untold: None,
             kept_unsent_of: std::collections::BTreeMap::new(),
             kept_unsent_unfinished: Vec::new(),
+            kept_copies_of: std::collections::BTreeMap::new(),
             kept_conflict_copies: Vec::new(),
             finder_signed_out_by_choice: false,
             finder_removal_owed: false,

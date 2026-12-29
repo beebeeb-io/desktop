@@ -750,6 +750,11 @@ use parked_exit::{park_exits_conn, settleable_at_conn};
 // 0.9.4: a share that ended, and a change of it that was not sent.
 mod ended_shares;
 pub use ended_shares::EndedShares;
+mod share_home;
+pub use share_home::RestingSave;
+use share_home::retire_with_its_chain_conn;
+mod new_items_home;
+pub use new_items_home::{NewItemHome, NewItemToTake};
 // Task 2524: the held edits as This PC lists them.
 mod held_overview;
 pub use held_overview::{DOWNLOAD_AGAIN, HELD_UNCHECKED_NAMES, HeldEdits, HeldRow};
@@ -802,7 +807,7 @@ pub use types_surface::{BandwidthSample, HeldGroup, QueueHold, StagedSaveSource,
 
 // Win-27: the one-time repair of the copies 0.9.x left with a zero tail (`windows_cf::repair_zero_tail`).
 mod zero_tail;
-pub use zero_tail::ZeroTailCandidate;
+pub use zero_tail::{CameLast, StagedLast, ZeroTailCandidate};
 
 mod sql;
 use sql::*;

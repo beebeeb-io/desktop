@@ -7,6 +7,8 @@
 //!   [`SaveEnd::Conflict`] (a version past `base` is the person's choice, never overwritten), the same chain rule
 //!   behind an unsent write, the same one write path every local edit takes, the same land wait.
 //! - [`Engine::save_office_copy_for`]: Keep both, under the Keep-both name every conflict copy takes.
+//! - [`Engine::save_office_at_the_top_for`]: a new file at the account's own top level, for a document that is not here or
+//!   can not be changed any more.
 //! - [`Engine::create_office_for`]: a new document in a folder; a name that exists is refused.
 //!
 //! Before anything is queued the package is read again ([`check_package`]): the zip's central directory parses,
@@ -165,6 +167,20 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Result<NewCopy, EditRefused> {
         check_package(bytes).map_err(|_| EditRefused::Failed)?;
         self.save_bytes_copy_for(session, file_id, bytes, device, hhmm, opening)
+    }
+
+    /// See the module's doc. `name`, `device` and `hhmm`: as for [`Self::save_text_at_the_top_for`].
+    pub fn save_office_at_the_top_for(
+        &self,
+        session: SessionGeneration,
+        name: &str,
+        bytes: &Zeroizing<Vec<u8>>,
+        device: &str,
+        hhmm: &str,
+    ) -> Result<NewCopy, EditRefused> {
+        check_package(bytes).map_err(|_| EditRefused::Failed)?;
+        let content_type = content_type_of(name).map(str::to_string);
+        self.save_bytes_at_the_top_for(session, name, content_type, bytes, device, hhmm)
     }
 
     /// See the module's doc: a new document called `name` in the folder `folder` (`None`: the top). Its id.

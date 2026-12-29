@@ -141,6 +141,24 @@ fn office_sheets_keys_move_the_viewports_too() {
     assert!((offsets(&rt).0 - 399.0 * ROW_Q).abs() < 0.6, "{}", offsets(&rt).0);
 }
 
+/// The workbook was mounted again: the viewports go to `top_left`, and what they report then does not move it.
+#[test]
+fn office_sheets_the_viewports_stand_where_the_view_does() {
+    let (mut rt, _log) = live_runtime(Body::Sheet(big()), 1.0, None);
+    let to = Cell { row: 40, col: 3 };
+    rt.update(|s, tx| {
+        let Some(Body::Sheet(view)) = viewers::ui(s).map(|ui| &mut ui.file.body) else {
+            panic!("not a sheet")
+        };
+        view.top_left = to;
+        stand_at(view, tx);
+    });
+    settle(&mut rt);
+    let (down, across) = offsets(&rt);
+    assert!((down - 800.0).abs() < 0.6 && (across - 192.0).abs() < 0.6, "{down}, {across}");
+    assert_eq!(sheet(&mut rt).top_left, to);
+}
+
 #[test]
 fn office_sheets_the_scroll_bars_move_the_top_left() {
     let (mut rt, _log) = live_runtime(Body::Sheet(big()), 1.0, None);

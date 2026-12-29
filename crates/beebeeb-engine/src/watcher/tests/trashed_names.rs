@@ -480,6 +480,24 @@ fn the_same_bytes_at_the_path_of_a_trash_still_queued_wait_for_it() {
     assert_eq!(f.at("a.txt").len(), 1);
 }
 
+/// 0.9.10: put back while its delete was tried without a connection: the queue step leaves the delete to the scan.
+#[tokio::test]
+async fn a_file_put_back_right_before_its_delete_goes_is_the_item_again() {
+    let f = Fixture::new();
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.agreed(OLD, &sha(b"hello"));
+    f.trash_queued(OLD);
+    f.db.record_operation_attempt("trash-op", 1, 0, Some("offline")).unwrap();
+    f.write("a.txt", b"hello");
+    f.bridge.trash_hold.scans_run(true);
+    f.bridge.process_due_operations(&f.root, 200).await.unwrap();
+    assert_eq!(f.db.get_operation("trash-op").unwrap().unwrap().attempts, 1, "no try was made");
+    f.scan();
+    assert_ne!(f.status(OLD), FileStatus::Trashing);
+    assert!(f.ops().iter().all(|op| op.kind != OperationKind::TrashFile), "{:?}", f.ops());
+    assert!(f.at("a.txt").is_empty(), "no new file: {:?}", f.ops());
+}
+
 #[test]
 fn a_file_of_the_same_size_in_a_remade_folder_is_a_new_file() {
     let f = Fixture::new();

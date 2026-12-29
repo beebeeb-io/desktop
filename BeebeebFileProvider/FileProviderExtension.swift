@@ -974,7 +974,11 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                     belongs: { change in
                         Self.changeBelongsToContainer(change, container: containerIdentifier, materialized: materialized)
                     },
-                    page: { cursor in try ipc.listChanges(sinceAnchor: cursor, limit: limit) }
+                    page: { cursor in
+                        try ipc.listChanges(
+                            sinceAnchor: cursor, limit: limit, workingSet: containerIdentifier == .workingSet
+                        )
+                    }
                 )
                 ipc.transientErrors.resolve(in: domain)
                 ExcludedNames.offerAgain(in: domain)
