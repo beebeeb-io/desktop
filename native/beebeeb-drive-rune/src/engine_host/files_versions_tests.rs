@@ -329,7 +329,7 @@ fn a_file_of_a_backup_is_listed_and_not_restored() {
     world.first.add_item(PHOTO, None, "a.jpg", false, 12);
     world.first.add_version(PHOTO, "ver-p1", "2026-09-01T10:00:00Z", 11);
     world.first.add_version(PHOTO, "ver-p2", "2026-09-02T10:00:00Z", 12);
-    let db = StateDb::open(&world._dir.path().join("state.db")).unwrap();
+    let db = StateDb::open(world._dir.path().join("state.db")).unwrap();
     put_folder(&db, BACKUPS, "Backups");
     put(&db, PHOTO, "Backups/OtherPC/Pictures/a.jpg");
     assert!(db.mark_backups_root_for_test(BACKUPS).unwrap());

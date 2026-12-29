@@ -540,7 +540,7 @@ fn a_save_of_a_file_whose_share_ended_goes_to_the_own_top_level() {
     assert_eq!(copy.err(), Some(EditRefused::Gone));
     assert!(pc.engine.not_here_any_more(session, PLAN).is_some_and(|gone| gone.copy.is_none()));
 
-    let made = pc.engine.save_text_at_the_top_for(session, "plan.txt", text, "Invented", "09.41").ok().expect("made");
+    let made = pc.engine.save_text_at_the_top_for(session, "plan.txt", text, "Invented", "09.41").expect("made");
     assert!(made.elsewhere && !made.only_here);
     assert_eq!(made.name, "plan.txt", "that name is free there");
     let row = pc.db.get_file(&made.id).unwrap().expect("it has a row");
@@ -548,7 +548,7 @@ fn a_save_of_a_file_whose_share_ended_goes_to_the_own_top_level() {
     assert_eq!(staged_bytes(&pc, &made.id), text.as_bytes());
 
     // The name is taken now: the next one gets the name of a copy.
-    let second = pc.engine.save_text_at_the_top_for(session, "plan.txt", text, "Invented", "09.41").ok().expect("made");
+    let second = pc.engine.save_text_at_the_top_for(session, "plan.txt", text, "Invented", "09.41").expect("made");
     assert_eq!(second.name, "plan (Invented, 09.41).txt");
 }
 
@@ -564,7 +564,7 @@ fn a_copy_of_a_file_that_may_only_be_looked_at_goes_to_the_own_top_level() {
     let opening = pc.engine.viewer_opening(session, PLAN);
     let text = "typed before the right to change it went\n";
     assert_eq!(pc.engine.save_text_for(session, PLAN, text, 1, opening), Err(EditRefused::ReadOnly));
-    let copy = pc.engine.save_text_copy_for(session, PLAN, text, "Invented", "09.41", opening).ok().expect("made");
+    let copy = pc.engine.save_text_copy_for(session, PLAN, text, "Invented", "09.41", opening).expect("made");
     assert!(copy.elsewhere && !copy.only_here);
     assert_eq!(pc.db.get_file(&copy.id).unwrap().expect("it has a row").parent_id, None);
     assert_eq!(staged_bytes(&pc, &copy.id), text.as_bytes());

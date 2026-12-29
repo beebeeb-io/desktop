@@ -102,7 +102,7 @@ fn world(tag: &str, photos: &[(&str, &str, FileStatus, Vec<u8>)]) -> World {
     let api = FakeApi::start(Arc::new(move |req: &Request| {
         use std::sync::atomic::Ordering::SeqCst;
         if req.method == "PUT" && req.path.ends_with("/thumbnail/large") {
-            if refusals.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_ok() {
+            if refusals.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_ok() {
                 return crate::test_api::Reply::error(503, "invented");
             }
             return crate::test_api::Reply::ok(serde_json::json!({}));

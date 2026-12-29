@@ -1449,7 +1449,7 @@ async fn a_save_that_went_to_the_own_files_is_told_once_and_in_the_history() {
     assert!(!crate::engine_bridge::take_home_untold());
     let new_id = crate::engine_bridge::went_home("told-1").expect("the file it became");
     let line = (new_id, "1.txt".to_string(), Some("1.txt".to_string()));
-    assert_eq!(pc.told_in_the_history(), [line.clone()]);
+    assert_eq!(pc.told_in_the_history(), std::slice::from_ref(&line));
 
     pc.refresh().await;
     assert!(!crate::engine_bridge::take_home_untold(), "nothing went now");
