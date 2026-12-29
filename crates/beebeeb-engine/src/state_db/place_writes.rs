@@ -24,7 +24,8 @@
 use super::*;
 
 /// How long a landing's record is kept: far longer than any viewer window waits for its save.
-const LANDED_WRITES_KEPT_SECS: i64 = 7 * 24 * 3600;
+/// W286: 90 days, so a save a person comes back to a month later still finds what it became.
+const LANDED_WRITES_KEPT_SECS: i64 = 90 * 24 * 3600;
 
 /// The save whose bytes the place of `file_id` holds (or is fetched from): see the module doc.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +253,42 @@ impl StateDb {
         )?;
         tx.commit()?;
         Ok(PlaceRecorded::Bound)
+    }
+
+    /// W286: a fetch of `write.file_id` wrote `write`'s plain bytes to the place from the queued upload's staged
+    /// copy (Finder hydrate on macOS): the place's bytes are that save's now. One `place_writes` record, replaced by
+    /// a later save's as the table does (the landing of the write it names takes it); no `own_placements` record —
+    /// the engine did not place a placeholder. `false` (nothing written): that save already landed, so the place is
+    /// a copy of the version it became and no record is put back for it.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub fn record_place_write_fetched(&self, write: &PlaceWrite) -> Result<bool> {
+        let mut conn = self.0.lock().expect("state_db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let landed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM landed_writes WHERE write_id = ?1)",
+            params![write.write_id],
+            |row| row.get(0),
+        )?;
+        if landed {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO place_writes (file_id, write_id, hash, payload_path, size_bytes, modified_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(file_id) DO UPDATE SET write_id = excluded.write_id, hash = excluded.hash,
+                 payload_path = excluded.payload_path, size_bytes = excluded.size_bytes,
+                 modified_at = excluded.modified_at",
+            params![
+                write.file_id,
+                write.write_id,
+                write.hash,
+                write.payload_path,
+                write.size_bytes,
+                write.modified_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// The engine's own placement at the place of `file_id` that nothing has read back yet, if one is recorded.
@@ -483,5 +520,48 @@ mod tests {
         );
         db.test_execute("DELETE FROM files WHERE file_id = 'f'").unwrap();
         assert_eq!(db.own_placement("f").unwrap(), None);
+    }
+
+    /// W286: a landing's record is kept 90 days: a save of 30 days ago is still known, one older than 90 days is
+    /// pruned by the next landing.
+    #[test]
+    fn a_landing_of_30_days_ago_is_still_known_and_one_older_than_90_days_is_pruned() {
+        let (_dir, db) = db();
+        let now = 200 * 24 * 3600;
+        let day = 24 * 3600;
+        {
+            let conn = db.0.lock().unwrap();
+            land_write_conn(&conn, "old", "f", "f", 2, now - 30 * day).unwrap();
+            land_write_conn(&conn, "ancient", "f", "f", 3, now - 91 * day).unwrap();
+        }
+        assert_eq!(db.landed_write_version("old").unwrap(), Some(2), "30 days ago is still known");
+        assert_eq!(db.landed_write_version("ancient").unwrap(), Some(3));
+        {
+            let conn = db.0.lock().unwrap();
+            land_write_conn(&conn, "fresh", "f", "f", 4, now).unwrap();
+        }
+        assert_eq!(db.landed_write_version("old").unwrap(), Some(2), "30 days ago is still known");
+        assert_eq!(db.landed_write_version("ancient").unwrap(), None, "older than 90 days is pruned");
+        assert_eq!(db.landed_write_version("fresh").unwrap(), Some(4));
+    }
+
+    /// W286: a fetch's record names the copy at the place for the landing, without a placement record, is replaced by
+    /// a later save's record, and binds nothing once its save landed.
+    #[test]
+    fn a_fetch_record_binds_the_place_and_a_later_save_replaces_it() {
+        let (_dir, db) = db();
+        assert!(db.record_place_write_fetched(&write("w1")).unwrap());
+        assert_eq!(db.place_write("f").unwrap(), Some(write("w1")));
+        assert_eq!(db.own_placement("f").unwrap(), None, "the engine placed no placeholder");
+        assert!(db.record_place_write_fetched(&write("w2")).unwrap());
+        assert_eq!(db.place_write("f").unwrap(), Some(write("w2")));
+        {
+            let conn = db.0.lock().unwrap();
+            assert_eq!(land_write_conn(&conn, "w1", "f", "f", 4, 1).unwrap(), None, "another save's record stays");
+            assert_eq!(land_write_conn(&conn, "w2", "f", "f", 5, 1).unwrap(), Some(write("w2")));
+        }
+        assert_eq!(db.place_write("f").unwrap(), None);
+        assert!(!db.record_place_write_fetched(&write("w2")).unwrap(), "already landed: no record put back");
+        assert_eq!(db.place_write("f").unwrap(), None);
     }
 }

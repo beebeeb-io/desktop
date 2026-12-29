@@ -964,17 +964,35 @@ impl StateDb {
     /// §7.4 and S1.8: the held write's staged copy, when that write is still queued, and
     /// whether that write has parked (attempts used up). One read: the held write and its op
     /// are looked up together.
+    ///
+    /// W286: `(op_id, write_id, payload_path, parked, sealed)` — the op's id, its write id, and whether the staged
+    /// copy is a sealed Office save (opened in memory on its way to the place, never written sealed).
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub fn queue_fetch_source(&self, file_id: &str) -> Result<Option<(String, bool)>> {
+    pub fn queue_fetch_source(&self, file_id: &str) -> Result<Option<(String, String, String, bool, bool)>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row(
-            "SELECT q.payload_path, q.attempts >= q.max_attempts FROM files f
-             JOIN operation_queue q ON q.write_id = f.held_write_id
-             WHERE f.file_id = ?1 AND q.payload_path IS NOT NULL",
-            params![file_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
+        let found = conn
+            .query_row(
+                "SELECT q.op_id, q.write_id, q.payload_path, q.attempts >= q.max_attempts, q.metadata_json FROM files f
+                 JOIN operation_queue q ON q.write_id = f.held_write_id
+                 WHERE f.file_id = ?1 AND q.payload_path IS NOT NULL",
+                params![file_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(found.map(|(op_id, write_id, path, parked, metadata)| {
+            let sealed = metadata
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .is_some_and(|metadata| crate::engine_bridge::is_sealed_office(&metadata));
+            (op_id, write_id, path, parked, sealed)
+        }))
     }
     /// The save of `file_id` that is staged on this computer and waiting for its upload, as an open of the file
     /// reads it (`app::viewer_api`): the held write's op while that op is queued, with the staged copy it carries.
