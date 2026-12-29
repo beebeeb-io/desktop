@@ -1516,5 +1516,6 @@ async fn what_is_in_a_folder_shared_on_its_own_has_not_ended() {
     let active = ["inner".to_string()];
     pc.bridge.db.purge_ended_shares(&active, &[], 1).unwrap();
     assert!(pc.bridge.db.get_file("outer").unwrap().is_none());
-    assert!(pc.bridge.db.get_file("in-inner").unwrap().is_some());
+    let item = pc.bridge.db.get_file_contract_state("in-inner").unwrap().expect("it is still shared");
+    assert_eq!(item.shared_root_id.as_deref(), Some("inner"), "its own share's next list judges it");
 }

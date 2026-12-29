@@ -162,7 +162,7 @@ impl StateDb {
 }
 
 /// Whether a row names a share that is not in `active`: one look in the index for each share, however much is in it.
-fn a_share_ended_conn(conn: &Connection, active: &[String]) -> Result<bool> {
+pub(super) fn a_share_ended_conn(conn: &Connection, active: &[String]) -> Result<bool> {
     let mut next = conn.prepare_cached("SELECT MIN(shared_root_id) FROM files WHERE shared_root_id > ?1")?;
     let mut at = String::new();
     while let Some(root) = next.query_row(params![at], |row| row.get::<_, Option<String>>(0))? {

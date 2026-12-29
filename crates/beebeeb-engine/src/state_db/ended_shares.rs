@@ -70,6 +70,9 @@ impl StateDb {
     ) -> Result<EndedShares> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if super::new_items_home::a_share_ended_conn(&tx, active_shared_root_ids)? {
+            items_go_by_their_own_share_conn(&tx, active_shared_root_ids)?;
+        }
         let mut ended = ended_shared_rows_conn(&tx, active_shared_root_ids)?;
         let ids: HashSet<String> = ended.iter().map(|row| row.file_id.clone()).collect();
         // Nearly always no share ended.
@@ -235,6 +238,28 @@ fn with_new_items_conn(conn: &Connection, ended: &HashSet<String>) -> Result<Has
     Ok(kept)
 }
 
+/// What is in a folder of `active`, but names a share that ended, is of that folder's share from here on: its next list
+/// says whether it is still there.
+fn items_go_by_their_own_share_conn(conn: &Connection, active: &[String]) -> Result<()> {
+    let shares = serde_json::json!(active).to_string();
+    for root in active {
+        conn.execute(
+            "WITH RECURSIVE inside(id) AS (
+                 SELECT file_id FROM files WHERE parent_id = ?1
+                 UNION
+                 SELECT item.file_id FROM inside CROSS JOIN files AS item ON item.parent_id = inside.id)
+             UPDATE files SET (shared_root_id, share_id, owner_email, permission_bits) =
+                    (SELECT share.file_id, share.share_id, share.owner_email, share.permission_bits
+                       FROM files AS share WHERE share.file_id = ?1)
+              WHERE file_id IN (SELECT id FROM inside) AND namespace = 'shared_with_me'
+                AND EXISTS (SELECT 1 FROM files AS share WHERE share.file_id = ?1)
+                AND shared_root_id NOT IN (SELECT value FROM json_each(?2))",
+            params![root, shares],
+        )?;
+    }
+    Ok(())
+}
+
 /// The folders the row `file_id` is in, up to the top.
 fn folders_above_conn(conn: &Connection, file_id: &str) -> Result<Vec<String>> {
     conn.prepare_cached(
@@ -332,6 +357,13 @@ fn keep_its_saves_conn(
     for (op_id, _) in &saves[newest + 1..] {
         tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
     }
+    tx.execute(
+        "UPDATE staged_payloads SET completed = 1 WHERE path IN (
+             SELECT sent.payload_path FROM operation_queue AS sent JOIN upload_resume AS resume ON resume.op_id = sent.op_id
+              WHERE sent.file_id = ?1 AND resume.completed_version IS NOT NULL
+                AND sent.rowid > (SELECT rowid FROM operation_queue WHERE op_id = ?2))",
+        params![file_id, last],
+    )?;
     tx.execute(
         "DELETE FROM operation_queue
          WHERE file_id = ?1 AND rowid > (SELECT rowid FROM operation_queue WHERE op_id = ?2)
