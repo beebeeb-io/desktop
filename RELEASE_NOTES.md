@@ -1,6 +1,6 @@
-# Beebeeb Desktop 0.9.9 - quieter
+# Beebeeb Desktop 0.9.10 - your place is kept
 
-0.9.9 is the ninth alpha of the native Beebeeb Drive app. It makes the app quieter, above all in a very large account: it reads its own list less when nothing changes, and on Windows it holds less memory and a later start is ready sooner. It also puts right things you noticed in 0.9.8. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
+0.9.10 is the tenth alpha of the native Beebeeb Drive app. When a folder is not shared with you any more, what you had not sent yet is in Files. A sheet, a document and a presentation stand where you were after a lock, and the list shows your photos themselves. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
 
 **Known limitations:**
 - **Shared with me in Finder (Mac):** you can open and copy what is there, but not change it: no renaming, moving, deleting or adding in Finder yet. A copy you make in Finder is locked at first; turn that off under Get Info.
@@ -14,32 +14,30 @@
 
 ### What's New
 
-- **In a very large account** the app is quiet: when nothing changes, it reads much less of its own list.
-- **Less memory, and a later start is ready sooner (Windows).**
-- **"Discard my changes" keeps your words** until you close the file, with Restore beside them.
-- **After a lock,** a save you made just before it is known as yours: the next Save goes on without a question. Files shows the folder you were in.
-- **A folder shared with you** stands under Shared when you open it.
-- **Sync history** says "Put back from Trash" for what came back.
+- **A folder that is not shared with you any more:** what you changed or made there and had not sent yet is in Files. A notice says so, and Sync history has a line for each.
+- **After a lock,** a sheet, a document and a presentation stand where you were: the same sheet and cell, the same page, the same slide.
+- **The list and the details show the photo itself.** A video has its first picture.
+- **What another device adds to a folder you shared** is asked about after about ten minutes.
+- **Beebeeb doesn't open when you log in?** Files says so once, with "Turn on".
+- **A tool that can't be done in a document** says so.
+- **A start at login (Mac)** shows only the b, and "Immediately" locks Beebeeb with the screen.
+- **Folders with kept files** are listed in Settings, on Windows and on a Mac.
 
 ### Bug Fixes / Hardening
 
-- **Messages at the bottom** such as "Saved as version 2" or "Copied" go by themselves.
-- **A name typed at once** in New document or New text file is whole.
-- **Green marks after the Recycle Bin (Windows):** a downloaded file you put back gets its mark again.
-- **Sizes and dates (Mac)** are written the way of your region, and the shortcuts page shows the zoom keys as signs.
+- **The sidebar (Mac)** marks the page that is open.
+- **Version history** of a file in a backup has no Restore, wherever you open it.
+- **A photo's picture** that could not be taken at that moment is sent once more.
+- **Two questions,** after a Restore and before signing out on a Mac, say what is so.
 - Repairs in keeping files, saving, signing in and sharing.
-- Behind the screen the app does less work at rest and after a change.
+- Behind the screen the hourly check of your folder stays short while one file waits for its name.
 
 ### Verification
 
-- Tests on macOS, on the final code: the sync engine's library 4346 pass / 0 fail (`test result: ok. 4346 passed`), with its other tests 4480 pass / 0 fail, app 4633 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4530 pass / 0 fail, app 4385 pass / 0 fail. On Windows: sync engine 4392 pass / 0 fail, two of them at the second try.
-- By hand on a Mac, with two test accounts: saving, locking and saving again; the last copy of a file the account does not have; an own folder named as the shared one after signing out and in; a change in a share that ended; a name typed at once. Every step was right, some after a repair that is in this version.
+<!-- lead: counts of the one test -->
 
-- By hand on Windows 11, with test accounts: a 600 MB upload over the update from 0.9.8, whole on the other side; a sheet saved, locked at once and saved again, also when it was closed and opened in between; words in an open cell and in a text over a lock; another device's version taken and the own words back with Restore; files and folders deleted, moved and put back from the Recycle Bin; changes made while the app was closed, stopped or offline; sharing from the app; a share that ended with a change not sent yet; signing out and in. Every step was right but the one below.
-- Seen by hand and not repaired yet, on Windows: a file deleted without a connection and put back from the Recycle Bin more than a minute later goes up as a new file, and its earlier versions stay in Trash.
-- Seen on a Mac and not repaired yet: a start at login opens the window too.
+- Read and compiled on Linux, Windows and macOS, the Finder extension included. What is listed above was not tried by hand when these notes were written.
 - Not measured yet: how much the app reads and how much memory it holds in a very large account.
-- Read and compiled, not tried by hand: the other points under What's New and Bug Fixes / Hardening.
 - Not verified: Linux on real hardware.
 
 ### Install / Update
@@ -57,96 +55,66 @@ On macOS the in-app update cannot install: download the `.dmg` from this release
 
 For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
 
-## The version before: 0.9.8
+## The version before: 0.9.9
 
-0.9.8 made the slow moments shorter: changes from another device arrive within seconds, and Trash and large folders open sooner. What it could not do yet is on its own release page; what still applies is in the list above.
+0.9.9 made the app quieter, above all in a very large account. What it could not do yet is on its own release page; what still applies is in the list above.
 
-### What's New in 0.9.8
+### What's New in 0.9.9
 
-- **Changes from your other devices** are here within a few seconds.
-- **A large upload goes on where it was** after a quit, an update or a restart, when Beebeeb is back within the hour.
-- **Video and sound that are only online (Mac)** play while they still come in. If the connection goes, the page says why it stopped.
-- **Arrow keys between photos.** With a photo open from a folder, Left and Right go to the previous and the next one, and the photos around it stand below it.
-- **Rows to type in.** A new Excel file opens with a grid, and a sheet has room below and beside what is filled.
-- **A folder of any size opens in Finder (Mac),** with all its files.
-- **Trash opens at once** and the rest follows, also when it holds very many items.
-- **The start says "Starting"** while sync gets ready (Mac).
-- **One file that did not sync says so.** You see "Some items didn't sync" with the way to the list, and the rest goes on.
-- **Green marks after the Recycle Bin (Windows).** Downloaded files you put back get their green mark again.
+- **In a very large account** the app is quiet: when nothing changes, it reads much less of its own list.
+- **Less memory, and a later start is ready sooner (Windows).**
+- **"Discard my changes" keeps your words** until you close the file, with Restore beside them.
+- **After a lock,** a save you made just before it is known as yours: the next Save goes on without a question. Files shows the folder you were in.
+- **A folder shared with you** stands under Shared when you open it.
+- **Sync history** says "Put back from Trash" for what came back.
 
-### Bug Fixes / Hardening in 0.9.8
+### Bug Fixes / Hardening in 0.9.9
 
-**Files and sync**
+- **Messages at the bottom** such as "Saved as version 2" or "Copied" go by themselves.
+- **A name typed at once** in New document or New text file is whole.
+- **Green marks after the Recycle Bin (Windows):** a downloaded file you put back gets its mark again.
+- **Sizes and dates (Mac)** are written the way of your region, and the shortcuts page shows the zoom keys as signs.
+- Repairs in keeping files, saving, signing in and sharing.
+- Behind the screen the app does less work at rest and after a change.
 
-- **Uploads:** the bar keeps moving, and when a connection hangs, sending goes on by itself after about a minute.
-- **Changes made without a connection:** they go out right after Beebeeb starts with a connection.
-- **Names:** a file or a new folder keeps the name you gave it.
-- **A file your account's list does not name:** it keeps its copy on this computer, and Beebeeb's Free up space and the download limit leave it.
-- **A file that can't be sent (Mac):** Finder says why.
-- **A large file opened from Finder (Mac):** it is written to disk as it comes, and its bar keeps moving.
+### Verification in 0.9.9
 
-**Documents and sheets**
+- Tests on macOS, on the final code: the sync engine's library 4346 pass / 0 fail (`test result: ok. 4346 passed`), with its other tests 4480 pass / 0 fail, app 4633 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4530 pass / 0 fail, app 4385 pass / 0 fail. On Windows: sync engine 4392 pass / 0 fail, two of them at the second try.
+- By hand on a Mac, with two test accounts: saving, locking and saving again; the last copy of a file the account does not have; an own folder named as the shared one after signing out and in; a change in a share that ended; a name typed at once. Every step was right, some after a repair that is in this version.
 
-- **Large selections:** Sum, Average and Count come by themselves, and Delete empties all of it or says why not.
-- **Leaving right after typing or pasting:** Beebeeb asks about the change. Words a cell does not accept come back in that cell.
-- **When the app locks itself:** what you were typing is still there after you unlock.
-- **Files from a file request:** Save keeps your version as a new file next to the one you received.
-- **New documents** open right away, and after saving a copy the window shows the copy.
-
-**Photos and large folders**
-
-- **A new computer:** the newest photos are there when you open Photos, and the rest comes in faster.
-- **Tiles** are sharp at three, four and five across, renamed or moved photos keep their pictures, and coming back to Photos the grid stands where it was.
-- **Very large photos** open, also of 100 megapixels.
-- **Photos in folders shared with you** stand under the day they were taken, where that is known.
-- **Folders with tens of thousands of files** open in their order without a hitch.
-- **Free up space on a folder (Windows)** is done right away in a large account.
-
-**Everything else**
-
-- **A video or a song that is only online** starts sooner and seeks faster.
-- **Settings and Choose folders** answer at the press, also with thousands of folders.
-- **A place that does not open** is said where you are.
-- **Find in a long text** and **Open in another app** right after the start work without stalling.
-- **Updates** that start before the network is back wait for it, and on a Mac the shortcuts window names a Mac's keys.
-- Repairs in signing in and sharing.
-- Behind the screen there is less waking and waiting: on Windows at rest, in a first backup and at presses that change something.
-
-### Verification in 0.9.8
-
-- Tests on macOS, on the final code: the sync engine's library 4285 pass / 0 fail (`test result: ok. 4285 passed`), with its other tests 4419 pass / 0 fail, app 4584 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4469 pass / 0 fail, app 4341 pass / 0 fail. On Windows: sync engine 4321 pass / 0 fail, two of them at the second try.
-- By hand on a Mac, with two test accounts: a new document typed in and saved, also with a lock of the app before the first save, and the rest of the list for a Mac. Every step was right.
-- By hand on Windows 11, with test accounts: a 600 MB upload over the update from 0.9.7 and over a quit, whole on the other side both times; a sheet and a received text changed and saved; text typed while the app locked, back after a quit and an unlock; files and folders deleted, moved and put back from the Recycle Bin; sharing from the app; a start with a damaged list on the PC; signing out and in.
-- Read and compiled, not tried by hand: the other points under What's New and Bug Fixes.
-
+- By hand on Windows 11, with test accounts: a 600 MB upload over the update from 0.9.8, whole on the other side; a sheet saved, locked at once and saved again, also when it was closed and opened in between; words in an open cell and in a text over a lock; another device's version taken and the own words back with Restore; files and folders deleted, moved and put back from the Recycle Bin; changes made while the app was closed, stopped or offline; sharing from the app; a share that ended with a change not sent yet; signing out and in.
+- Not measured yet: how much the app reads and how much memory it holds in a very large account.
+- Read and compiled, not tried by hand: the other points under What's New and Bug Fixes / Hardening.
 - Not verified: Linux on real hardware.
 
-<!-- app-notes 0.9.9
+<!-- app-notes 0.9.10
 - All your PCs need this update: update each one.
-- A very large account: the app is quiet and reads less.
-- Windows: less memory, and a later start is ready sooner.
-- "Discard my changes" keeps your words until you close the file.
-- After an unlock, Files shows the folder you were in.
-- A shared folder stands under Shared, and Sync history says "Put back from Trash".
-- Messages at the bottom go by themselves.
-- A name typed at once in a new document is whole.
-- Windows: green marks after the Recycle Bin.
-- Mac: sizes and dates the way of your region.
+- A folder no longer shared with you: what you had not sent is in Files.
+- After a lock, sheets, documents and presentations keep your place.
+- The list and the details show the photo itself.
+- What another device adds to a shared folder is asked about after ten minutes.
+- Files says once when Beebeeb does not open at login.
+- A tool that can't be done in a document says so.
+- Mac: a start at login shows only the b.
+- Mac: "Immediately" locks with the screen.
+- Folders with kept files are listed in Settings.
 - Repairs in keeping files, saving, signing in and sharing.
 -->
 
 <!-- changelog
-title: Desktop 0.9.9: quieter
-date: 2026-12-28
+title: Desktop 0.9.10: your place is kept
+date: 2026-12-29
 tags: desktop
-release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.9
-summary: The ninth alpha of the native app: quieter in very large accounts, less memory and a sooner start on Windows, and small things put right.
+release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.10
+summary: The tenth alpha of the native app: your place is kept over a lock, the list shows your photos, and what you had not sent to a folder no longer shared with you is in Files.
 new:
-- "Discard my changes" keeps your words until you close the file
-- Sync history says what was put back from Trash
+- What you had not sent to a folder that is no longer shared with you is in Files
+- The list and the details panel show the photo itself
+- Files says once when Beebeeb does not open at login
+- A tool that can't be done in a document says so
 improved:
-- The app reads much less of its own list in a very large account
-- Less memory and a sooner start on Windows
-- A folder shared with you stands under Shared
+- Sheets, documents and presentations stand where you were after a lock
+- What another device adds to a shared folder is asked about after ten minutes
+- On a Mac, a start at login shows only the b, and "Immediately" locks with the screen
 note: Alpha channel only.
 -->
