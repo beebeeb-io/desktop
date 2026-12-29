@@ -85,6 +85,37 @@ const SETTING_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600
 type SettingRead = ((SessionGeneration, String, String), std::time::Instant, PreviewSetting);
 static SETTING_READ: std::sync::Mutex<Option<SettingRead>> = std::sync::Mutex::new(None);
 
+/// The server's mark of the previews: how many entries its media answer has, how many of them have a preview, and the
+/// newest version time in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewsMark {
+    files: usize,
+    previews: usize,
+    newest: Option<i64>,
+}
+
+fn previews_mark(states: &[PreviewState]) -> PreviewsMark {
+    PreviewsMark {
+        files: states.len(),
+        previews: states.iter().filter(|state| state.has_preview).count(),
+        newest: states.iter().filter_map(|state| state.updated_at).max(),
+    }
+}
+
+/// What the last run that ended with nothing left to make found: its session, account and server, its setting, the
+/// server's mark of the previews, and the change number of the local file list. A next run with the same four and
+/// `force` off ends at once, before it reads the photo rows.
+struct NothingLeft {
+    session: SessionGeneration,
+    account: String,
+    api_base: String,
+    setting: PreviewSetting,
+    mark: PreviewsMark,
+    upto: i64,
+}
+
+static NOTHING_LEFT: std::sync::Mutex<Option<NothingLeft>> = std::sync::Mutex::new(None);
+
 /// How long the pane waits for the media list (its averages); the page's whole read is cut at `ACCOUNT_CALL_WITHIN`.
 #[cfg(not(test))]
 const MEDIA_FOR_THE_PANE_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
@@ -446,6 +477,15 @@ impl<C: CredentialStores> Engine<C> {
             read.take();
         }
         drop(read);
+        let mut kept = NOTHING_LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.as_ref().is_some_and(|kept| {
+            kept.session == session
+                && kept.account == self.config.account_id
+                && kept.api_base == self.config.api_base
+        }) {
+            kept.take();
+        }
+        drop(kept);
         set
     }
 
@@ -533,6 +573,36 @@ impl<C: CredentialStores> Engine<C> {
             tracing::info!("photo previews: the setting is HEIC, nothing is made on this PC");
             return stopped(Stopped::HeicNotMadeHere);
         }
+        let mark = previews_mark(&states);
+        let upto_before = match self.local_state() {
+            Ok(state) if state.session() == session => {
+                state.with(|db| db.files_touched_upto().ok()).ok().flatten()
+            }
+            Ok(_)
+            | Err(
+                LocalStateRefused::SessionChanged
+                | LocalStateRefused::SignedOut
+                | LocalStateRefused::Locked
+                | LocalStateRefused::SessionEnded,
+            ) => return moved,
+            Err(_) => None,
+        };
+        if !force {
+            let kept = NOTHING_LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+            let same = kept.as_ref().is_some_and(|kept| {
+                kept.session == session
+                    && kept.account == self.config.account_id
+                    && kept.api_base == self.config.api_base
+                    && kept.setting == setting
+                    && kept.mark == mark
+                    && upto_before.is_some_and(|upto| kept.upto == upto)
+            });
+            if same {
+                return RunEnd::default();
+            }
+        }
+        // A run that goes on keeps "nothing left" only when it ends with every photo seen and none left behind.
+        NOTHING_LEFT.lock().unwrap_or_else(PoisonError::into_inner).take();
         let owned: HashMap<String, PreviewState> =
             states.iter().map(|state| (state.id.clone(), state.clone())).collect();
         let photos = match self.local_state() {
@@ -559,13 +629,16 @@ impl<C: CredentialStores> Engine<C> {
         let total = u32::try_from(planned.len()).unwrap_or(u32::MAX);
         let mut end = RunEnd::default();
         let mut server_errors = 0u32;
+        let mut ended_early = false;
         progress(0, total);
         for (at, photo) in planned.into_iter().enumerate() {
             if stop.load(Ordering::SeqCst) {
+                ended_early = true;
                 break;
             }
             if self.is_paused() {
                 end.stopped = Some(Stopped::Paused);
+                ended_early = true;
                 break;
             }
             let made = self.make_one(session, &key, &api, &sync_root, photo, setting.px, read, stop, kbps);
@@ -574,7 +647,10 @@ impl<C: CredentialStores> Engine<C> {
             }
             match made {
                 Made::Yes => end.made += 1,
-                Made::Halted => break,
+                Made::Halted => {
+                    ended_early = true;
+                    break;
+                }
                 Made::NotHere => end.not_here += 1,
                 Made::No => end.failed += 1,
                 Made::ServerError => {
@@ -584,24 +660,48 @@ impl<C: CredentialStores> Engine<C> {
                     // (as when it cannot be reached), so an outage is not read, decoded and sent at every photo.
                     if server_errors >= SERVER_ERRORS_TO_STOP {
                         end.stopped = Some(Stopped::Offline);
+                        ended_early = true;
                         break;
                     }
                     if !self.wait_while_running(session, stop, std::time::Duration::from_secs(1 << (server_errors - 1)))
                     {
                         end.session_moved = !self.acct.session_unchanged_since(session);
+                        ended_early = true;
                         break;
                     }
                 }
                 Made::SessionMoved => {
                     end.session_moved = true;
+                    ended_early = true;
                     break;
                 }
                 Made::Stop(why) => {
                     end.stopped = Some(why);
+                    ended_early = true;
                     break;
                 }
             }
             progress(u32::try_from(at + 1).unwrap_or(u32::MAX), total);
+        }
+        if !ended_early && end.stopped.is_none() && !end.session_moved && end.failed == 0 && end.not_here == 0 {
+            let upto_after = match self.local_state() {
+                Ok(state) if state.session() == session => {
+                    state.with(|db| db.files_touched_upto().ok()).ok().flatten()
+                }
+                _ => None,
+            };
+            if let (Some(before), Some(after)) = (upto_before, upto_after) {
+                if before == after {
+                    *NOTHING_LEFT.lock().unwrap_or_else(PoisonError::into_inner) = Some(NothingLeft {
+                        session,
+                        account: self.config.account_id.clone(),
+                        api_base: self.config.api_base.clone(),
+                        setting,
+                        mark,
+                        upto: after,
+                    });
+                }
+            }
         }
         tracing::info!(
             made = end.made,

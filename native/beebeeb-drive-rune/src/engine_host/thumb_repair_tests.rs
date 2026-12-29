@@ -12,6 +12,10 @@ const IDS: [&str; 3] = [
     "e0000000-0000-4000-8000-000000000002",
     "e0000000-0000-4000-8000-000000000003",
 ];
+const EXTRA: [&str; 2] = [
+    "e0000000-0000-4000-8000-000000000004",
+    "e0000000-0000-4000-8000-000000000005",
+];
 
 #[derive(Default)]
 struct Fake {
@@ -24,6 +28,10 @@ struct Fake {
     /// While set, every download waits until it is cleared.
     gate: AtomicBool,
     began: Mutex<Option<mpsc::Sender<()>>>,
+    /// Files whose download gives nothing while the engine says there is no connection or no answer.
+    no_answer: Mutex<HashSet<String>>,
+    /// Files whose download gives nothing for another reason (too large, refused, another session).
+    missed: Mutex<HashSet<String>>,
 }
 
 impl Fake {
@@ -99,7 +107,7 @@ impl RepairEngine for Fake {
         )
     }
 
-    fn download(&self, _: SessionGeneration, _: &str, _: &AtomicBool) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    fn download(&self, _: SessionGeneration, file_id: &str, _: &AtomicBool) -> Downloaded {
         self.downloads.fetch_add(1, Ordering::SeqCst);
         if let Some(began) = self.began.lock().unwrap().as_ref() {
             let _ = began.send(());
@@ -108,7 +116,13 @@ impl RepairEngine for Fake {
         while self.gate.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(2));
         }
-        Some(zeroize::Zeroizing::new(b"invented picture bytes".to_vec()))
+        if self.no_answer.lock().unwrap().contains(file_id) {
+            return Downloaded::NoAnswer;
+        }
+        if self.missed.lock().unwrap().contains(file_id) {
+            return Downloaded::Nothing;
+        }
+        Downloaded::Bytes(zeroize::Zeroizing::new(b"invented picture bytes".to_vec()))
     }
 }
 
@@ -271,4 +285,71 @@ fn thumb_repair_respects_the_setting_and_the_pause() {
         assert_eq!(ended(&repair).phase, Phase::Held(held_words(why)));
         assert_eq!(fake.downloads.load(Ordering::SeqCst), 0);
     }
+}
+
+#[test]
+fn thumb_repair_ends_when_three_downloads_in_a_row_get_no_answer() {
+    let all = [IDS[0], IDS[1], IDS[2], EXTRA[0], EXTRA[1]];
+    let fake = Fake::with(&all.map(|id| (id, Some(false))));
+    *fake.no_answer.lock().unwrap() = all.iter().map(|id| id.to_string()).collect();
+    let repair = ThumbRepair::with_generate(fake.clone(), picture);
+    assert!(repair.start());
+    let status = ended(&repair);
+    assert_eq!(status.phase, Phase::Held(held_words(MadeUpload::Offline)));
+    assert_eq!(held_words(MadeUpload::Offline), "Beebeeb can't be reached right now.");
+    assert!(fake.sent().is_empty());
+    assert!(fake.downloads.load(Ordering::SeqCst) < all.len() as u32);
+}
+
+#[test]
+fn thumb_repair_does_not_end_on_two_no_answers_and_a_success() {
+    let all = [IDS[0], IDS[1], IDS[2], EXTRA[0]];
+    let fake = Fake::with(&all.map(|id| (id, Some(false))));
+    *fake.no_answer.lock().unwrap() = [IDS[0].to_string(), IDS[1].to_string()].into_iter().collect();
+    let repair = ThumbRepair::with_generate(fake.clone(), picture);
+    assert!(repair.start());
+    let status = ended(&repair);
+    assert_eq!(status.phase, Phase::Done);
+    assert_eq!(status.made, 2);
+    assert_eq!(fake.sent().len(), 2);
+}
+
+#[test]
+fn thumb_repair_does_not_end_on_two_no_answers() {
+    let fake = Fake::with(&[
+        (IDS[0], Some(false)),
+        (IDS[1], Some(false)),
+        (IDS[2], Some(false)),
+    ]);
+    *fake.no_answer.lock().unwrap() = [IDS[0].to_string(), IDS[1].to_string()].into_iter().collect();
+    let repair = ThumbRepair::with_generate(fake.clone(), picture);
+    assert!(repair.start());
+    let status = ended(&repair);
+    assert_eq!(status.phase, Phase::Done);
+    assert_eq!(status.made, 1);
+}
+
+#[test]
+fn thumb_repair_does_not_count_a_file_too_large_or_stopped_as_no_answer() {
+    let all = [IDS[0], IDS[1], IDS[2], EXTRA[0], EXTRA[1]];
+    let fake = Fake::with(&all.map(|id| (id, Some(false))));
+    // Two no-answers and three missed: never three no-answers in a row.
+    *fake.no_answer.lock().unwrap() = [IDS[0].to_string(), IDS[1].to_string()].into_iter().collect();
+    *fake.missed.lock().unwrap() =
+        [IDS[2].to_string(), EXTRA[0].to_string(), EXTRA[1].to_string()].into_iter().collect();
+    let repair = ThumbRepair::with_generate(fake.clone(), picture);
+    assert!(repair.start());
+    let status = ended(&repair);
+    assert_eq!(status.phase, Phase::Done);
+    assert!(fake.sent().is_empty());
+    // Missed files do not reset either: three no-answers with missed among them still end the repair.
+    let all = [IDS[0], IDS[1], IDS[2], EXTRA[0], EXTRA[1]];
+    let fake = Fake::with(&all.map(|id| (id, Some(false))));
+    *fake.no_answer.lock().unwrap() =
+        [IDS[0].to_string(), IDS[1].to_string(), IDS[2].to_string()].into_iter().collect();
+    *fake.missed.lock().unwrap() = [EXTRA[0].to_string(), EXTRA[1].to_string()].into_iter().collect();
+    let repair = ThumbRepair::with_generate(fake.clone(), picture);
+    assert!(repair.start());
+    let status = ended(&repair);
+    assert_eq!(status.phase, Phase::Held(held_words(MadeUpload::Offline)));
 }

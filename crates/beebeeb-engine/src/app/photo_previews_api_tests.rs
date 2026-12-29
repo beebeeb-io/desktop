@@ -223,6 +223,82 @@ fn run_put_matches_bytes() {
 }
 
 #[test]
+fn a_second_run_with_nothing_changed_reads_no_rows() {
+    let world = world(
+        "no-rows",
+        &[(ONE, "Invented one.jpg", FileStatus::Local, jpeg(64, 48))],
+    );
+    world.previews.set_setting(JPEG_1920);
+    assert_eq!(world.make(false).made, 1);
+    // The source is gone: a run that read the rows would count the photo as not here and call progress.
+    std::fs::remove_file(world.root.path().join("Photos/Invented one.jpg")).unwrap();
+    let calls = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let session = world.engine.session_turn();
+    let end = world.run(|| {
+        world.engine.make_previews_for(session, false, &stop, &|_, _| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    });
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!((end.made, end.not_here, end.failed, end.stopped), (0, 0, 0, None));
+    assert_eq!(world.previews.puts(), 1);
+}
+
+#[test]
+fn a_new_photo_makes_the_next_run_read_the_rows() {
+    let world = world(
+        "new-photo",
+        &[(ONE, "Invented one.jpg", FileStatus::Local, jpeg(64, 48))],
+    );
+    world.previews.set_setting(JPEG_1920);
+    assert_eq!(world.make(false).made, 1);
+    let rel = "Photos/Invented five.jpg".to_string();
+    let picture = jpeg(64, 48);
+    std::fs::write(world.root.path().join(&rel), &picture).unwrap();
+    let db = StateDb::open(world.db_dir.path().join("state.db")).unwrap();
+    db.upsert_file_with_contract(
+        &FileEntry {
+            file_id: TWO.to_string(),
+            path: rel,
+            status: FileStatus::Local,
+            size_bytes: picture.len() as i64,
+            modified_at: 999,
+            content_hash: None,
+            remote_updated_at: 0,
+            parent_id: None,
+            item_kind: ItemKind::File,
+        },
+        |contract| contract.item_kind = ItemKind::File,
+    )
+    .unwrap();
+    world.previews.list_media(&[ONE, TWO]);
+    world.previews.set_version(TWO, 0, picture.len() as u64);
+    let end = world.make(false);
+    assert_eq!(end.made, 1);
+    assert!(world.previews.stored(TWO).is_some());
+    assert_eq!(world.previews.puts(), 2);
+}
+
+#[test]
+fn a_photo_not_read_is_tried_again_on_the_next_run() {
+    let world = world(
+        "left-behind",
+        &[(ONE, "Invented one.jpg", FileStatus::Local, jpeg(64, 48))],
+    );
+    world.previews.set_setting(JPEG_1920);
+    let path = world.root.path().join("Photos/Invented one.jpg");
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let end = world.make(false);
+    assert_eq!((end.made, end.not_here), (0, 1));
+    std::fs::write(&path, saved).unwrap();
+    let end = world.make(false);
+    assert_eq!(end.made, 1);
+    assert_eq!(world.previews.puts(), 1);
+}
+
+#[test]
 fn run_makes_nothing_while_heic() {
     let world = world(
         "heic",
