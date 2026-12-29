@@ -505,7 +505,7 @@ const CLONE_HASHED_UP_TO: u64 = 64 * 1024 * 1024;
 /// cache for every save). What is needed is the order: the copy before the queue row that names it. The barrier gives
 /// exactly that; the row itself (SQLite's own `fsync`) is no more durable than the copy, so a cut can lose both,
 /// never leave the row with a torn copy. A volume without the barrier gets a plain `fsync`.
-fn flush_file(file: &std::fs::File) -> std::io::Result<()> {
+pub(crate) fn flush_file(file: &std::fs::File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
@@ -519,7 +519,7 @@ fn flush_file(file: &std::fs::File) -> std::io::Result<()> {
 }
 
 /// The directory entry of `path` is on the disk too. On Windows the file's own flush writes it.
-fn flush_entry(path: &Path) -> std::io::Result<()> {
+pub(crate) fn flush_entry(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     if let Some(folder) = path.parent() {
         return match flush_file(&std::fs::File::open(folder)?) {

@@ -307,9 +307,10 @@ fn backup_codes(f: &Form, t: &Theme) -> El {
                 tx.save_file(options, |s: &mut State, answer, _: &mut Tx| {
                     let f = &mut s.account.form;
                     if let Ok(Some(path)) = answer {
-                        f.saved = Some(match std::fs::write(&path, codes_text(f)) {
+                        let text = zeroize::Zeroizing::new(codes_text(f));
+                        f.saved = Some(match crate::shell::secret_save::write_private(&path, text.as_bytes()) {
                             Ok(()) => Ok(path.display().to_string()),
-                            Err(e) => Err(e.to_string()),
+                            Err(()) => Err(crate::shell::secret_save::NOT_SAVED.to_string()),
                         });
                     }
                 });

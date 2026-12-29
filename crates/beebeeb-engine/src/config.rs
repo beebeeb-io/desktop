@@ -37,6 +37,8 @@ mod store;
 mod types;
 
 #[cfg(test)]
+mod blank_tests;
+#[cfg(test)]
 mod notify_carry_tests;
 #[cfg(test)]
 mod tests;
