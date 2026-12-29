@@ -1001,7 +1001,20 @@ pub(super) fn account_rows(conn: &Connection) -> Result<i64> {
         |row| row.get(0),
     )?;
     for table in ACCOUNT_TABLES {
-        rows += conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0))?;
+        if table == "fp_sync_anchor" {
+            // A new database's first anchor line (nothing ever changed, the counter at that same first number) is the
+            // empty list itself, not one account's data: it must not make a fresh database look occupied.
+            rows += conn.query_row(
+                "SELECT COUNT(*) FROM fp_sync_anchor
+                 WHERE NOT (domain_id = '__default__' AND last_anchor = dropped_to AND last_anchor = read_to
+                            AND last_anchor = COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'fp_changes'), -1)
+                            AND NOT EXISTS (SELECT 1 FROM fp_changes))",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+        } else {
+            rows += conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0))?;
+        }
     }
     Ok(rows)
 }

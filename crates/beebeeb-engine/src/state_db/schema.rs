@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+/// Seconds at 2020-01-01 UTC: a clock before it still starts a new change list above every earlier list's numbers.
+const FIRST_ANCHOR_FLOOR_SECS: i64 = 1_577_836_800;
+
 /// What the schema of a database looked like right after this process brought it up to date: SQLite's own count of
 /// changes to it, and how much of it there is.
 type SchemaMark = (i64, i64, i64);
@@ -845,6 +848,29 @@ impl StateDb {
              WHERE payload_path NOT IN (SELECT source_path FROM operation_queue WHERE source_path IS NOT NULL)",
             [],
         )?;
+        // A new list numbers its changes above every earlier one: a list with no anchor line, no change and no counter
+        // of its own starts at seconds × 1000 (a clock before 2020 counts as 2020). Every old place then lies below
+        // `dropped_to`, so the working set says it expired instead of reading a list that never had those numbers.
+        // A list with changes, an anchor or a counter (also one emptied by a sign-out) keeps its numbers.
+        let anchor_rows: i64 = conn.query_row("SELECT COUNT(*) FROM fp_sync_anchor", [], |row| row.get(0))?;
+        let change_rows: i64 = conn.query_row("SELECT COUNT(*) FROM fp_changes", [], |row| row.get(0))?;
+        let counter_rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_sequence WHERE name = 'fp_changes'",
+            [],
+            |row| row.get(0),
+        )?;
+        if anchor_rows == 0 && change_rows == 0 && counter_rows == 0 {
+            let first_anchor = now_secs().max(FIRST_ANCHOR_FLOOR_SECS) * 1000;
+            conn.execute(
+                "INSERT INTO fp_sync_anchor (domain_id, last_anchor, dropped_to, read_to)
+                 VALUES ('__default__', ?1, ?1, ?1)",
+                params![first_anchor],
+            )?;
+            conn.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('fp_changes', ?1)",
+                params![first_anchor],
+            )?;
+        }
         Ok(())
     }
 

@@ -684,10 +684,21 @@ impl StateDb {
         })?;
         check_anchor_not_ahead(&conn, since, tip)?;
         if tip <= since {
-            // Up to date: echo the caller's anchor (or nil at genesis) and
-            // deliver nothing. The anchor must not move — a stable anchor on a
-            // no-op poll is what tells the system `moreComing: false` is honest.
-            return Ok(Some((Vec::new(), since_anchor.map(|bytes| bytes.to_vec()))));
+            // Up to date: echo the caller's anchor and deliver nothing. A caller with no place starts from the list's
+            // first number (the seeded anchor), never from nil, so its next question is on the same list. The anchor
+            // must not move — a stable anchor on a no-op poll is what tells the system `moreComing: false` is honest.
+            let anchor = match since_anchor {
+                Some(bytes) => Some(bytes.to_vec()),
+                None => conn
+                    .query_row(
+                        "SELECT last_anchor FROM fp_sync_anchor WHERE domain_id = '__default__'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .map(anchor_bytes),
+            };
+            return Ok(Some((Vec::new(), anchor)));
         }
         let mut stmt = conn.prepare(
             "SELECT seq, file_id, kind, old_parent_id, new_parent_id, kept
@@ -747,12 +758,22 @@ impl StateDb {
             let reached_tip = changes.last().map(|change| change.seq >= tip).unwrap_or(tip <= since);
             if reached_tip {
                 // Up to date AND the batch ends here: the anchor is the log
-                // tip — "you are now current as of tip". Only a completely
-                // empty log (no anchor ever minted) reports None.
+                // tip — "you are now current as of tip". A question without a
+                // place on a list that has counted no change yet goes on from
+                // the list's first number; only a list with no anchor at all
+                // reports None.
                 let anchor = if tip > 0 {
                     Some(anchor_bytes(tip))
+                } else if let Some(bytes) = since_anchor {
+                    Some(bytes.to_vec())
                 } else {
-                    since_anchor.map(|bytes| bytes.to_vec())
+                    conn.query_row(
+                        "SELECT last_anchor FROM fp_sync_anchor WHERE domain_id = '__default__'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .map(anchor_bytes)
                 };
                 return Ok(Some((changes, anchor)));
             }
