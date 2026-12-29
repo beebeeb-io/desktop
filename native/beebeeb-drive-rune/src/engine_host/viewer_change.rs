@@ -403,7 +403,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             // older than the bytes, never newer (a save from there is then a conflict, never an overwrite).
             Keep::Theirs => {
                 let Some(now) = engine.edit_facts(session, &id, epoch) else {
-                    return (Settled::Failed, None);
+                    return not_discarded(engine, session);
                 };
                 let cancel = AtomicBool::new(false);
                 let recorded = Recorded {
@@ -411,10 +411,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     unsettled: false,
                 };
                 let Ok((read_for, bytes, _)) = read(engine, &id, recorded, IN_MEMORY_MAX, &|_, _| {}, &cancel) else {
-                    return (Settled::Failed, None);
+                    return not_discarded(engine, session);
                 };
                 if read_for != session {
-                    return (Settled::Failed, None);
+                    return not_discarded(engine, session);
                 }
                 match content_of(shows, &bytes, &cancel).body.take() {
                     Some(body) => {
@@ -432,13 +432,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                         // open, and the question can be answered again.
                         if engine.discard_saves(session, &id, epoch, &refused).is_err() {
                             wipe(opened);
-                            return (Settled::Failed, None);
+                            return not_discarded(engine, session);
                         }
                         // A save that still waits is not in the text on screen any more.
                         engine.starts_over(session, &id, epoch);
                         (opened, Some(now.version))
                     }
-                    None => (Settled::Failed, None),
+                    None => not_discarded(engine, session),
                 }
             }
             Keep::Both => save_beside(engine, session, &id, &text, shows, epoch),
@@ -781,6 +781,15 @@ fn wipe(settled: Settled) {
 
 /// Discard my changes, with a lock before it was done.
 const NOT_DISCARDED_AT_LOCK: &str = "Nothing was discarded: Beebeeb was locked first. Your changes are still here.";
+
+/// Discard my changes did not come to its end. A lock came in between: nothing was discarded, and that is what is said.
+fn not_discarded<E: ViewerEngine>(engine: &E, session: SessionGeneration) -> (Settled, Option<i64>) {
+    if engine.session_turn() == session {
+        (Settled::Failed, None)
+    } else {
+        (Settled::Refused(NOT_SET_ASIDE.to_string()), None)
+    }
+}
 
 /// A change begun before a lock of the screen: as [`earlier`], except a failure, which the engine answers when the lock
 /// landed while the save ran (it may have been stored just before): said as not confirmed, never as not saved.

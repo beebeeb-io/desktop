@@ -55,6 +55,12 @@ const GONE_GRACE: Duration = Duration::from_secs(2);
 /// saves of the viewer run one at a time, and the Office save line (`office save: ...`) reads it.
 static LAST_SAVE_MS: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once, on the saving thread, right after a save was stored and noted.
+    static AFTER_ACCEPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// mac-247: the bytes of the last save that landed, kept in memory only (never written anywhere): the next open of the
 /// file reads them when the row is still at that version, instead of a copy Finder may not hold yet.
 struct SavedCopy {
@@ -173,6 +179,9 @@ pub(crate) struct ViewerSavesStore(
     /// lock still names the save it replaces, and what became of a save is looked up after it ([`settle_carried`]). An
     /// epoch is never handed out twice, so another account's ids are never asked for.
     Mutex<HashMap<u64, (String, Vec<OwnSave>)>>,
+    /// By opening epoch: the opening that goes on from it with the same window. Written before that opening copies the
+    /// saves, so a save noted under the old one at the same moment is seen by one of the two.
+    Mutex<HashMap<u64, u64>>,
 );
 
 impl ViewerSavesStore {
@@ -236,17 +245,37 @@ impl ViewerSavesStore {
     /// The opening `to` continues `from` with what was typed still in the window: `from`'s saves are its own too, the
     /// earlier ones first and none twice.
     fn carry_ops(&self, file_id: &str, from: u64, to: u64) {
-        let mut saves = self.saves_of(file_id, from);
-        if saves.is_empty() {
+        let Ok(mut all) = self.2.lock() else {
             return;
-        }
-        for save in self.saves_of(file_id, to) {
+        };
+        let of = |epoch: u64| all.get(&epoch).filter(|(file, _)| file == file_id).map(|(_, saves)| saves.clone());
+        let Some(mut saves) = of(from).filter(|saves| !saves.is_empty()) else {
+            return;
+        };
+        for save in of(to).unwrap_or_default() {
             if !saves.iter().any(|own| own.op_id == save.op_id) {
                 saves.push(save);
             }
         }
-        if let Ok(mut all) = self.2.lock() {
-            all.insert(to, (file_id.to_string(), saves));
+        all.insert(to, (file_id.to_string(), saves));
+    }
+
+    /// The opening `to` goes on from `from` with the same window.
+    fn goes_on(&self, from: u64, to: u64) {
+        if let Ok(mut all) = self.3.lock() {
+            all.insert(from, to);
+        }
+    }
+
+    /// The opening that goes on from `from`, when there is one.
+    fn goes_on_as(&self, from: u64) -> Option<u64> {
+        self.3.lock().ok().and_then(|all| all.get(&from).copied())
+    }
+
+    /// The opening `opening` goes on from no earlier one any more: it gets no save of theirs.
+    fn stands_alone(&self, opening: u64) {
+        if let Ok(mut all) = self.3.lock() {
+            all.retain(|_, to| *to != opening);
         }
     }
 
@@ -322,15 +351,32 @@ fn remember_queued(store: &ViewerSavesStore, file_id: &str, record: QueuedSave) 
     let (session, epoch) = (record.session, record.epoch);
     // Kept apart from the record below, which a lock or a later opening drops.
     store.note_op(file_id, epoch, &record);
-    with_saves(store, file_id, session, epoch, |saves| {
+    let noted = with_saves(store, file_id, session, epoch, |saves| {
         // This save is the opening's latest from now on: an earlier one's landing is not what the window waits for.
         saves.latest = Some(LatestSave {
             op_id: record.op_id.clone(),
             landed: None,
         });
         saves.queued.retain(|queued| queued.op_id != record.op_id);
-        saves.queued.push(record);
-    })
+        saves.queued.push(record.clone());
+    });
+    // The window went on under a later opening meanwhile (a lock came while this was stored): the save is that one's too.
+    let mut at = epoch;
+    while let Some(next) = store.goes_on_as(at).filter(|next| *next > at) {
+        store.note_op(file_id, next, &record);
+        if let Ok(mut all) = store.0.lock()
+            && let Some(saves) = all.get_mut(file_id).filter(|saves| saves.epoch == next)
+            && !saves.queued.iter().chain(&saves.carried).any(|known| known.op_id == record.op_id)
+        {
+            saves.carried.push(QueuedSave {
+                session: saves.session,
+                epoch: next,
+                ..record.clone()
+            });
+        }
+        at = next;
+    }
+    noted
 }
 
 /// The save `op_id` is not saved: it leaves no claim on the file, and nothing to wait for. Only that save: a
@@ -746,6 +792,8 @@ impl<C: CredentialStores> Engine<C> {
     /// theirs, whose window holds nothing of those saves.
     pub fn viewer_opening_continues(&self, file_id: &str, earlier: u64, opening: u64) {
         let store = &self.acct.viewer_saves;
+        // First, so that a save noted under `earlier` from here on finds its way to this opening by itself.
+        store.goes_on(earlier, opening);
         let before = store.saves_of(file_id, earlier);
         store.carry_ops(file_id, earlier, opening);
         let Ok(mut all) = store.0.lock() else {
@@ -755,9 +803,9 @@ impl<C: CredentialStores> Engine<C> {
             return;
         };
         let session = saves.session;
-        saves.carried = before
+        let earlier_ones: Vec<QueuedSave> = before
             .into_iter()
-            .filter(|own| !saves.queued.iter().any(|queued| queued.op_id == own.op_id))
+            .filter(|own| !saves.queued.iter().chain(&saves.carried).any(|known| known.op_id == own.op_id))
             .map(|own| QueuedSave {
                 session,
                 epoch: opening,
@@ -767,6 +815,8 @@ impl<C: CredentialStores> Engine<C> {
                 elsewhere: own.elsewhere,
             })
             .collect();
+        // In front: one that is carried already was noted while this opening was made, so after them.
+        drop(saves.carried.splice(0..0, earlier_ones));
     }
 
     /// The queue ids of the saves made in this app's own editors since it started: they are queued as a save from Finder
@@ -823,6 +873,7 @@ impl<C: CredentialStores> Engine<C> {
     /// later save of the opening is made on the version now shown.
     pub fn viewer_opening_starts_over(&self, session: SessionGeneration, file_id: &str, opening: u64) {
         let saves = &self.acct.viewer_saves;
+        saves.stands_alone(opening);
         saves.forget_ops(file_id, opening);
         with_saves(saves, file_id, session, opening, |saves| {
             saves.queued.clear();
@@ -843,6 +894,7 @@ impl<C: CredentialStores> Engine<C> {
         after: Option<&str>,
     ) -> bool {
         let store = &self.acct.viewer_saves;
+        store.stands_alone(opening);
         let saves = store.saves_of(file_id, opening);
         let write_of = |save: &OwnSave| {
             let token = save.token.as_deref().and_then(crate::write_token::parse_token)?;
@@ -1037,43 +1089,57 @@ impl<C: CredentialStores> Engine<C> {
         let chain = own_write.map_or(ChainAfter::Nothing, ChainAfter::Only);
         // A save this opening made that the server refused is replaced by this one, in the accept's transaction.
         let replaces = saves.ops_of(file_id, opening);
-        let (outcome, write_token) = state
-            .with_shared(|db| {
-                let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
-                let queued = EngineBridge::new(self.identity, db.clone(), api)
-                    .with_chain_after(chain)
-                    .with_superseded(file_id, replaces)
-                    .queue_modify_for_save(target, held.as_ref(), bytes, seal_kind)
-                    .map(|write| (write.outcome, write.token));
-                // Refused behind an earlier write: ONE read, after the refused accept, picks which refusal it is (held
-                // back, or not sent yet). For the words alone: nothing was stored either way, so a change between the
-                // accept and this read can change only the words.
-                queued.map_err(|error| {
-                    if error.downcast_ref::<BehindAnotherWrite>().is_none() {
-                        EditRefused::Failed
-                    } else if viewer_edit_held::earlier_change_is_held(&db, file_id) {
-                        EditRefused::EarlierChangeHeld
-                    } else {
-                        EditRefused::EarlierChangeNotSent
-                    }
-                })
-            })
-            .map_err(|_| EditRefused::NotSignedIn)??;
-        let FinderWriteOutcome::Queued { op_id, .. } = outcome else {
-            return Err(EditRefused::Failed);
+        let mut stored: Option<QueuedSave> = None;
+        let answered = state.with_shared(|db| {
+            let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
+            let written = EngineBridge::new(self.identity, db.clone(), api)
+                .with_chain_after(chain)
+                .with_superseded(file_id, replaces)
+                .queue_modify_for_save(target, held.as_ref(), bytes, seal_kind);
+            // Refused behind an earlier write: ONE read, after the refused accept, picks which refusal it is (held
+            // back, or not sent yet). For the words alone: nothing was stored either way, so a change between the
+            // accept and this read can change only the words.
+            let write = written.map_err(|error| {
+                if error.downcast_ref::<BehindAnotherWrite>().is_none() {
+                    EditRefused::Failed
+                } else if viewer_edit_held::earlier_change_is_held(&db, file_id) {
+                    EditRefused::EarlierChangeHeld
+                } else {
+                    EditRefused::EarlierChangeNotSent
+                }
+            })?;
+            let FinderWriteOutcome::Queued { op_id, .. } = write.outcome else {
+                return Err(EditRefused::Failed);
+            };
+            let save = QueuedSave {
+                session,
+                epoch: opening,
+                base,
+                op_id,
+                token: write.token,
+                elsewhere: false,
+            };
+            // Remembered before the wait: a landing at any moment from here on is told apart as
+            // this viewer's own by its read of the version (`EditFacts::own`), also one between the last look below and
+            // the Queued answer. Noted in the step that stores it, so a lock that comes right after finds it.
+            remember_queued(saves, file_id, save.clone());
+            stored = Some(save);
+            #[cfg(test)]
+            if let Some(act) = AFTER_ACCEPT.with(|act| act.borrow_mut().take()) {
+                act();
+            }
+            Ok(())
+        });
+        let queued = match (answered, stored) {
+            (Ok(Err(refused)), _) => return Err(refused),
+            (Ok(Ok(())), Some(queued)) => queued,
+            // The session moved on after the write was in the queue: it is stored here, and goes when it can.
+            (Err(_), Some(_)) => {
+                self.nudge_runner();
+                return Ok(SaveEnd::Queued { base });
+            }
+            (_, None) => return Err(EditRefused::NotSignedIn),
         };
-        let queued = QueuedSave {
-            session,
-            epoch: opening,
-            base,
-            op_id,
-            token: write_token,
-            elsewhere: false,
-        };
-        // Remembered before the wait: a landing at any moment from here on is told apart as
-        // this viewer's own by its read of the version (`EditFacts::own`), also one between the last look below and
-        // the Queued answer.
-        remember_queued(saves, file_id, queued.clone());
         // Drive-complete win-04 (Windows): the copy in the sync folder takes this save now, from its staged copy on
         // this PC: not after the upload, and not only when the server can be reached. Off this thread (it hashes the
         // copy and may fetch it). A sealed save has no plain staged copy to serve; its place follows the landing.
@@ -1085,9 +1151,13 @@ impl<C: CredentialStores> Engine<C> {
         tracing::info!(queued_after_ms = queued_ms, "viewer save queued");
         // A new item in a folder somebody else shared is not sent yet (`state_db/new_in_share.rs`): the save is stored
         // here with it, and there is no upload to wait for or to speak of.
-        let only_here = state.with(|db| db.is_new_in_share(file_id)).map_err(|_| EditRefused::NotSignedIn)?;
-        if matches!(only_here, Ok(true)) {
-            return Ok(SaveEnd::OnlyHere { base });
+        match state.with(|db| db.is_new_in_share(file_id)) {
+            Ok(Ok(true)) => return Ok(SaveEnd::OnlyHere { base }),
+            Ok(_) => {}
+            Err(_) => {
+                self.nudge_runner();
+                return Ok(SaveEnd::Queued { base });
+            }
         }
         // mac-247: sent from here, at once. The runner's nudge waits for its loop (a tick of minutes, a second between
         // steps: a 6 KB save took 1 s on a quiet engine and 10 s on a busy one). The runner's own step skips the op
@@ -1126,7 +1196,8 @@ impl<C: CredentialStores> Engine<C> {
         while self.is_syncing() && Instant::now() < deadline {
             use viewer_edit_landing::{look_with_head, Fate};
             match state.with(|db| look_with_head(db, file_id, &queued, base, head)) {
-                Err(_) | Ok(Err(_)) => return Err(EditRefused::NotSignedIn),
+                // Stored: only what became of it cannot be asked any more.
+                Err(_) | Ok(Err(_)) => return Ok(SaveEnd::Queued { base }),
                 Ok(Ok(Fate::Landed(version))) => {
                     // Noted, never forgotten: a read between here and the answer finds it the view's own.
                     note_landed(saves, file_id, &queued, version);

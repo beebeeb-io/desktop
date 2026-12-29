@@ -906,6 +906,37 @@ fn a_save_on_its_way_at_a_lock_that_was_not_confirmed_says_so_and_another_accoun
     assert!(source.settled(NOTE).is_none(), "another account hears nothing");
 }
 
+/// Discard my changes, with a lock before it was done: nothing was discarded, and that is said; another account hears
+/// nothing of it.
+#[test]
+fn discard_my_changes_at_a_lock_says_nothing_was_discarded() {
+    let fake = Fake::new();
+    let (mut source, _, _) = opened(&fake, NOTE);
+    let door = fake.door.lock().unwrap();
+    fake.s().edit_waits = true;
+    assert_eq!(source.resolve(NOTE, "mine", Keep::Theirs), SaveOutcome::Working);
+    fake.new_session("a@example.eu");
+    drop(door);
+    let Settled::Said(words) = settled(&mut source, NOTE) else {
+        panic!("what became of the press is said");
+    };
+    assert_eq!(
+        words,
+        "Nothing was discarded: Beebeeb was locked first. Your changes are still here."
+    );
+    assert!(!source.saving());
+
+    let (mut source, _, _) = opened(&fake, NOTE);
+    let door = fake.door.lock().unwrap();
+    let reads = fake.s().edit_reads;
+    assert_eq!(source.resolve(NOTE, "mine", Keep::Theirs), SaveOutcome::Working);
+    fake.new_session("b@example.eu");
+    drop(door);
+    until("the version was read", || fake.s().edit_reads > reads);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(source.settled(NOTE).is_none(), "another account hears nothing");
+}
+
 /// A second lock after the resumed edit was saved (and edited again): the file is opened again once more, a new
 /// opening for the session after that lock, never adopted silently under the earlier opening.
 #[test]
