@@ -677,10 +677,15 @@ pub enum EditAnswer {
     Restored { at: String, content: Option<u64> },
     /// The selection is too big to copy at all (not even as text): said as [`COPY_TOO_LARGE`].
     CopyTooLarge,
+    /// A tool the person pressed cannot be done there: said as [`NOT_DONE`].
+    NotDone,
 }
 
 /// What is said when the helper cannot copy the selection (`Error{TooLarge}` to a `Copy`).
 pub const COPY_TOO_LARGE: &str = "Too much to copy at once";
+
+/// What is said when the helper refuses a tool (it gives no reason).
+pub const NOT_DONE: &str = "That couldn't be done here.";
 
 /// A snapshot of an earlier, unsaved editing of the file that this PC kept (the words say when: "09:41").
 #[derive(Debug, Clone, PartialEq, Eq)]

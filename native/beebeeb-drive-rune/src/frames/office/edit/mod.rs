@@ -205,6 +205,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
                 clipboard::cancel_cut();
                 ui.toast = Some(crate::frames::viewers::source::COPY_TOO_LARGE.to_string());
             }
+            EditAnswer::NotDone => ui.toast = Some(crate::frames::viewers::source::NOT_DONE.to_string()),
         }
     }
     ui.office.edit = Some(edit);

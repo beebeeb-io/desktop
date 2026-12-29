@@ -7,10 +7,11 @@
 // and Transitions its fourth (`Tab::Review`). Their words on the tab row are `viewers/office.rs`'s, not this file's.
 //
 // Which layout a slide has is not something the helper reports: the ribbon marks the one it last applied to the
-// slide on the stage (and Title slide on a deck's first slide until then). The layouts' names come from the helper
-// (`ViewerSource::layouts`, answered `EditAnswer::Layouts`); until they are in, Design offers to ask for them.
+// slide on the stage, in the deck and with the number of slides it was applied in (and Title slide on a deck's first
+// slide until then). The layouts' names come from the helper (`ViewerSource::layouts`, answered
+// `EditAnswer::Layouts`); until they are in, Design offers to ask for them.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 
 use beebeeb_office_protocol::office::{EditOp, Mark, Marks, TextAlign};
 use rune::{El, Key, KeyEvent, Tx, row};
@@ -44,9 +45,21 @@ pub const NEW_DECK_LAYOUTS: [&str; 5] = [
 ];
 pub const NO_TRANSITIONS: &str = "Transitions are not kept in a deck edited here. Nothing to change.";
 
+/// The layout last applied, and where: that slide (1-based) of that file, while the deck has that many slides.
+struct Applied {
+    file: String,
+    count: u32,
+    slide: u32,
+    layout: u32,
+}
+
 thread_local! {
-    /// The layout last applied, and the slide (1-based) it was applied to.
-    static APPLIED: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    static APPLIED: RefCell<Option<Applied>> = const { RefCell::new(None) };
+}
+
+/// The deck's slides change: which slide has the layout last applied is not known any more.
+pub(super) fn forget_layout() {
+    APPLIED.with(|a| *a.borrow_mut() = None);
 }
 
 fn on(lit: bool) -> Tool {
@@ -231,14 +244,18 @@ fn home_tools(ui: &Ui, t: &Theme) -> Vec<El> {
 
 /// The layout the slide on the stage is taken to have.
 fn current_layout(ui: &Ui) -> Option<u32> {
-    let slide = match &ui.file.body {
-        viewers::source::Body::Deck(d) => d.view.current,
+    let (slide, count) = match &ui.file.body {
+        viewers::source::Body::Deck(d) => (d.view.current, d.view.count),
         _ => return None,
     };
-    if let Some((on, layout)) = APPLIED.with(Cell::get)
-        && on == slide
-    {
-        return Some(layout);
+    let applied = APPLIED.with(|a| {
+        a.borrow()
+            .as_ref()
+            .filter(|a| a.file == ui.file.id && a.count == count && a.slide == slide)
+            .map(|a| a.layout)
+    });
+    if applied.is_some() {
+        return applied;
     }
     // A new deck's first slide is its Title slide.
     if slide == 1 {
@@ -260,7 +277,14 @@ fn apply_layout(layout: u32) -> impl Fn(&mut State, &mut Tx) + 'static {
             },
             "Layouts",
         );
-        APPLIED.with(|a| a.set(Some((l.current, layout))));
+        let Some(file) = viewers::ui(s).map(|ui| ui.file.id.clone()) else { return };
+        let applied = Applied {
+            file,
+            count: l.count,
+            slide: l.current,
+            layout,
+        };
+        APPLIED.with(|a| *a.borrow_mut() = Some(applied));
     }
 }
 

@@ -969,6 +969,35 @@ fn a_landed_save_says_its_revision_first_and_a_copy_too_large_is_said() {
     assert!(e.source.poll_edit("f1").is_none());
 }
 
+/// A tool the helper refuses is said, once; a refused selection says nothing; and a save that waits meanwhile goes on.
+#[test]
+fn a_tool_that_cannot_be_done_is_said_once() {
+    use crate::frames::viewers::source::{EditAnswer, Settled};
+    let mut e = editor("Invented.xlsx", false);
+    assert!(e.source.edit("f1", EditOp::Sort { ascending: true }));
+    let id = e.fake.id_of("edit");
+    e.fake.answer(HostEdit::Failed { id, too_large: false });
+    assert!(matches!(e.source.poll_edit("f1"), Some(EditAnswer::NotDone)));
+    assert!(e.source.poll_edit("f1").is_none());
+
+    assert!(e.source.edit("f1", EditOp::SelectAll));
+    let id = e.fake.id_of("edit");
+    e.fake.answer(HostEdit::Failed { id, too_large: false });
+    assert!(e.source.poll_edit("f1").is_none());
+
+    // The save asked before the refusal still waits after it, and ends with its own bytes.
+    assert!(matches!(e.source.save_document("f1", 3), SaveOutcome::Working));
+    assert!(e.source.edit("f1", EditOp::Sort { ascending: false }));
+    let id = e.fake.id_of("edit");
+    e.fake.answer(HostEdit::Failed { id, too_large: false });
+    e.source.poll("f1");
+    assert!(e.source.settled("f1").is_none() && e.source.saving());
+    assert!(matches!(e.source.poll_edit("f1"), Some(EditAnswer::NotDone)));
+    e.fake.saved(b"PK invented package", 1);
+    let settled = until_settled(&mut e.source, "f1", || {});
+    assert!(matches!(settled, Settled::Saved { .. }));
+}
+
 /// A writable .docx, .xlsx or .pptx opens in an editing session and everything else opens in the viewer, as before:
 /// a file the account may not change, an older format, the editor switched off, and a type the editor does not ship.
 #[test]

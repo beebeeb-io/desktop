@@ -900,6 +900,8 @@ pub(crate) struct OfficeView {
     edits: u64,
     /// The words last sent for a cell, by request: refused, they go back to the person ([`cell_editor::give_back`]).
     typed: VecDeque<(u64, cell_editor::Refused)>,
+    /// The tools pressed and not answered yet, oldest first: a refusal of one is said.
+    tools: VecDeque<u64>,
     /// Where the snapshots the helper hands over are kept (an editing session of a file; not a new document).
     tap: Option<recovery::Tap>,
     /// The app's session: a snapshot is written by a thread of its own ([`recovery::Tap::keep_soon`]). A test's view writes
@@ -1131,6 +1133,7 @@ impl OfficeView {
             copies: Vec::new(),
             edits: 0,
             typed: VecDeque::new(),
+            tools: VecDeque::new(),
             tap: None,
             drafts_soon: false,
             offer: Cell::new(None),
@@ -1572,9 +1575,16 @@ impl OfficeView {
             }),
             _ => None,
         };
+        let tool = is_a_tool(&op);
         let Some(request) = host.edit(op) else {
             return false;
         };
+        if tool {
+            if self.tools.len() >= TYPED_KEPT {
+                self.tools.pop_front();
+            }
+            self.tools.push_back(request);
+        }
         if let Some((sheet, name)) = renamed {
             self.model.get_mut().rename(request, sheet, name);
         }
@@ -1818,7 +1828,8 @@ impl OfficeView {
                         bytes,
                     });
                 }
-                // A copy the helper could not answer at all is said; any other refusal waits for who asked it.
+                // A copy the helper could not answer at all is said, and so is a tool it did not do; any other
+                // refusal waits for who asked it.
                 HostEdit::Failed { id, too_large } => match self.copies.iter().position(|copy| *copy == id) {
                     Some(at) => {
                         self.copies.remove(at);
@@ -1828,9 +1839,13 @@ impl OfficeView {
                     }
                     None => {
                         self.model.get_mut().not_renamed(id);
-                        match self.typed.iter().position(|(sent, _)| *sent == id) {
-                            Some(at) => cell_editor::set_refused(self.typed.remove(at).map(|(_, words)| words)),
-                            None => self.failed.push(id),
+                        if let Some(at) = self.tools.iter().position(|tool| *tool == id) {
+                            self.tools.remove(at);
+                            self.edit_out.push_back(EditAnswer::NotDone);
+                        } else if let Some(at) = self.typed.iter().position(|(sent, _)| *sent == id) {
+                            cell_editor::set_refused(self.typed.remove(at).map(|(_, words)| words));
+                        } else {
+                            self.failed.push(id);
                         }
                     }
                 },
@@ -2440,6 +2455,7 @@ impl OfficeView {
         self.saved.clear();
         self.failed.clear();
         self.typed.clear();
+        self.tools.clear();
         cell_editor::set_refused(None);
     }
 
@@ -2813,6 +2829,27 @@ fn wipe_cells(data: &mut CellData) {
         }
         cell.value = None;
     }
+}
+
+/// Whether `op` is a tool the person presses as one step: its refusal is said. Typing, moving and selecting are
+/// refused in ordinary work and say nothing.
+fn is_a_tool(op: &EditOp) -> bool {
+    matches!(
+        op,
+        EditOp::NumberFormat(_)
+            | EditOp::FillColour(_)
+            | EditOp::AutoSum
+            | EditOp::Sort { .. }
+            | EditOp::Filter
+            | EditOp::MakeTable
+            | EditOp::RenameSheet { .. }
+            | EditOp::Table { .. }
+            | EditOp::NewSlide { .. }
+            | EditOp::DuplicateSlide(_)
+            | EditOp::DeleteSlide(_)
+            | EditOp::MoveSlide { .. }
+            | EditOp::SetLayout { .. }
+    )
 }
 
 /// An answer nobody took: its text is overwritten.
