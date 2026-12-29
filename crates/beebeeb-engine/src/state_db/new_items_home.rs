@@ -63,6 +63,10 @@ impl StateDb {
     /// something in it that is being sent, nor one under a folder in the Trash: the next refresh asks again.
     pub fn new_items_of_ended_shares(&self, active: &[String]) -> Result<Vec<NewItemToTake>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
+        // Nearly always none did: one look in an index for each share, before the queue is read.
+        if !a_share_ended_conn(&conn, active)? {
+            return Ok(Vec::new());
+        }
         let maybe: Vec<(String, Option<String>)> = conn
             .prepare_cached(MAYBE_NEW_SQL)?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -155,6 +159,19 @@ impl StateDb {
         }
         Ok(None)
     }
+}
+
+/// Whether a row names a share that is not in `active`: one look in the index for each share, however much is in it.
+fn a_share_ended_conn(conn: &Connection, active: &[String]) -> Result<bool> {
+    let mut next = conn.prepare_cached("SELECT MIN(shared_root_id) FROM files WHERE shared_root_id > ?1")?;
+    let mut at = String::new();
+    while let Some(root) = next.query_row(params![at], |row| row.get::<_, Option<String>>(0))? {
+        if !active.contains(&root) {
+            return Ok(true);
+        }
+        at = root;
+    }
+    Ok(false)
 }
 
 /// The row of `file_id` when the server never had it, it is not in the Trash and its create is in the queue.

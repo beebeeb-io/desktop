@@ -934,6 +934,21 @@ fn is_another_live_items(db: &StateDb, identity: &EntryIdentity, row: &crate::st
         })
 }
 
+/// The file that was at `source` is a file of the account's own now, with the bytes `hash`: a staged copy of it that
+/// nothing names and that holds the same bytes goes.
+#[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
+fn let_go_of_copies_of(db: &StateDb, source: &Path, hash: &str) {
+    for copy in db.unfinished_copies().unwrap_or_default() {
+        if copy.source.as_deref().is_some_and(|from| Path::new(from) == source)
+            && !crate::staged_payload::unfinished::is_being_made(&copy.path)
+            && db.staged_payload_hash(&copy.path).is_ok_and(|staged| staged.as_deref() == Some(hash))
+            && db.is_unfinished_unreferenced(&copy.path).unwrap_or(false)
+        {
+            crate::staged_payload::remove_or_log(db, Path::new(&copy.path));
+        }
+    }
+}
+
 /// Remove the on-disk entries of `rows` (a remote deletion), each through [`remove_pruned_entry`],
 /// with `local` the platform's view of each file.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-support")), allow(dead_code))]
@@ -1071,6 +1086,9 @@ pub(super) fn remove_pruned_entries(
                     KeptReason::Copy,
                     None,
                 );
+                if removal.is_removed() {
+                    let_go_of_copies_of(db, &path, &copied_hash);
+                }
             }
             PrunedEntry::KeptInPlace(reason) => {
                 tracing::warn!(

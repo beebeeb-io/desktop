@@ -52,7 +52,7 @@ impl EndedShares {
 
 /// What a share that ended has of a file with changes that were not sent.
 enum Kept {
-    /// One is being sent: the next refresh sees how it ended.
+    /// One is being sent, or something else still holds it: the next refresh sees how that ended.
     SentNow,
     /// They rest, so many of them from now on.
     Rest(usize),
@@ -323,21 +323,32 @@ fn keep_its_saves_conn(
         )?
         .query_map(params![file_id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_>>()?;
-    // The newest one has the way out, and the ones before it go or follow with it.
-    let Some((last, Some(copy))) = saves.last() else {
+    // The newest one whose staged copy is here has the way out, and the ones before it go or follow with it.
+    let Some(newest) = saves.iter().rposition(|(_, copy)| copy.as_deref().is_some_and(staged_copy_here)) else {
         return Ok(None);
     };
-    if !staged_copy_here(copy) {
-        return Ok(None);
+    let last = &saves[newest].0;
+    // A later one without its bytes here, or that the server has already, would only hold that way out.
+    for (op_id, _) in &saves[newest + 1..] {
+        tx.execute("DELETE FROM operation_queue WHERE op_id = ?1", params![op_id])?;
     }
+    tx.execute(
+        "DELETE FROM operation_queue
+         WHERE file_id = ?1 AND rowid > (SELECT rowid FROM operation_queue WHERE op_id = ?2)
+           AND (last_error_class IS 'payload_damaged'
+                OR EXISTS (SELECT 1 FROM upload_resume AS resume
+                           WHERE resume.op_id = operation_queue.op_id AND resume.completed_version IS NOT NULL))",
+        params![file_id, last],
+    )?;
     let mut rest = 0;
-    for (op_id, _) in &saves {
+    for (op_id, _) in &saves[..=newest] {
         if !keeps_its_bytes_conn(tx, op_id)? {
             rest += rest_unsendable_conn(tx, op_id, now)?;
         }
     }
+    // Something else still holds it, as a folder above it that is still to be renamed: the next refresh looks again.
     if !keeps_its_bytes_conn(tx, last)? {
-        return Ok(None);
+        return Ok(Some(Kept::SentNow));
     }
     settle_status_after_park_conn(tx, file_id)?;
     Ok(Some(Kept::Rest(rest)))

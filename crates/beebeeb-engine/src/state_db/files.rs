@@ -1575,7 +1575,31 @@ pub(super) fn ended_shared_rows_conn(
             ended.push(RevokedSharedCache { file_id, cache_path });
         }
     }
+    // Nearly always no share ended. A folder can be shared on its own and lie in another shared folder: what is in it can
+    // carry the other share's name until its own list comes, and is still shared.
+    if !ended.is_empty() {
+        let shared = items_in_conn(conn, &active)?;
+        ended.retain(|row| !shared.contains(&row.file_id));
+    }
     Ok(ended)
+}
+
+/// The rows in the folders `roots`, at any depth.
+fn items_in_conn(conn: &Connection, roots: &HashSet<&str>) -> Result<HashSet<String>> {
+    let mut inside_of = conn.prepare(
+        "WITH RECURSIVE inside(id) AS (
+             SELECT file_id FROM files WHERE parent_id = ?1
+             UNION
+             SELECT item.file_id FROM inside CROSS JOIN files AS item ON item.parent_id = inside.id)
+         SELECT id FROM inside",
+    )?;
+    let mut inside = HashSet::new();
+    for root in roots {
+        for id in inside_of.query_map(params![root], |row| row.get::<_, String>(0))? {
+            inside.insert(id?);
+        }
+    }
+    Ok(inside)
 }
 
 /// `rows` ([`ended_shared_rows_conn`]) and their operations go, in the caller's transaction. The change log names the

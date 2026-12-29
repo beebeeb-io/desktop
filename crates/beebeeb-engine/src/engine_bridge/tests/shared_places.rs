@@ -1491,3 +1491,30 @@ async fn a_refresh_that_took_nothing_to_the_own_files_tells_nothing() {
     }
     drop(pc.server.finish());
 }
+
+/// The newest save has no bytes here any more: the one before it goes to the account's own files.
+#[tokio::test]
+async fn an_older_save_goes_home_when_the_copy_of_the_newest_is_gone() {
+    let pc = Pc::new();
+    pc.share_with(&["older-1"]);
+    pc.save("older-first", "older-1", "whole words", None);
+    let gone = pc.save("older-second", "older-1", "lost words", Some("w-older-first"));
+    std::fs::remove_file(gone).unwrap();
+
+    pc.shared(&[]);
+    pc.refresh().await;
+    assert_eq!(pc.own_files().into_values().collect::<Vec<_>>(), ["whole words"]);
+}
+
+/// A folder that is shared on its own and lies in a folder whose share ended: what is in it is still shared.
+#[tokio::test]
+async fn what_is_in_a_folder_shared_on_its_own_has_not_ended() {
+    let pc = Pc::new();
+    pc.folder("outer", "Shared with me/Outer", None, "outer");
+    pc.folder("inner", "Shared with me/Inner", None, "inner");
+    pc.file("in-inner", "Shared with me/Inner/a.txt", "inner", "outer", FileStatus::Local);
+    let active = ["inner".to_string()];
+    pc.bridge.db.purge_ended_shares(&active, &[], 1).unwrap();
+    assert!(pc.bridge.db.get_file("outer").unwrap().is_none());
+    assert!(pc.bridge.db.get_file("in-inner").unwrap().is_some());
+}

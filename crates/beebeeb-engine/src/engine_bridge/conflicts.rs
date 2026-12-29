@@ -383,7 +383,7 @@ impl EngineBridge {
     ///   The staged copy is released only after that commit.
     /// - `Both` (D4): the Mac's bytes are queued as a new file named [`keep_both_name`] beside the
     ///   original (a change the server refused in a shared folder: at the account's own top level,
-    ///   [`place_of_a_copy`]), and the op is retired, in ONE transaction (review-169 #3): if it moved, nothing
+    ///   [`place_of_a_copy`]), and the op is retired, in ONE transaction: if it moved, nothing
     ///   is queued.
     ///
     /// Task 2530: `Remote` and `Both` also settle the parks This PC offers them for
