@@ -454,6 +454,66 @@ fn a_walk_settles_an_online_only_file_from_its_listing() {
     assert!(!settled_by_listing(&db, "docs/a.txt", 7, true), "two rows at the path");
 }
 
+/// While one item waits for its name, a whole walk still settles the files that are at their own row's place, once every
+/// waiting line says where its entry is.
+#[test]
+fn a_walk_goes_by_the_listing_while_one_item_waits_for_its_name() {
+    use crate::state_db::PlaceWait;
+    let temp = tempfile::tempdir().unwrap();
+    let (db, _bridge) = test_bridge(&temp.path().join("state.db"));
+    db.full_walk_ended(true).unwrap();
+    online_only_row(&db, "id-a", "docs/a.txt", 7);
+    online_only_row(&db, "id-w", "docs/old.txt", 7);
+    let renamed_elsewhere = |id: &str, path: &str| {
+        let mut row = db.get_file(id).unwrap().expect("the row");
+        row.path = path.into();
+        db.upsert_file(&row).unwrap();
+    };
+    renamed_elsewhere("id-w", "docs/new.txt");
+    assert!(db.any_moved_place().unwrap());
+
+    assert!(!settled_by_listing(&db, "docs/a.txt", 7, true), "a line that is not judged yet");
+    db.moved_place_waits("id-w", Some(PlaceWait::Missing), i64::MAX).unwrap();
+    assert!(!settled_by_listing(&db, "docs/a.txt", 7, true), "an entry that is not found");
+
+    for wait in [PlaceWait::NameRefused, PlaceWait::NameTaken, PlaceWait::InUse] {
+        db.moved_place_waits("id-w", Some(wait), i64::MAX).unwrap();
+        assert!(settled_by_listing(&db, "docs/a.txt", 7, true), "{wait:?}");
+        assert!(!settled_by_listing(&db, "docs/a.txt", 8, true), "{wait:?}: another length");
+        assert!(!settled_by_listing(&db, "docs/old.txt", 7, true), "{wait:?}: the entry that waits");
+    }
+    assert_eq!(
+        row_seen_at(&db, "docs/a.txt").unwrap().stamp,
+        db.file_row_stamp_by_path("docs/a.txt").unwrap().unwrap()
+    );
+
+    // A folder that waits: what is in it has no line of its own.
+    db.upsert_file_with_contract(
+        &crate::state_db::FileEntry {
+            file_id: "id-f".into(),
+            path: "trips".into(),
+            status: FileStatus::CloudOnly,
+            size_bytes: 0,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: None,
+            item_kind: crate::state_db::ItemKind::Folder,
+        },
+        |contract| contract.item_kind = crate::state_db::ItemKind::Folder,
+    )
+    .unwrap();
+    online_only_row(&db, "id-x", "trips/x.txt", 7);
+    renamed_elsewhere("id-f", "travel");
+    renamed_elsewhere("id-x", "travel/x.txt");
+    for id in ["id-w", "id-f", "id-x"] {
+        db.moved_place_waits(id, Some(PlaceWait::NameTaken), i64::MAX).unwrap();
+    }
+    assert!(!db.any_entry_to_find().unwrap());
+    assert!(!settled_by_listing(&db, "trips/x.txt", 7, true), "its row says another place");
+    assert!(settled_by_listing(&db, "docs/a.txt", 7, true));
+}
+
 /// While a rename waits, only the place it left is looked at.
 #[test]
 fn a_walk_looks_at_the_place_a_pending_rename_left() {

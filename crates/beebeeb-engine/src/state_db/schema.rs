@@ -753,6 +753,10 @@ impl StateDb {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_files_marked_stale
                  ON files(minted_object_version_id) WHERE minted_object_version_id = 'stale';
+             -- The copies behind their current version, asked for on every tick (`list_stale_agreed_copies`): only those rows.
+             CREATE INDEX IF NOT EXISTS idx_files_stale_copies ON files(file_id)
+                 WHERE status = 'local' AND item_kind = 'file' AND local_hash IS NOT NULL
+                   AND local_base_version > 0 AND current_version > local_base_version;
              -- The heartbeat's sums (`file_totals_since`) are read from this alone, never from the rows.
              CREATE INDEX IF NOT EXISTS idx_files_totals ON files(status, item_kind, size_bytes)
                  WHERE item_kind <> 'folder';",

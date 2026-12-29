@@ -26,6 +26,16 @@ const STALE_AGREED_COPY_SQL: &str = "status = 'local' AND item_kind = 'file'
      AND NOT EXISTS (SELECT 1 FROM sync_state AS note, json_each(note.value) AS one
          WHERE note.key = 'only_here_ids' AND one.value = files.file_id)";
 
+/// [`StateDb::list_stale_agreed_copies`]: asked on every tick, so through an index that holds only these rows. The first
+/// five conditions of the rule are the index's own.
+pub(super) fn stale_agreed_copies_sql() -> String {
+    format!(
+        "SELECT file_id, path, current_version, local_base_version, local_hash, size_bytes, modified_at,
+                (pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned'))
+         FROM files INDEXED BY idx_files_stale_copies WHERE {STALE_AGREED_COPY_SQL} ORDER BY rowid LIMIT ?1"
+    )
+}
+
 /// One copy behind its current version, as the rule read it: the caller re-checks the bytes against `local_hash`
 /// and acts only while the row still reads the same (`base`, `local_hash`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,11 +56,7 @@ impl StateDb {
     /// Up to `limit` copies the rule names, oldest row first.
     pub fn list_stale_agreed_copies(&self, limit: usize) -> Result<Vec<StaleCopy>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT file_id, path, current_version, local_base_version, local_hash, size_bytes, modified_at,
-                    (pin_state = 'pinned' OR (pin_state = 'inherit' AND inherited_pin_state = 'pinned'))
-             FROM files WHERE {STALE_AGREED_COPY_SQL} ORDER BY rowid LIMIT ?1"
-        ))?;
+        let mut stmt = conn.prepare(&stale_agreed_copies_sql())?;
         let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
             Ok(StaleCopy {
                 file_id: row.get(0)?,

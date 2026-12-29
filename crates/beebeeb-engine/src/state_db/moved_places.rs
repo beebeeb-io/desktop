@@ -412,6 +412,15 @@ impl StateDb {
     pub fn any_moved_place(&self) -> Result<bool> {
         any_conn(&self.0.lock().expect("state_db mutex poisoned"))
     }
+    /// Whether some item's entry is still to be found: its line was not judged since the row changed, or the entry was at
+    /// neither place. While every line waits for a name or a program, where each entry is, is known.
+    pub fn any_entry_to_find(&self) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let any = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM moved_places WHERE wait IS NULL OR wait = 'missing')")
+            .and_then(|mut any| any.query_row([], |r| r.get(0)));
+        or_empty(&conn, any, true)
+    }
     /// The line of `file_id`, if its entry is not at its row's place.
     pub fn moved_place(&self, file_id: &str) -> Result<Option<MovedPlace>> {
         place_conn(&self.0.lock().expect("state_db mutex poisoned"), file_id)

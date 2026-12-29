@@ -8,12 +8,13 @@ use super::*;
 const NEWEST: &str = "the newest files of the tray";
 
 /// The indexes a question may read from end to end: they hold only the few rows that are asked for.
-const SMALL_INDEXES: [&str; 5] = [
+const SMALL_INDEXES: [&str; 6] = [
     "idx_files_behind",
     "idx_files_marked_stale",
     "idx_files_name_unreadable",
     "idx_files_pinned",
     "idx_files_pinned_with_folder",
+    "idx_files_stale_copies",
 ];
 
 /// `(name, SQL text, why it may read all)`. The text is the one the code runs, by its `const` or `fn`, never a copy.
@@ -23,6 +24,7 @@ fn questions() -> Vec<(&'static str, String, Option<&'static str>)> {
         ("the kept files to fetch, failed ones too", kept::kept_to_fetch_sql(true), None),
         ("the stale ranges", stale_ranges::stale_ranges_sql(), None),
         ("the marked stale ranges", stale_ranges::marked_stale_ranges_sql(), None),
+        ("the copies behind their version", stale_copies::stale_agreed_copies_sql(), None),
         ("files_needing_identity", cf_streaming::FILES_NEEDING_IDENTITY_SQL.into(), None),
         ("the heartbeat's sums", files::FILE_TOTALS_SQL.into(), None),
         ("the mark of files", files_mark::FILES_MARK_SQL.into(), None),
