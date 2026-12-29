@@ -34,9 +34,11 @@
 
 ### Verification
 
-<!-- lead: counts of the one test -->
+- Tests on macOS, on the final code: the sync engine's library 4433 pass / 0 fail (`test result: ok. 4433 passed`), with its other tests 4567 pass / 0 fail, app 4688 pass / 0 fail, the Finder extension's part 146 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4623 pass / 0 fail, app 4438 pass / 0 fail. On Windows: sync engine 4493 pass / 0 fail.
+- By hand on a Mac, with two test accounts: a 3.1 GB upload over the update from 0.9.9, whole on the other side; a share that ended while the app was offline or stopped, with a changed sheet, a new document, new folders and a document open with words not saved; saving, locking and saving again; the cell you were in after a lock; words offered again after another program had saved the file; a start at login; "Immediately" and a locked screen; a file added elsewhere while the app restarted, in Finder; the folder with kept files in Settings, for its own account only. Every step was right.
 
-- Read and compiled on Linux, Windows and macOS, the Finder extension included. What is listed above was not tried by hand when these notes were written.
+- By hand on Windows 11, with test accounts: a 600 MB upload over the update from 0.9.9, whole on the other side; a share that ended while the app was offline or closed, with a changed file, a new folder and a text open with words not saved; a sheet saved, locked at once and saved again; the cell you were in after a lock; words typed before the app stopped, offered again after another program had saved the file; files and folders deleted, moved and put back from the Recycle Bin; changes made while the app was closed, stopped or offline; a computer switched off hard right after a save; what another device adds to a folder you shared; signing out and in. Every step was right, one of them after a repair that is in this version.
+- Read and compiled, not tried by hand: the other points under What's New and Bug Fixes / Hardening.
 - Not measured yet: how much the app reads and how much memory it holds in a very large account.
 - Not verified: Linux on real hardware.
 
