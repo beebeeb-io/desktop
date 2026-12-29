@@ -175,3 +175,87 @@ fn a_state_db_that_is_a_directory_fails_closed() {
     assert!(move_corrupt_state_db_aside(dir.path()).is_err());
     assert!(dir.path().join("state.db").is_dir());
 }
+
+/// Damages the pages that hold the rows of `files`, and no index: the count at a start does not meet them.
+fn damage_the_pages_of_rows(db_path: &Path) {
+    {
+        let db = crate::state_db::StateDb::open(db_path).unwrap();
+        for n in 0..400 {
+            db.upsert_file(&crate::state_db::FileEntry {
+                file_id: format!("file-{n}"),
+                path: format!("docs/{n}.txt"),
+                status: crate::state_db::FileStatus::CloudOnly,
+                size_bytes: 1,
+                modified_at: 0,
+                content_hash: None,
+                remote_updated_at: 0,
+                parent_id: None,
+                item_kind: crate::state_db::ItemKind::File,
+            })
+            .unwrap();
+        }
+        let conn = db.hold_lock_for_test();
+        // No index has this column, so the marker is in the pages of the rows alone.
+        conn.execute("UPDATE files SET content_type = 'marker-' || rowid", [])
+            .unwrap();
+        let busy: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy, 0, "the whole log is in the database");
+    }
+    let mut bytes = std::fs::read(db_path).unwrap();
+    let page_size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+    let mut damaged = 0;
+    for page in bytes.chunks_mut(page_size).skip(1) {
+        if page.windows(7).any(|part| part == b"marker-") {
+            page[..100].fill(0xFF);
+            damaged += 1;
+        }
+    }
+    assert!(damaged > 0, "the rows are in pages of their own");
+    std::fs::write(db_path, bytes).unwrap();
+}
+
+#[test]
+fn a_damaged_page_of_rows_is_found_once_a_run_met_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let note = dir.path().join(DAMAGE_NOTE_FILENAME);
+    damage_the_pages_of_rows(&db);
+    assert_eq!(
+        move_corrupt_state_db_aside(dir.path()).unwrap(),
+        StateDbCheck::Sound,
+        "without the note a start only counts"
+    );
+    std::fs::write(&note, b"").unwrap();
+    let StateDbCheck::MovedAside(aside) = move_corrupt_state_db_aside(dir.path()).unwrap() else {
+        panic!("with the note the damaged page is found");
+    };
+    assert!(!db.exists() && aside.exists());
+    assert!(!note.exists(), "the note is settled");
+    assert!(crate::state_db::StateDb::open(&db).is_ok(), "a fresh database opens");
+}
+
+#[test]
+fn a_sound_database_is_read_whole_once_and_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let note = dir.path().join(DAMAGE_NOTE_FILENAME);
+    crate::state_db::StateDb::open(&db).unwrap();
+    std::fs::write(&note, b"").unwrap();
+    assert_eq!(move_corrupt_state_db_aside(dir.path()).unwrap(), StateDbCheck::Sound);
+    assert!(!note.exists(), "the next start only counts again");
+    assert!(db.exists());
+}
+
+#[test]
+fn only_damage_is_noted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::state_db::StateDb::open(dir.path().join("state.db")).unwrap();
+    let note = dir.path().join(DAMAGE_NOTE_FILENAME);
+    let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+    note_damage(&db, &failure(rusqlite::ffi::SQLITE_BUSY));
+    assert!(!note.exists(), "a busy database is not a damaged one");
+    note_damage(&db, &failure(rusqlite::ffi::SQLITE_CORRUPT));
+    assert!(note.exists());
+}

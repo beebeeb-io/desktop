@@ -1482,6 +1482,7 @@ async fn run(
                         // error to the WebView so the tray reflects it.
                         drop(pull_and_passes);
                         tracing::warn!(error = %e, "sync tick failed");
+                        crate::local_state::note_damage(&db, e.as_ref());
                         // Task 1546 finding 5: a run of these that classify as
                         // auth failures (not network blips) is what flips
                         // `auth_health` and surfaces the persistent banner.
@@ -1756,6 +1757,7 @@ async fn queue_step(
         }
         Err(e) => {
             tracing::warn!(error = %e, "operation queue processing failed");
+            crate::local_state::note_damage(db, e.as_ref());
             // The local queue stalled, but this tick's REMOTE
             // ingestion may still have applied server-side
             // changes — Finder must hear about them anyway.

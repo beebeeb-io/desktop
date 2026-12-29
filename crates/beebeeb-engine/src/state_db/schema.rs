@@ -74,6 +74,9 @@ impl StateDb {
         conn.busy_timeout(lock_wait)?;
         // Task 2278: the journal mode cannot be changed inside a transaction, so it is set first, on its own.
         enable_wal(&conn)?;
+        // The drive's own memory is on the disk before the log is used again after a checkpoint. Only a Mac's sync asks
+        // for this apart (`F_FULLFSYNC`); elsewhere the setting changes nothing.
+        conn.execute_batch("PRAGMA checkpoint_fullfsync = 1;")?;
         // One big write (a first list, a large folder) leaves a log of its own size beside the database for good: once it is
         // in the database, the file goes back to at most this.
         conn.query_row("PRAGMA journal_size_limit = 67108864", [], |_| Ok(()))?;
@@ -97,6 +100,21 @@ impl StateDb {
             };
         }
         Ok(Self(conn_lock::ConnLock::new(conn), std::sync::atomic::AtomicU64::new(0)))
+    }
+    /// Reads every page of the database. A page that cannot be read is an error of the kind "corrupt". Seconds for a large
+    /// account: only when an earlier run met such a page (`local_state::note_damage`).
+    pub(crate) fn read_every_page(&self) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let found: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        // Pages are looked at first and answer with this heading. Any other row is about a rule of a table: no page is
+        // damaged.
+        if found.starts_with("*** in database") {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                None,
+            ));
+        }
+        Ok(())
     }
     /// Tests only: the next opening of `path` is the first of a new run.
     #[cfg(test)]
