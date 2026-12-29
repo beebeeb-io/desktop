@@ -217,6 +217,56 @@ fn a_folder_that_went_is_made_again_only_after_the_journal_was_read() {
     assert!(placeholders::is_cloud_placeholder(&folder) && placeholders::is_cloud_placeholder(&file));
 }
 
+#[test]
+fn a_folder_that_went_is_not_made_by_putting_protected_items_back() {
+    let r = Root::new();
+    track(&r.db, "gone", ItemKind::Folder);
+    track(&r.db, "gone/a.txt", ItemKind::File);
+    let (folder, file) = (r.root.join("gone"), r.root.join("gone\\a.txt"));
+    let mut memo = PlacedMemo::default();
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.created, 2, "{s:?}");
+
+    let journal = crate::watcher::follow_the_journal_for_test(&r.root);
+    std::fs::remove_dir_all(&folder).unwrap();
+    let s = restore_with(&r.db, &r.root, &mut memo);
+    assert_eq!((s.created, s.deferred), (0, 2), "{s:?}");
+    assert!(!folder.exists(), "nothing is made");
+    assert!(!memo.is_whole, "the next pass looks at everything");
+
+    // The journal was read, and named no folder: the tick's pass makes both.
+    journal.taken(journal.begins());
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.created, 2, "{s:?}");
+    assert!(placeholders::is_cloud_placeholder(&folder) && placeholders::is_cloud_placeholder(&file));
+}
+
+#[test]
+fn what_is_in_backups_is_put_back_without_the_journal() {
+    let r = Root::new();
+    track(&r.db, "Backups", ItemKind::Folder);
+    track(&r.db, "Backups/PC", ItemKind::Folder);
+    track(&r.db, "Backups/PC/a.txt", ItemKind::File);
+    let role = Some(beebeeb_types::backup::SystemRole::BackupsRoot);
+    assert!(r.db.set_system_role("Backups", role).unwrap());
+    let (folder, file) = (r.root.join("Backups\\PC"), r.root.join("Backups\\PC\\a.txt"));
+    let mut memo = PlacedMemo::default();
+    let s = populate_placeholders(&r.db, &r.root, &mut memo);
+    assert_eq!(s.created, 3, "{s:?}");
+
+    // Followed, and never read.
+    let _journal = crate::watcher::follow_the_journal_for_test(&r.root);
+    // A file in Backups is read only, and would not let itself be removed.
+    let mut writable = std::fs::metadata(&file).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    std::fs::set_permissions(&file, writable).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let s = restore_with(&r.db, &r.root, &mut memo);
+    assert_eq!((s.created, s.deferred), (2, 0), "{s:?}");
+    assert!(placeholders::is_cloud_placeholder(&folder) && placeholders::is_cloud_placeholder(&file));
+}
+
 /// The row `file_id` at `path` from now on, with no line that says where its entry is.
 fn rename_row(db: &StateDb, file_id: &str, path: &str) {
     let mut row = db.get_file(file_id).unwrap().unwrap();

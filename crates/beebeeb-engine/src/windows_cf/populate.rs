@@ -458,6 +458,9 @@ pub(super) enum Mode {
     /// A pass while the first pull still writes rows ([`EarlyPasses`]): the row waits for a later pass, so a folder
     /// whose own row is not in yet never becomes a plain directory where its placeholder belongs.
     Early,
+    /// What a protected item lost is put back ([`restore_placeholders`]): as `Full`, but what is at or under the Backups folder
+    /// waits for no journal, because a delete there is never the person's to send.
+    Restore,
 }
 
 /// Walk the engine bridge's DB file list and drop a cloud-only placeholder
@@ -959,7 +962,7 @@ impl Pass<'_> {
             // 0.9.4: a folder (or a file with its folder) that is not at its place is made again only after the journal was
             // read, because it may have been deleted a moment ago: by a reading that began after this pass missed it, and
             // not while the scan runs. It stays placed, so the next pass finds it the same way.
-            if entry.is_dir() || self.listing(&parent_dir).is_none() {
+            if (entry.is_dir() || self.listing(&parent_dir).is_none()) && !self.comes_back_at_once(rel) {
                 let missed = self.earlier_missed.get(&entry.file_id).copied();
                 let waits = crate::watcher::wait_for_the_journal(self.sync_root, missed);
                 if crate::watcher::scan_runs() || waits.is_some() {
@@ -1051,7 +1054,7 @@ impl Pass<'_> {
         // 0.9.4: the rows were read as the pass began. One deleted, renamed or moved here since is not made again: its
         // placeholder would read as a delete that was taken back, or as a copy left behind. Before its folder is made, which
         // would come back with it. Asked only for a name the folder does not list.
-        if self.mode == Mode::Full
+        if self.mode != Mode::Early
             && !self
                 .listing(&parent_dir)
                 .as_ref()
@@ -1113,6 +1116,11 @@ impl Pass<'_> {
             crate::unknown_check::EntryIdentity::Names(identity)
                 if crate::engine_bridge::item_id_of(self.db, &identity).is_ok_and(|id| Some(id) == entry.parent_id)
         )
+    }
+
+    /// Whether the row at `rel` is one the pass puts back without waiting for the journal ([`Mode::Restore`]).
+    fn comes_back_at_once(&self, rel: &str) -> bool {
+        self.mode == Mode::Restore && self.backups.below_root(rel).is_some()
     }
 
     /// `entry` has a name Windows does not allow: remembered with its path, so it is left alone until that changes.
@@ -1339,10 +1347,24 @@ impl EarlyPasses {
 /// LD-0113 §6.3: put back every placeholder a protected row lost (the after-the-fact restore), now.
 ///
 /// Never beside another pass or the mover (`placed_memo`): a folder renamed on disk between two of its steps would be
-/// made again under its old name. It looks at every row, so it keeps its own memo.
+/// made again under its old name. It looks at every row with the memo of the tick's passes, so a folder that went a moment
+/// ago waits for the journal here too.
 pub fn restore_placeholders(db: &crate::state_db::StateDb, sync_root: &std::path::Path) -> usize {
-    let _one_at_a_time = super::placed_memo();
-    populate_placeholders(db, sync_root, &mut PlacedMemo::default()).created
+    restore_with(db, sync_root, &mut super::placed_memo()).created
+}
+
+/// [`restore_placeholders`] with a memo of the caller's.
+fn restore_with(db: &StateDb, sync_root: &std::path::Path, memo: &mut PlacedMemo) -> PopulateStats {
+    let placed = populate_placeholders_in(db, sync_root, memo, Mode::Restore);
+    let left = left_by(&placed);
+    if !placed.whole || left > 0 {
+        memo.is_whole = false;
+    }
+    if left > 0 {
+        // The next tick makes what waited, and looks at everything for it.
+        crate::state_db::note_places_freed();
+    }
+    placed
 }
 
 /// Whether the placeholder at `path` names the item of `entry`.
