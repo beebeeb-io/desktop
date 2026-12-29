@@ -71,7 +71,7 @@ fn no_macos_path_queues_content_through_the_entry_points_that_mint_nothing() {
     ];
     // (file, the call, the function it is in, lines between that function's start and the
     // call, why it queues no content on a Mac)
-    let allowed: [(&str, &str, &str, &[&str], &str); 7] = [
+    let allowed: [(&str, &str, &str, &[&str], &str); 8] = [
         (
             "engine_bridge/finder_create.rs",
             "self.queue_finder_create_from(target, None)",
@@ -120,6 +120,13 @@ fn no_macos_path_queues_content_through_the_entry_points_that_mint_nothing() {
             "async fn replan_request_edit_as_new_item(",
             &[],
             "P1-1: a request-row edit is saved as a new O item, never sealed in place",
+        ),
+        (
+            "engine_bridge/share_home.rs",
+            "let FinderWriteOutcome::Queued { file_id: Some(id), .. } = self.queue_finder_create_from(target, None)? else {",
+            "fn group_folder(",
+            &["let target = new_at_the_top(name.clone(), FinderWriteItemKind::Folder);"],
+            "a folder",
         ),
     ];
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -183,7 +190,7 @@ fn no_macos_path_queues_content_through_the_entry_points_that_mint_nothing() {
             && !sources.iter().any(|(rel, _)| rel.contains("windows_cf/")),
         "the module filter sees what a Mac compiles"
     );
-    let mut matched = [0usize; 7];
+    let mut matched = [0usize; 8];
     for (rel, mac) in &sources {
         let lines: Vec<&str> = mac.lines().map(str::trim).collect();
         for (i, line) in lines.iter().enumerate() {

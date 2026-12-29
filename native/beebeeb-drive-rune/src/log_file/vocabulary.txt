@@ -367,7 +367,6 @@ download
 downloaded
 downloading
 draft
-drafts
 drained
 drift
 driver
@@ -638,7 +637,6 @@ last
 last_pass_at
 last_refusal
 later
-launch
 launchagent
 layout
 ld-0105
@@ -856,7 +854,6 @@ oplock
 ops
 opus
 or
-ordinary
 original
 original_removed
 orphaned
