@@ -2114,6 +2114,10 @@ impl<C: CredentialStores> FilesSource for EngineFilesSource<C> {
         self.versions.state(item)
     }
 
+    fn versions_fixed(&self, item: &DriveItem) -> bool {
+        self.versions.fixed(item)
+    }
+
     fn restore_version(&mut self, item: &DriveItem, version: &str) -> Result<(), ActionError> {
         self.versions.restore(item, version)
     }

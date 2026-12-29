@@ -303,6 +303,74 @@ fn version_history_of_a_backed_up_file_has_no_restore_and_says_why() {
     );
 }
 
+/// The same dialog opened from elsewhere, with My Files shown: the folder shown knows nothing of the file, the source
+/// says with its versions that none can be restored.
+#[test]
+fn version_history_from_elsewhere_has_no_restore_for_a_file_of_a_backup() {
+    let row = super::protected_fixture::rows(LAPTOP_ID).unwrap().remove(3);
+    let file = DriveItem {
+        id: "from-elsewhere".into(),
+        parent_id: None,
+        name: "a.jpg".into(),
+        is_folder: false,
+        child_count: None,
+        is_protected: false,
+        ..row
+    };
+    let earlier = Version {
+        id: "v-1".into(),
+        when: "When v-1".into(),
+        size: "1 KB".into(),
+        current: false,
+        changed_on: None,
+    };
+    // `More::restore` puts the current version in front of the one it is asked for: two versions.
+    let opened = |fixed: bool| {
+        let mut fixture = FilesFixture::default();
+        fixture.lenient = true;
+        assert!(
+            fixture.more.restore(&file, vec![earlier.clone()], "v-1"),
+            "two versions: the current one and v-1"
+        );
+        if fixed {
+            fixture.fixed = vec![file.id.clone()];
+        }
+        let (mut rt, calls) = app_on(fixture);
+        assert_eq!(rt.state.listing.folder.id, None, "My Files is shown");
+        assert!(!rt.state.protects(std::slice::from_ref(&file)), "the folder shown does not know");
+        rt.update(|s, _| assert!(s.begin_versions_for(file.clone())));
+        settle(&mut rt);
+        assert_eq!(text(&rt, "item-0-1-title"), "When v-1", "the versions are listed");
+        (rt, calls)
+    };
+    let restores = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .filter(|e| e.label.as_deref() == Some("Restore"))
+            .count()
+    };
+
+    let (mut rt, calls) = opened(true);
+    assert_eq!(restores(&rt), 0, "no version has Restore");
+    assert_eq!(
+        text(&rt, "dlg-text-1"),
+        "This file is in a backup, so an earlier version can't be restored here."
+    );
+    rt.update(|s, tx| s.restore_version("v-1", tx));
+    assert_eq!(
+        rt.state.actions.toast,
+        Some(Toast::Failed(Action::RestoreVersion, ActionError::Protected))
+    );
+    assert!(
+        !asked(&calls).iter().any(|call| matches!(call, Call::RestoreVersion(..))),
+        "the source is not asked"
+    );
+
+    let (rt, _) = opened(false);
+    assert_eq!(restores(&rt), 1, "the version that is not the current one");
+    assert!(find(&rt, "dlg-text-1").is_none());
+}
+
 #[test]
 fn the_crumb_goes_back_up_to_backups() {
     let (mut rt, _) = in_mail_backup(false);

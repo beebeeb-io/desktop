@@ -1,5 +1,5 @@
 //! The Files window's Version history on the real engine: [`VersionCalls`], the part of `EngineFilesSource` behind
-//! `ask_versions`, `versions_state`, `versions` and `restore_version`.
+//! `ask_versions`, `versions_state`, `versions`, `versions_fixed` and `restore_version`.
 //!
 //! - A file's versions are read from Beebeeb ([`Engine::file_versions_for`]) when the Versions or the Details dialog
 //!   of it opens, on a worker, and held for [`FRESH_FOR`]; a read that failed is not held as fresh, so the next
@@ -44,13 +44,21 @@ const FRESH_FOR: Duration = Duration::from_secs(30);
 /// How many files' lists are held at once (the oldest asked is dropped).
 const HELD: usize = 8;
 
+/// A file's versions as one read of them answered.
+#[derive(Clone, Debug, PartialEq)]
+struct Listed {
+    versions: Vec<Version>,
+    /// The file is in a backup: none of them can be restored.
+    protected: bool,
+}
+
 /// What is held of one file.
 #[derive(Clone, Debug)]
 enum Slot {
     /// Asked, not answered.
     Loading,
     /// Read at that time.
-    Known(Vec<Version>, Instant),
+    Known(Listed, Instant),
     /// Tried, did not work.
     Failed(ActionError),
 }
@@ -61,7 +69,7 @@ struct Answer {
     pressed: Stamp,
     id: String,
     restore: Option<(Result<(), VersionsRefused>, Option<String>)>,
-    list: Result<Vec<Version>, ActionError>,
+    list: Result<Listed, ActionError>,
 }
 
 /// See the module's doc.
@@ -155,9 +163,18 @@ impl<C: CredentialStores> VersionCalls<C> {
             return Vec::new();
         }
         match self.slot(&item.id) {
-            Some(Slot::Known(list, _)) => list.clone(),
+            Some(Slot::Known(listed, _)) => listed.versions.clone(),
             _ => Vec::new(),
         }
+    }
+
+    /// The file is in a backup, as the list that is held says: no version of it can be restored. `false` while nothing
+    /// is known; the engine refuses one all the same.
+    pub fn fixed(&self, item: &DriveItem) -> bool {
+        if !self.engine.has_session() || self.seen.as_ref() != Some(&stamp(&self.engine)) {
+            return false;
+        }
+        matches!(self.slot(&item.id), Some(Slot::Known(listed, _)) if listed.protected)
     }
 
     pub fn state(&self, item: &DriveItem) -> Read {
@@ -173,7 +190,8 @@ impl<C: CredentialStores> VersionCalls<C> {
     }
 
     /// Make this version the current one. `Ok`: sent; the list shows it once it is read again. Refused, with nothing
-    /// sent: no session, a restore of this file on its way, or a version that is not a non-current one of the list.
+    /// sent: no session, a restore of this file on its way, a file of a backup, or a version that is not a
+    /// non-current one of the list.
     pub fn restore(&mut self, item: &DriveItem, version: &str) -> Result<(), ActionError> {
         let pressed = stamp(&self.engine);
         self.look(&pressed);
@@ -183,9 +201,13 @@ impl<C: CredentialStores> VersionCalls<C> {
         if self.restoring.contains_key(&item.id) {
             return Err(ActionError::InFlight);
         }
-        let Some(Slot::Known(list, _)) = self.slot(&item.id) else {
+        let Some(Slot::Known(listed, _)) = self.slot(&item.id) else {
             return Err(ActionError::Unavailable);
         };
+        if listed.protected {
+            return Err(ActionError::Protected);
+        }
+        let list = &listed.versions;
         if !list.iter().any(|held| held.id == version && !held.current) {
             return Err(ActionError::Unavailable);
         }
@@ -261,16 +283,20 @@ impl<C: CredentialStores> VersionCalls<C> {
                 continue;
             }
             let made_now = match &answer.list {
-                Ok(list) => list.iter().find(|held| held.current).map(|held| held.id.clone()),
+                Ok(listed) => listed
+                    .versions
+                    .iter()
+                    .find(|held| held.current)
+                    .map(|held| held.id.clone()),
                 Err(_) => None,
             };
             let slot = match answer.list {
-                Ok(list) => Slot::Known(list, Instant::now()),
+                Ok(listed) => Slot::Known(listed, Instant::now()),
                 // A failed read never keeps the older list as fresh.
                 Err(why) => Slot::Failed(why),
             };
             self.moved |= match (self.slot(&answer.id), &slot) {
-                (Some(Slot::Known(held, _)), Slot::Known(list, _)) => held != list,
+                (Some(Slot::Known(held, _)), Slot::Known(listed, _)) => held != listed,
                 (Some(Slot::Failed(held)), Slot::Failed(why)) => held != why,
                 _ => true,
             };
@@ -314,9 +340,12 @@ fn read<C: CredentialStores>(
     engine: &Engine<C>,
     session: SessionGeneration,
     id: &str,
-) -> Result<Vec<Version>, ActionError> {
+) -> Result<Listed, ActionError> {
     match engine.file_versions_for(session, id) {
-        Ok(listed) => Ok(listed.versions.iter().map(shown).collect()),
+        Ok(listed) => Ok(Listed {
+            versions: listed.versions.iter().map(shown).collect(),
+            protected: listed.protected,
+        }),
         Err(VersionsRefused::NotSignedIn | VersionsRefused::NoLocalState) => Err(ActionError::Unavailable),
         Err(VersionsRefused::Call(AccountCallError::Offline)) => Err(ActionError::Offline),
         Err(_) => Err(ActionError::Failed),

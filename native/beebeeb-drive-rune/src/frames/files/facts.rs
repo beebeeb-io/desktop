@@ -78,7 +78,7 @@ impl State {
         if self.needs_session(tx) {
             return;
         }
-        if self.protects(std::slice::from_ref(&*item)) {
+        if fixed(self, &item) {
             self.failed(Action::RestoreVersion, ActionError::Protected, tx);
             return;
         }
@@ -240,9 +240,15 @@ fn version_row(index: usize, button: usize, item: &DriveItem, v: &Version, fixed
     }
 }
 
+/// Is this file in a backup, so that no version of it can be restored? The folder shown says it for its own files,
+/// the list of versions for a file opened from anywhere else.
+fn fixed(s: &State, item: &DriveItem) -> bool {
+    s.protects(std::slice::from_ref(item)) || s.actions.source.versions_fixed(item)
+}
+
 pub fn versions(s: &State, item: &DriveItem, t: &Theme) -> El {
     let all = s.actions.source.versions(item);
-    let fixed = s.protects(std::slice::from_ref(item));
+    let fixed = fixed(s, item);
     let sub = if all.is_empty() {
         item.name.clone()
     } else {

@@ -42,6 +42,8 @@ const NOTES: &str = "c0000000-0000-4000-8000-000000000801";
 const NOTES_NAME: &str = "versions-of-the-first-account.txt";
 const OTHERS: &str = "c0000000-0000-4000-8000-000000000802";
 const OTHERS_NAME: &str = "versions-of-the-second-account.txt";
+const BACKUPS: &str = "c0000000-0000-4000-8000-000000000803";
+const PHOTO: &str = "c0000000-0000-4000-8000-000000000804";
 
 /// The first account's versions, as the server wrote them (oldest first, the current one last).
 const VERSIONS: [(&str, &str, u64); 3] = [
@@ -74,6 +76,14 @@ fn is_list(request: &Request) -> bool {
 }
 
 fn put(db: &StateDb, id: &str, name: &str) {
+    put_kind(db, id, name, ItemKind::File);
+}
+
+fn put_folder(db: &StateDb, id: &str, name: &str) {
+    put_kind(db, id, name, ItemKind::Folder);
+}
+
+fn put_kind(db: &StateDb, id: &str, name: &str, kind: ItemKind) {
     let entry = FileEntry {
         file_id: id.to_string(),
         path: format!("/{name}"),
@@ -83,7 +93,7 @@ fn put(db: &StateDb, id: &str, name: &str) {
         content_hash: None,
         remote_updated_at: 1_794_000_000,
         parent_id: None,
-        item_kind: ItemKind::File,
+        item_kind: kind,
     };
     db.upsert_file_with_contract(&entry, |contract| contract.item_kind = entry.item_kind.clone())
         .unwrap();
@@ -309,6 +319,41 @@ fn an_answer_about_versions_arrives_once() {
     ended.recv_timeout(WAIT).expect("the call ended");
     source.changes();
     assert!(source.arrived(), "another version is the current one");
+}
+
+/// A file in the Backups folder, asked for with no folder shown: its versions are listed, the list says that none can
+/// be restored, and a restore that is asked all the same sends nothing.
+#[test]
+fn a_file_of_a_backup_is_listed_and_not_restored() {
+    let world = world("backup");
+    world.first.add_item(PHOTO, None, "a.jpg", false, 12);
+    world.first.add_version(PHOTO, "ver-p1", "2026-09-01T10:00:00Z", 11);
+    world.first.add_version(PHOTO, "ver-p2", "2026-09-02T10:00:00Z", 12);
+    let db = StateDb::open(&world._dir.path().join("state.db")).unwrap();
+    put_folder(&db, BACKUPS, "Backups");
+    put(&db, PHOTO, "Backups/OtherPC/Pictures/a.jpg");
+    assert!(db.mark_backups_root_for_test(BACKUPS).unwrap());
+    drop(db);
+    sign_in(&world.engine, &world.first, TEST_PHRASE);
+    let mut source = EngineFilesSource::new(world.engine.clone());
+    let photo = row(PHOTO, "a.jpg");
+
+    assert!(!source.versions_fixed(&photo), "nothing is known yet");
+    read_now(&mut source, &photo);
+    assert_eq!(
+        listed(&source, &photo),
+        [("ver-p2".to_string(), true), ("ver-p1".to_string(), false)]
+    );
+    assert!(source.versions_fixed(&photo));
+    assert_eq!(source.restore_version(&photo, "ver-p1"), Err(ActionError::Protected));
+    assert!(
+        !requests(&world).iter().any(|route| route.ends_with("/restore")),
+        "nothing was sent"
+    );
+
+    read_now(&mut source, &notes());
+    assert_eq!(listed(&source, &notes()).len(), 3);
+    assert!(!source.versions_fixed(&notes()), "a file outside the Backups folder");
 }
 
 #[test]
