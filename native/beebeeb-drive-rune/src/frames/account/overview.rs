@@ -22,6 +22,7 @@ use crate::ui::settings_grid::{
 use crate::State;
 use rune::{el, row as hrow, El};
 
+use super::kept_keys;
 use super::sign_out::{self, SigningOut};
 use super::source::{AccountSource, Deletion, PaneState, Plan, ProductKind, ProductState};
 use super::{plan, Dialog, Pane};
@@ -260,6 +261,9 @@ fn leaving(source: &dyn AccountSource, products: &[(ProductKind, ProductState)],
         label: label.into(),
         asks: true,
     };
+    if let Some(kept) = kept_keys::row_el(source, t) {
+        rows.push(kept);
+    }
     if facts.can_sign_out {
         rows.push(
             row(
@@ -360,7 +364,8 @@ pub fn failed(
 ) -> (El, Option<El>) {
     (
         state(source, PaneState::Failed, t),
-        sign_out_question(source, &source.products(), dialog, signing, unsaved_name, t),
+        sign_out_question(source, &source.products(), dialog, signing, unsaved_name, t)
+            .or_else(|| kept_keys::over(dialog, t)),
     )
 }
 
@@ -379,7 +384,8 @@ pub fn page(
         return (state(source, forced, t), None);
     }
     let products = source.products();
-    let over = sign_out_question(source, &products, dialog, signing, unsaved_name, t);
+    let over = sign_out_question(source, &products, dialog, signing, unsaved_name, t)
+        .or_else(|| kept_keys::over(dialog, t));
     let mut body = Vec::new();
     if source.offline() || render.offline {
         body.push(notice(

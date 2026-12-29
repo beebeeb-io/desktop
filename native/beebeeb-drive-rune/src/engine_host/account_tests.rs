@@ -28,6 +28,8 @@ mod app_lock;
 mod bound;
 #[path = "account_tests_engine.rs"]
 mod engine;
+#[path = "account_kept_keys_tests.rs"]
+mod kept_keys;
 #[path = "account_tests_security.rs"]
 mod security;
 #[path = "account_tests_sign_out.rs"]

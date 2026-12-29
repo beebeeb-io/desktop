@@ -806,6 +806,19 @@ pub trait AccountSource {
     fn sign_out_result(&mut self) -> Option<SignOutAnswer> {
         None
     }
+    /// Engine: how many accounts other than the one signed in still have a key kept on this computer
+    /// (`Engine::other_accounts_with_a_key`). `None`: not known, or nothing counted. A source that does not know
+    /// answers `None`, and no row is drawn.
+    fn kept_keys(&self) -> Option<usize> {
+        None
+    }
+    /// The last removal of those keys left one behind: the row's place says so.
+    fn kept_keys_failed(&self) -> bool {
+        false
+    }
+    /// Engine: takes the kept keys of the other accounts away for the session on screen
+    /// (`Engine::forget_other_accounts_keys`), on a worker. The number is read again after it.
+    fn remove_kept_keys(&mut self) {}
 
     /// Engine: `core::opaque` step-up (`POST /api/v1/auth/step-up/start` + `/finish`, both
     /// carrying OPAQUE messages only). The one call that takes a password.
