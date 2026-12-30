@@ -5,7 +5,7 @@
 //! row is marked stamped, its staged copy removed, the row forgotten). Review: it cannot be finalized safely; it is
 //! counted in the tray, logged once, and tried again once per engine start. Pending: a transient error (the file is
 //! open elsewhere); the next tick tries again. 0.8.19 had only "done" and an error on every tick.
-use crate::state_db::{StateDb, UploadFinalization};
+use crate::state_db::{SentWhileOpen, StateDb, UploadFinalization};
 use crate::upload_finalization_plan::{ReviewReason, Step, first_step, judge};
 use std::{path::Path, sync::Mutex};
 
@@ -56,6 +56,7 @@ enum Outcome {
 
 pub fn retry(db: &StateDb, root: &Path) {
     let _guard = FINALIZING.lock().unwrap_or_else(|e| e.into_inner());
+    settle_sent_while_open(db, root);
     let rows = match db.upload_finalizations() {
         Ok(rows) => rows,
         Err(error) => {
@@ -120,6 +121,7 @@ fn finish(db: &StateDb, root: &Path, row: &UploadFinalization) -> anyhow::Result
         // 0.9.4: renamed elsewhere while it was an ordinary file: it can be moved now that it says which item it is.
         db.try_moved_place_now(&row.server_file_id)?;
     }
+    forget_sent_while_open(db, &row.server_file_id);
     crate::staged_payload::remove(db, Path::new(&row.payload_path))?;
     db.forget_upload_finalization(&row.op_id)?;
     tracing::info!(file_id = %row.server_file_id, "upload identity finalization completed");
@@ -192,7 +194,14 @@ fn stamp(db: &StateDb, root: &Path, row: &UploadFinalization) -> anyhow::Result<
     };
     Ok(match applied {
         Ok(outcome) => outcome,
-        Err(error) => after_error(&error, &row.server_file_id),
+        Err(error) => {
+            // The landing cannot mark the file because a program has it open: one line for the start after a stop,
+            // with the size and time the file had when it was staged.
+            if placeholders::is_transient(&error) {
+                note_sent_while_open(db, &row.server_file_id, Path::new(&row.payload_path));
+            }
+            after_error(&error, &row.server_file_id)
+        }
     })
 }
 
@@ -242,6 +251,99 @@ fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// One line in `sent_while_open` for `file_id`: the version the account has, and the size and modified time the staged
+/// copy had when the file was saved (the file system's own steps).
+pub(super) fn note_sent_while_open(db: &StateDb, file_id: &str, staged: &Path) {
+    let Some((modified_ticks, size_bytes)) = super::poison::content_key(staged) else {
+        return;
+    };
+    let version = match db.get_file_contract_state(file_id) {
+        Ok(Some(contract)) => contract.current_version,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::debug!(
+                reason = crate::engine_bridge::error_category(&error),
+                "the file sent while open could not be noted"
+            );
+            return;
+        }
+    };
+    if let Err(error) = db.record_sent_while_open(&SentWhileOpen {
+        file_id: file_id.to_string(),
+        version,
+        size_bytes,
+        modified_ticks,
+        sent_at: now_secs(),
+    }) {
+        tracing::debug!(
+            reason = crate::engine_bridge::error_category(&error),
+            "the file sent while open could not be noted"
+        );
+    }
+}
+
+/// The file was marked in sync, or a newer save took its place: the line goes.
+pub(super) fn forget_sent_while_open(db: &StateDb, file_id: &str) {
+    if let Err(error) = db.forget_sent_while_open(file_id) {
+        tracing::debug!(
+            reason = crate::engine_bridge::error_category(&error),
+            "the file sent while open could not be forgotten"
+        );
+    }
+}
+
+/// The lines of files sent while a program had them open: one goes when a newer save of it was staged or the account's
+/// version moved on (the mark succeeds later, or the file is saved again before the start after a stop).
+pub(super) fn settle_sent_while_open(db: &StateDb, root: &Path) {
+    let lines = match db.sent_while_open() {
+        Ok(lines) => lines,
+        Err(error) => {
+            tracing::warn!(
+                reason = crate::engine_bridge::error_category(&error),
+                "the files sent while open could not be listed"
+            );
+            return;
+        }
+    };
+    for line in lines {
+        let latest = match db.get_file_contract_state(&line.file_id) {
+            Ok(Some(contract)) => {
+                contract.current_version == line.version && contract.local_base_version == line.version
+            }
+            Ok(None) => false,
+            Err(error) => {
+                tracing::debug!(
+                    reason = crate::engine_bridge::error_category(&error),
+                    "the files sent while open could not be listed"
+                );
+                continue;
+            }
+        };
+        if !latest {
+            forget_sent_while_open(db, &line.file_id);
+            continue;
+        }
+        match db.sync_folder_upload_queued(&line.file_id) {
+            Ok(true) => {
+                forget_sent_while_open(db, &line.file_id);
+                continue;
+            }
+            Ok(false) => {}
+            Err(error) => tracing::debug!(
+                reason = crate::engine_bridge::error_category(&error),
+                "the files sent while open could not be listed"
+            ),
+        }
+        // The mark succeeded later: the file is in sync again.
+        if let Ok(Some(row)) = db.get_file(&line.file_id)
+            && let Some(place) = crate::engine_bridge::entry_place(db, root, &line.file_id, &row.path)
+            && placeholders::placeholder_in_sync(&place) == Some(true)
+        {
+            forget_sent_while_open(db, &line.file_id);
+        }
+    }
 }
 
 #[cfg(test)]

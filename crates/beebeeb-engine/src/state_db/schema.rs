@@ -558,6 +558,16 @@ impl StateDb {
                 source_path TEXT,
                 completed INTEGER NOT NULL DEFAULT 0
             );
+            -- 0.9.11: files whose own upload landed while a program had them open, so they were not marked in sync then
+            -- (`windows_cf::after_a_stop`): the version the account has, the size and modified time the file had when it
+            -- was staged (the file system's own steps), and when it was sent (seconds).
+            CREATE TABLE IF NOT EXISTS sent_while_open (
+                file_id TEXT PRIMARY KEY,
+                version INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                modified_ticks INTEGER NOT NULL,
+                sent_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS upload_resume (
                 op_id TEXT PRIMARY KEY,
                 payload_path TEXT NOT NULL,

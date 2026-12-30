@@ -34,6 +34,18 @@ pub struct CameLast {
     pub newest: i64,
 }
 
+/// A file whose own upload landed while a program had it open, so it could not be marked in sync then: the version the
+/// account has, the size and modified time the file had when it was staged (the file system's own steps), and when it
+/// was sent (seconds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentWhileOpen {
+    pub file_id: String,
+    pub version: i64,
+    pub size_bytes: i64,
+    pub modified_ticks: i64,
+    pub sent_at: i64,
+}
+
 impl StateDb {
     /// Every row the repair looks at (see [`ZeroTailCandidate`]), in path order.
     pub fn zero_tail_candidates(&self) -> Result<Vec<ZeroTailCandidate>> {
@@ -169,6 +181,66 @@ impl StateDb {
             params![CAME_LAST_LOOKED_AT_KEY, newest.to_string()],
         )?;
         Ok(())
+    }
+
+    /// One line for `file_id` in `sent_while_open` (a newer send of the same file replaces it): the version the account
+    /// has, the size and modified time the file had when it was staged, and when it was sent.
+    pub fn record_sent_while_open(&self, line: &SentWhileOpen) -> Result<()> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.execute(
+            "INSERT INTO sent_while_open (file_id, version, size_bytes, modified_ticks, sent_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(file_id) DO UPDATE SET
+                 version = excluded.version,
+                 size_bytes = excluded.size_bytes,
+                 modified_ticks = excluded.modified_ticks,
+                 sent_at = excluded.sent_at",
+            params![
+                line.file_id.as_str(),
+                line.version,
+                line.size_bytes,
+                line.modified_ticks,
+                line.sent_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The line for `file_id` goes (the file was marked in sync, a newer save took its place, or it was looked at).
+    /// `true` when there was a line.
+    pub fn forget_sent_while_open(&self, file_id: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Ok(conn.execute(
+            "DELETE FROM sent_while_open WHERE file_id = ?1",
+            params![file_id],
+        )? == 1)
+    }
+
+    /// The lines sent before `cutoff` (seconds) go: at a start after a stop, lines older than a day. How many went.
+    pub fn forget_sent_while_open_before(&self, cutoff: i64) -> Result<usize> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        Ok(conn.execute(
+            "DELETE FROM sent_while_open WHERE sent_at < ?1",
+            params![cutoff],
+        )?)
+    }
+
+    /// Every line of `sent_while_open`, in file id order.
+    pub fn sent_while_open(&self) -> Result<Vec<SentWhileOpen>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT file_id, version, size_bytes, modified_ticks, sent_at FROM sent_while_open ORDER BY file_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SentWhileOpen {
+                file_id: row.get(0)?,
+                version: row.get(1)?,
+                size_bytes: row.get(2)?,
+                modified_ticks: row.get(3)?,
+                sent_at: row.get(4)?,
+            })
+        })?;
+        rows.collect()
     }
 }
 
@@ -330,5 +402,40 @@ mod tests {
             db.staged_last(120).unwrap(),
             [expected("first"), expected("landed"), expected("second")]
         );
+    }
+
+    #[test]
+    fn a_line_of_a_file_sent_while_open_stays_until_forgotten_or_a_day_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        let line = |file_id: &str, version: i64, sent_at: i64| SentWhileOpen {
+            file_id: file_id.into(),
+            version,
+            size_bytes: 5000,
+            modified_ticks: 1_700_000_000_000_000_000,
+            sent_at,
+        };
+        db.record_sent_while_open(&line("a", 1, 1000)).unwrap();
+        db.record_sent_while_open(&line("b", 1, 100)).unwrap();
+        assert_eq!(
+            db.sent_while_open().unwrap(),
+            [line("a", 1, 1000), line("b", 1, 100)]
+        );
+        // A newer send of the same file replaces its line.
+        db.record_sent_while_open(&line("a", 2, 1100)).unwrap();
+        let lines = db.sent_while_open().unwrap();
+        assert_eq!(lines.len(), 2);
+        let a = lines.iter().find(|l| l.file_id == "a").unwrap();
+        assert_eq!((a.version, a.sent_at), (2, 1100));
+        // The line goes when the file is marked in sync, a newer save takes its place, or it is looked at.
+        assert!(db.forget_sent_while_open("a").unwrap());
+        assert!(!db.forget_sent_while_open("a").unwrap());
+        assert_eq!(db.sent_while_open().unwrap(), [line("b", 1, 100)]);
+        // Lines older than a day go at the start; a line at the boundary stays.
+        db.record_sent_while_open(&line("boundary", 1, 86_400)).unwrap();
+        assert_eq!(db.forget_sent_while_open_before(86_400).unwrap(), 1);
+        assert_eq!(db.sent_while_open().unwrap(), [line("boundary", 1, 86_400)]);
+        assert!(db.forget_sent_while_open("boundary").unwrap());
+        assert!(db.sent_while_open().unwrap().is_empty());
     }
 }

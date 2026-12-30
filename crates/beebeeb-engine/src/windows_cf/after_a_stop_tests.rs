@@ -138,3 +138,272 @@ fn a_file_in_use_is_left_for_later() {
     assert_eq!(pair.bytes(), broken);
     assert_eq!(pair.give(&sha(&good)), End::Written);
 }
+
+/// On a scratch QA sync root connected with no callbacks (the pattern of `repair_zero_tail_tests`): what the start
+/// after a stop does with the lines of files sent while a program had them open. Every name is invented.
+mod sent_while_open_on_a_sync_root {
+    use super::*;
+    use crate::state_db::{
+        FileContractState, FileEntry, FileStatus, ItemKind, Namespace, PinState, SentWhileOpen,
+    };
+    use crate::windows_cf::{placeholders, upload_finalization};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::CloudFilters::*;
+
+    /// 4096 + 904: a partial last page.
+    const SIZE: usize = 5000;
+
+    fn server_bytes(seed: u8) -> Vec<u8> {
+        (0..SIZE)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) | 1)
+            .collect()
+    }
+
+    /// `bytes` with the last partial page stored as zeros: what a stop leaves on the disk.
+    fn cut_short(bytes: &[u8]) -> Vec<u8> {
+        let mut cut = bytes.to_vec();
+        cut[SIZE - SIZE % 4096..].fill(0);
+        cut
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    struct Root {
+        key: CF_CONNECTION_KEY,
+        db: StateDb,
+        root: PathBuf,
+        _temp: tempfile::TempDir,
+    }
+
+    impl Root {
+        fn connected() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            let db = StateDb::open(temp.path().join("state.db")).unwrap();
+            crate::windows_cf::register_test_sync_root(&root).unwrap();
+            let table = [CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_NONE,
+                Callback: None,
+            }];
+            let root_wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            // SAFETY: the path and the table outlive the call; no callback is registered.
+            let key =
+                unsafe { CfConnectSyncRoot(PCWSTR(root_wide.as_ptr()), table.as_ptr(), None, CF_CONNECT_FLAG_NONE) }
+                    .expect("connect the scratch root");
+            Self {
+                key,
+                db,
+                root,
+                _temp: temp,
+            }
+        }
+
+        /// A file of the account with agreed content `agreed` at version `version`. `in_sync`: its placeholder is marked
+        /// in sync (as at a landing that could mark it); otherwise it is the placeholder a landing left unmarked.
+        fn add_file(&self, id: &str, on_disk: &[u8], agreed: &[u8], version: i64, in_sync: bool) -> PathBuf {
+            self.db
+                .upsert_file(&FileEntry {
+                    file_id: id.into(),
+                    path: id.into(),
+                    status: FileStatus::Local,
+                    size_bytes: agreed.len() as i64,
+                    modified_at: 0,
+                    content_hash: None,
+                    remote_updated_at: 1,
+                    parent_id: None,
+                    item_kind: ItemKind::File,
+                })
+                .unwrap();
+            self.db
+                .set_file_contract_state(&FileContractState {
+                    file_id: id.into(),
+                    namespace: Namespace::MyFiles,
+                    parent_id: None,
+                    shared_root_id: None,
+                    share_id: None,
+                    owner_email: None,
+                    permission_bits: 1,
+                    item_kind: ItemKind::File,
+                    content_type: None,
+                    current_version: version,
+                    current_object_version_id: None,
+                    local_base_version: version,
+                    local_hash: Some(sha(agreed)),
+                    cache_path: Some(String::new()),
+                    cache_bytes: agreed.len() as i64,
+                    pin_state: PinState::Unpinned,
+                    inherited_pin_state: PinState::Unpinned,
+                    last_sync_at: 1,
+                })
+                .unwrap();
+            let path = self.root.join(id);
+            std::fs::write(&path, on_disk).unwrap();
+            if in_sync {
+                placeholders::convert_to_unsynced_placeholder(&path, "temporary-local-id").unwrap();
+                placeholders::convert_to_in_sync_placeholder(&path, id).unwrap();
+            } else {
+                placeholders::convert_to_unsynced_placeholder(&path, id).unwrap();
+            }
+            path
+        }
+
+        fn status(&self, id: &str) -> FileStatus {
+            self.db.get_file(id).unwrap().unwrap().status
+        }
+
+        /// One line for `file_id` at the size and time the file has now.
+        fn note(&self, id: &str, version: i64, place: &Path) {
+            let (modified_ticks, size_bytes) = poison::content_key(place).expect("the file's key");
+            self.db
+                .record_sent_while_open(&SentWhileOpen {
+                    file_id: id.into(),
+                    version,
+                    size_bytes,
+                    modified_ticks,
+                    sent_at: now_secs(),
+                })
+                .unwrap();
+        }
+
+        fn lines(&self) -> Vec<SentWhileOpen> {
+            self.db.sent_while_open().unwrap()
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            // SAFETY: `key` came from `CfConnectSyncRoot` for this root.
+            unsafe {
+                let _ = CfDisconnectSyncRoot(self.key);
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_is_made_at_the_landing_and_goes_at_the_mark_and_at_a_newer_save() {
+        let root = Root::connected();
+        let good = server_bytes(2);
+        let path = root.add_file("open.doc", &good, &good, 1, false);
+        // The landing could not mark the file because a program has it open: one line, with the size and time the
+        // staged copy had and the version the account has.
+        let (modified_ticks, size_bytes) = poison::content_key(&path).unwrap();
+        upload_finalization::note_sent_while_open(&root.db, "open.doc", &path);
+        let lines = root.lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            (
+                lines[0].file_id.as_str(),
+                lines[0].version,
+                lines[0].size_bytes,
+                lines[0].modified_ticks
+            ),
+            ("open.doc", 1, size_bytes, modified_ticks)
+        );
+        assert!(lines[0].sent_at > 0);
+
+        // The mark succeeds later: the next pass takes the line.
+        assert!(placeholders::stamp_if_agreed(&root.db, "open.doc", &path).unwrap());
+        upload_finalization::settle_sent_while_open(&root.db, &root.root);
+        assert!(root.lines().is_empty(), "the mark took the line");
+
+        // A newer save is staged (the account's version moved on, or an upload of the file is queued): the line goes.
+        let path = root.add_file("saved-again.doc", &good, &good, 1, false);
+        upload_finalization::note_sent_while_open(&root.db, "saved-again.doc", &path);
+        assert_eq!(root.lines().len(), 1);
+        let mut contract = root.db.get_file_contract_state("saved-again.doc").unwrap().unwrap();
+        contract.current_version = 2;
+        contract.local_base_version = 2;
+        root.db.set_file_contract_state(&contract).unwrap();
+        upload_finalization::settle_sent_while_open(&root.db, &root.root);
+        assert!(root.lines().is_empty(), "a newer save took the line");
+    }
+
+    #[test]
+    fn a_file_with_another_time_is_left_alone() {
+        let root = Root::connected();
+        let good = server_bytes(3);
+        let path = root.add_file("newer.doc", &cut_short(&good), &good, 1, false);
+        let (modified_ticks, size_bytes) = poison::content_key(&path).unwrap();
+        root.db
+            .record_sent_while_open(&SentWhileOpen {
+                file_id: "newer.doc".into(),
+                version: 1,
+                size_bytes,
+                modified_ticks: modified_ticks - 10_000_000,
+                sent_at: now_secs(),
+            })
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        at_start(&root.db, &root.root);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the file is not touched");
+        assert_eq!(root.status("newer.doc"), FileStatus::Local);
+        assert!(root.lines().is_empty(), "the line goes");
+    }
+
+    #[test]
+    fn a_file_with_zeros_at_its_end_is_emptied() {
+        let root = Root::connected();
+        let good = server_bytes(4);
+        let path = root.add_file("zeroed.doc", &cut_short(&good), &good, 1, false);
+        root.note("zeroed.doc", 1, &path);
+        at_start(&root.db, &root.root);
+        assert_eq!(
+            root.status("zeroed.doc"),
+            FileStatus::CloudOnly,
+            "emptied, so the next read fetches it whole"
+        );
+        assert!(root.lines().is_empty(), "the line goes");
+    }
+
+    #[test]
+    fn a_file_that_is_the_agreed_content_ends_in_sync_and_stays() {
+        let root = Root::connected();
+        // The agreed content itself ends in zeros: it is not a cut-short file.
+        let good = cut_short(&server_bytes(5));
+        let path = root.add_file("agreed.doc", &good, &good, 1, false);
+        root.note("agreed.doc", 1, &path);
+        at_start(&root.db, &root.root);
+        assert_eq!(root.status("agreed.doc"), FileStatus::Local, "its bytes are the agreed content: kept");
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+        assert!(root.lines().is_empty());
+    }
+
+    #[test]
+    fn a_file_is_emptied_only_when_the_account_has_exactly_that_version() {
+        let root = Root::connected();
+        let good = server_bytes(6);
+        let path = root.add_file("moved-on.doc", &cut_short(&good), &good, 2, false);
+        root.note("moved-on.doc", 1, &path);
+        let before = std::fs::read(&path).unwrap();
+        at_start(&root.db, &root.root);
+        assert_eq!(root.status("moved-on.doc"), FileStatus::Local, "another version is not emptied");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(root.lines().is_empty());
+    }
+
+    #[test]
+    fn a_line_older_than_a_day_goes_at_the_start() {
+        let root = Root::connected();
+        let good = server_bytes(7);
+        let path = root.add_file("old.doc", &cut_short(&good), &good, 1, false);
+        let (modified_ticks, size_bytes) = poison::content_key(&path).unwrap();
+        root.db
+            .record_sent_while_open(&SentWhileOpen {
+                file_id: "old.doc".into(),
+                version: 1,
+                size_bytes,
+                modified_ticks,
+                sent_at: now_secs() - 2 * 24 * 60 * 60,
+            })
+            .unwrap();
+        at_start(&root.db, &root.root);
+        assert!(root.lines().is_empty());
+        assert_eq!(root.status("old.doc"), FileStatus::Local, "not looked at: emptied nothing");
+    }
+}
