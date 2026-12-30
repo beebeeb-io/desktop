@@ -497,7 +497,7 @@ fn a_text_reader_comes_back_at_its_line() {
 }
 
 #[test]
-fn a_text_that_is_shorter_now_comes_back_at_its_last_line() {
+fn a_text_that_is_shorter_now_comes_back_with_its_caret_in_the_last_line() {
     let (mut rt, _) = window(text_body(&["one", "two", "three"]));
     rt.update(|s, _| {
         let ui = ui(s);
@@ -515,7 +515,26 @@ fn a_text_that_is_shorter_now_comes_back_at_its_last_line() {
         // "one\ntwo\nthree\n": the last line (3) is the empty one after the final break, its column 0.
         assert_eq!(editor.caret_line(), 3);
         assert_eq!(caret_col(editor), 0);
-        assert_eq!(ui.text_top, Some(3), "the last line at the top");
+        // The rows of a wrapped line count too, so this is no line of the text: the scroller stops at its end.
+        assert_eq!(ui.text_top, Some(30));
+    });
+}
+
+#[test]
+fn a_lock_of_the_screen_keeps_the_line_of_a_reader_and_of_an_editor() {
+    let owned = numbered(30);
+    let (mut rt, _) = window(text_body(&as_lines(&owned)));
+    rt.update(|s, _| {
+        let ui = ui(s);
+        place::set_read_scroll_for_test(12);
+        place::set_editor_scroll_for_test(7);
+        ui.keep_for_later();
+        assert_eq!(ui.text_top, Some(12), "the reader's line");
+        assert!(!ui.caret_to_show);
+        ui.edit();
+        ui.keep_for_later();
+        assert_eq!(ui.text_top, Some(7), "the editor's line");
+        assert!(ui.caret_to_show);
     });
 }
 

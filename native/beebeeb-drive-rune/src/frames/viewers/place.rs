@@ -53,6 +53,12 @@ pub(super) fn set_editor_scroll_for_test(line: usize) {
     super::editor_minimap::set_scroll_for_test(line as f32 * TEXT_LINE_H);
 }
 
+/// The line at the top of the text or note on screen, in its reader or (`editing`) in its editor; `None`: no text.
+pub(super) fn text_first_line(body: &Body, editing: bool) -> Option<usize> {
+    let text = matches!(body, Body::Text(_) | Body::Markdown(_));
+    text.then(|| if editing { editor_first_line() } else { read_first_line() })
+}
+
 /// The place in a text or note, to put back once it is on screen: numbers only, lines and columns from 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TextAt {
@@ -83,7 +89,9 @@ pub(crate) enum Place {
     },
     Deck { current: u32, zoom: u16 },
     /// A text or note, in the reader or in the editor. `editing`: the editor was open. `caret_line` and `caret_column`
-    /// (characters from the line's start) count only then. `first_line`: the line at the top.
+    /// (characters from the line's start) count only then. `first_line`: the line at the top, counted in rows of
+    /// [`TEXT_LINE_H`] down the scroller: a long line that wraps, and a rendered note, take more of them than the text
+    /// has lines.
     Text {
         editing: bool,
         caret_line: usize,

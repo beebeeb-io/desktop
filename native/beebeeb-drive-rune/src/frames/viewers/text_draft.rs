@@ -27,9 +27,9 @@ pub(super) fn band(ui: &Ui, t: &Theme) -> Option<El> {
     Some(recovery::view(&banner, &ui.file.name, t))
 }
 
-/// The caret's byte in `text` at `line` and character `column` (from 0), or the end of a line that is shorter by now;
-/// and the text's last line (from 0). Numbers only: the text is never copied out.
-fn caret_byte(text: &str, line: usize, column: usize) -> (usize, usize) {
+/// The caret's byte in `text` at `line` and character `column` (from 0), or the end of a line that is shorter by now,
+/// or in the last line of a text that is. Numbers only: the text is never copied out.
+fn caret_byte(text: &str, line: usize, column: usize) -> usize {
     let last = text.split('\n').count().saturating_sub(1);
     let line = line.min(last);
     let mut start = 0usize;
@@ -40,8 +40,7 @@ fn caret_byte(text: &str, line: usize, column: usize) -> (usize, usize) {
         }
     }
     let end = text[start..].find('\n').map_or(text.len(), |i| start + i);
-    let byte = text[start..end].char_indices().nth(column).map_or(end, |(i, _)| start + i);
-    (byte, last)
+    text[start..end].char_indices().nth(column).map_or(end, |(i, _)| start + i)
 }
 
 impl Ui {
@@ -55,32 +54,32 @@ impl Ui {
     }
 
     /// Put the caret at `spot`'s line and column in `editor` (the text is shorter by now: the last line, the end of its
-    /// line) and answer the line to put at the top.
+    /// line) and answer the line to put at the top. The scroller itself ends at the last line of a shorter text.
     fn apply_spot(editor: &mut Editor, spot: TextAt) -> usize {
-        let (byte, last) = caret_byte(&editor.edit.text, spot.caret_line, spot.caret_column);
+        let byte = caret_byte(&editor.edit.text, spot.caret_line, spot.caret_column);
         editor.edit.set_caret(byte);
         editor.edit.focused = true;
-        spot.first_line.min(last)
+        spot.first_line
     }
 
     /// The text is on screen again at `spot`'s place: the editor as it was, the caret there, the line at the top; or
-    /// the reader at its line. Returns the line to put at the top, or `None` when nothing was put back.
+    /// the reader at its line, also when the text cannot be edited now. Returns the line to put at the top, or `None`
+    /// while an earlier draft's band waits for its answer (the spot then waits in `text_restore` for `restore_text`).
     fn put_text_spot(&mut self, spot: TextAt) -> Option<usize> {
         if spot.editing {
-            // An earlier draft's band is answered first; the spot waits in `text_restore` for `restore_text`.
-            if self.editor.is_none() && self.text_offer.is_some() {
+            if self.text_offer.is_some() {
                 return None;
             }
-            if self.editor.is_none() {
+            // Nobody pressed Edit: where it would not open the editor, nothing is said about it.
+            if self.source.can_save() && !self.source.saving() {
                 self.edit();
             }
-            let editor = self.editor.as_mut()?;
-            self.focus = Some(EDITOR_KEY);
-            return Some(Self::apply_spot(editor, spot));
+            if let Some(editor) = self.editor.as_mut() {
+                self.focus = Some(EDITOR_KEY);
+                return Some(Self::apply_spot(editor, spot));
+            }
         }
-        let opened = self.editable_text()?;
-        let (_, last) = caret_byte(&opened, 0, 0);
-        Some(spot.first_line.min(last))
+        Some(spot.first_line)
     }
 
     /// A draft of this very window, typed on the version on screen: back in its editor by itself, with no question, at
@@ -116,8 +115,9 @@ impl Ui {
         let mut spot = self.text_restore.take();
         let mut changed = false;
         if let Some(kept) = kept {
-            // Only the draft of this very window, typed on the version on screen; any other is offered in the band.
-            if own == Some(kept.base) && kept.base == self.file.version {
+            // Only the draft of this very window, typed on the version on screen; any other is offered in the band, and
+            // so is one that could not be saved from the editor now.
+            if own == Some(kept.base) && kept.base == self.file.version && self.source.can_save() {
                 self.put_own_draft(&text, kept, spot.take());
             } else {
                 self.text_offer = Some(kept);

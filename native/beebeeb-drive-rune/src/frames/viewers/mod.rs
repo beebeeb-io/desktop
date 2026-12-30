@@ -314,7 +314,7 @@ pub struct Ui {
     /// Where the person was in a text or note that is away (a lock, a restart of its helper): the reader or the editor
     /// goes there when it is back (`text_draft.rs`).
     text_restore: Option<place::TextAt>,
-    /// The line of the text to put at the top once it is mounted (`poll`).
+    /// The line of the text to put at the top once it is mounted (`poll`), as rows down its scroller ([`place::Place`]).
     text_top: Option<usize>,
     /// The version a draft of this very window was typed on: that draft is put back by itself, without the question
     /// (`text_draft.rs`).
@@ -814,9 +814,7 @@ impl Ui {
         if let Body::Doc(doc) = &mut self.file.body {
             doc.keep_place();
         }
-        if self.editor.is_some() {
-            self.text_top = Some(place::editor_first_line());
-        }
+        self.text_top = place::text_first_line(&self.file.body, self.editor.is_some());
         self.caret_to_show = self.editor.is_some();
         self.stand = matches!(self.file.body, Body::Sheet(_));
         self.covered = place::is_live(&self.file.body);
@@ -1454,23 +1452,21 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     let changed = asked_again
         | pumped | ui.refind() | ui.say_open_with() | ui.draft_poll(gate_open) | unsupported::app_known();
-    // A text or note came back to where the person was: the text is mounted at its top line, and the keyboard is the
-    // editor's when its reader or editor was put back.
-    if gate_open && let Some(top) = ui.text_top.take() {
-        tx.scroll_to_y("viewer-body", top as f32 * place::TEXT_LINE_H);
-        if ui.editor.is_some() {
-            ui.focus = Some(EDITOR_KEY);
+    // A text or note came back to where the person was, also from under a lock of the screen: its reader or editor is
+    // mounted again from the top, so the line that was at the top is put there, and the keyboard goes back into the
+    // editor's field.
+    if gate_open {
+        let caret = std::mem::take(&mut ui.caret_to_show);
+        let top = ui.text_top.take();
+        if let Some(top) = top {
+            tx.scroll_to_y("viewer-body", top as f32 * place::TEXT_LINE_H);
         }
-    }
-    // The text editor came back from under a lock of the screen: the keyboard goes back into the field, which is
-    // mounted again from the top, and the caret's line is shown (or the line kept at the top of the editor).
-    if gate_open && ui.caret_to_show {
-        ui.caret_to_show = false;
-        if let Some(editor) = ui.editor.as_ref() {
+        if (caret || top.is_some())
+            && let Some(editor) = ui.editor.as_ref()
+        {
             tx.focus(EDITOR_KEY, false);
-            match ui.text_top.take() {
-                Some(top) => tx.scroll_to_y("viewer-body", top as f32 * place::TEXT_LINE_H),
-                None => tx.scroll_into_view(format!("caret-{}", editor.caret_line())),
+            if top.is_none() {
+                tx.scroll_into_view(format!("caret-{}", editor.caret_line()));
             }
         }
     }
@@ -1631,7 +1627,7 @@ fn view(s: &State, ui: &Ui, cx: &mut Cx<State>) -> El {
         let body = if ui.md_source {
             text::source_body(&doc.source, &t).on_scroll_offset(place::note_read_scroll)
         } else {
-            markdown::body(&editor_view::live_md::blocks_of(&doc.source), &t)
+            markdown::body(&editor_view::live_md::blocks_of(&doc.source), &t).on_scroll_offset(place::note_read_scroll)
         };
         return chrome::window(
             s,
