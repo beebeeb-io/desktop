@@ -177,7 +177,7 @@ fn a_state_db_that_is_a_directory_fails_closed() {
 }
 
 /// Damages the pages that hold the rows of `files`, and no index: the count at a start does not meet them.
-fn damage_the_pages_of_rows(db_path: &Path) {
+pub(super) fn damage_the_pages_of_rows(db_path: &Path) {
     {
         let db = crate::state_db::StateDb::open(db_path).unwrap();
         for n in 0..400 {
@@ -297,18 +297,18 @@ fn a_read_whole_of_a_sound_list_loses_the_note() {
     assert!(db.exists());
     assert!(!state_db_is_to_be_read_whole(dir.path()));
     std::fs::write(&note, DAMAGE_NOTE_DAMAGED).unwrap();
-    assert!(!state_db_is_to_be_read_whole(dir.path()), "only an empty note means read whole");
+    assert!(!state_db_is_to_be_read_whole(dir.path()), "a note that says damaged asks for no read");
 }
 
 #[test]
-fn a_read_whole_that_finds_a_damaged_page_writes_the_one_word() {
+fn a_read_whole_that_finds_a_damaged_page_writes_the_word() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     let note = dir.path().join(DAMAGE_NOTE_FILENAME);
     damage_the_pages_of_rows(&db);
     std::fs::write(&note, b"").unwrap();
     assert_eq!(read_state_db_whole(dir.path()), StateDbWholeRead::Damaged);
-    assert_eq!(std::fs::read_to_string(&note).unwrap(), "damaged");
+    assert!(std::fs::read_to_string(&note).unwrap().starts_with("damaged "), "and which file it is about");
     assert!(db.exists(), "nothing is moved yet");
 }
 
