@@ -113,6 +113,104 @@ pub(super) struct LookedThrough {
     here: [u8; 32],
     /// What Beebeeb had in it, asked before the list. `None`: not asked, or the look changed something here.
     digest: Option<String>,
+    /// The digest of each folder in it, read before the list. `None`: not kept (too many folders, or the read did not fit).
+    digests: Option<ShareDigests>,
+}
+
+/// How many folders of a share have their digest kept beside the last look: more are not kept, and the share is listed
+/// whole each time something changed.
+const MOST_DIGESTS: usize = 20_000;
+
+/// The digests of every folder in one share (the share's root included), and the folder each one lies in.
+#[derive(Clone)]
+struct ShareDigests {
+    /// Folder id -> digest hex, as read before a list.
+    digests: crate::folder_digest::Known,
+    /// Folder id -> the id of the folder it lies in (the share's root has no entry).
+    parent_of: HashMap<String, String>,
+}
+
+impl ShareDigests {
+    /// After a look that read `folders` (its root included): folders the look read get their new digest, folders whose
+    /// digest the parent gave the same as before stay with what lies in them, and what is no longer reached (a folder
+    /// that went, with all that was in it) is dropped. `None`: the root was not read, or there are more than
+    /// [`MOST_DIGESTS`] folders.
+    fn after_walk(&self, folders: &[crate::folder_digest::FolderDigests], root: &str) -> Option<Self> {
+        let read: HashSet<&str> = folders.iter().map(|folder| folder.id.as_str()).collect();
+        if !read.contains(root) {
+            return None;
+        }
+        let mut listed_parent: HashMap<&str, &str> = HashMap::new();
+        let mut children_of_read: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut unchanged: HashMap<&str, &str> = HashMap::new();
+        for folder in folders {
+            let mut kids = Vec::new();
+            for (child, digest) in &folder.child_folders {
+                listed_parent.insert(child.as_str(), folder.id.as_str());
+                kids.push(child.as_str());
+                if !read.contains(child.as_str()) && self.digests.get(child) == Some(digest) {
+                    unchanged.insert(child.as_str(), digest.as_str());
+                }
+            }
+            children_of_read.insert(folder.id.as_str(), kids);
+        }
+        let mut old_children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (child, parent) in &self.parent_of {
+            old_children.entry(parent.as_str()).or_default().push(child.as_str());
+        }
+        let mut known = Self { digests: HashMap::new(), parent_of: HashMap::new() };
+        let mut stack = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if read.contains(id) {
+                let Some(folder) = folders.iter().find(|folder| folder.id == id) else {
+                    continue;
+                };
+                known.digests.insert(id.to_string(), folder.digest.clone());
+                for child in children_of_read.get(id).cloned().unwrap_or_default() {
+                    if read.contains(child) {
+                        known.parent_of.insert(child.to_string(), id.to_string());
+                        stack.push(child);
+                    } else if let Some(digest) = unchanged.get(child) {
+                        known.parent_of.insert(child.to_string(), id.to_string());
+                        known.digests.insert(child.to_string(), digest.to_string());
+                        stack.push(child);
+                    }
+                    // Neither read nor unchanged: the folder went, and what was in it goes with it.
+                }
+            } else {
+                let Some(digest) = self.digests.get(id) else {
+                    continue;
+                };
+                known.digests.insert(id.to_string(), digest.clone());
+                for child in old_children.get(id).cloned().unwrap_or_default() {
+                    // Moved to a folder the walk read: the old link does not stay.
+                    if listed_parent.contains_key(child) {
+                        continue;
+                    }
+                    known.parent_of.insert(child.to_string(), id.to_string());
+                    stack.push(child);
+                }
+            }
+            if known.digests.len() > MOST_DIGESTS {
+                return None;
+            }
+        }
+        Some(known)
+    }
+}
+
+/// For a test: makes what the list of `root` left out count as seen `before`, so that it may go now.
+#[cfg(test)]
+pub(crate) fn left_out_before(root: &str, before: Instant) {
+    if let Some(waits) = LEFT_OUT_SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(root) {
+        for at in waits.values_mut() {
+            *at = before;
+        }
+    }
 }
 
 /// How long the keys of a share are used without asking for them again.
@@ -942,19 +1040,59 @@ impl EngineBridge {
 
     /// Whether the shared folder `root` needs no list now: what is `here` is as the last look left it, and Beebeeb has in it
     /// what it had then. With it what Beebeeb has in it, one request for the whole folder, asked only when nothing changed
-    /// here. The last look is forgotten, unless the answer is yes: the next one says how it is then.
-    async fn nothing_new_in(&self, root: &str, here: Option<[u8; 32]>) -> (bool, Option<String>) {
+    /// here, and the digests a partial list may work from (`None`: list whole). The last look is forgotten, unless the
+    /// answer is yes: the next one says how it is then.
+    async fn nothing_new_in(
+        &self,
+        root: &str,
+        here: Option<[u8; 32]>,
+    ) -> (bool, Option<String>, Option<ShareDigests>) {
         let looked = || self.looked_through.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let last = looked().remove(root);
         let Some(last) = last.filter(|last| here == Some(last.here)) else {
-            return (false, None);
+            return (false, None, None);
         };
         let digest = crate::folder_digest::digest_now(&self.api, root, &Default::default()).await.ok();
         let nothing_new = digest.is_some() && digest == last.digest && last.at.elapsed() < LISTED_ANYWAY_EVERY;
         if nothing_new {
             looked().insert(root.to_string(), last);
+            return (true, digest, None);
         }
-        (nothing_new, digest)
+        // Only a look whose digests were read before its lists has them, and only while it was not so long ago.
+        let partial = digest.is_some() && last.at.elapsed() < LISTED_ANYWAY_EVERY;
+        let digests = last.digests.filter(|_| partial);
+        (false, digest, digests)
+    }
+
+    /// The digests of every folder in the share `root`, as one whole look reads them before the lists. `None`: the walk
+    /// did not finish or the share has more than [`MOST_DIGESTS`] folders.
+    async fn whole_share_digests(&self, root: &str) -> Option<ShareDigests> {
+        let count = crate::folder_digest::RequestCount::default();
+        let folders = crate::folder_digest::changed_folders(&self.api, root, &crate::folder_digest::Known::new(), &count)
+            .await
+            .ok()?;
+        let mut known = ShareDigests { digests: crate::folder_digest::Known::new(), parent_of: HashMap::new() };
+        let mut stack = vec![root.to_string()];
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let Some(folder) = folders.iter().find(|folder| folder.id == id) else {
+                continue;
+            };
+            known.digests.insert(folder.id.clone(), folder.digest.clone());
+            for (child, _) in &folder.child_folders {
+                if folders.iter().any(|of| of.id == *child) {
+                    known.parent_of.insert(child.clone(), folder.id.clone());
+                    stack.push(child.clone());
+                }
+            }
+            if known.digests.len() > MOST_DIGESTS {
+                return None;
+            }
+        }
+        known.digests.contains_key(root).then_some(known)
     }
 
     /// `back` counts the items that came back ([`Self::is_out_of_the_trash`]), also when the refresh stops halfway.
@@ -969,7 +1107,25 @@ impl EngineBridge {
         now: i64,
         back: &mut usize,
     ) -> Result<Option<(HashSet<String>, bool)>, EngineError> {
-        let (mut named, mut whole, mut asks_again) = (HashSet::new(), true, false);
+        self.refresh_shared_folder_children_in(root, root_path, folder_key, folder_keys_response, now, back, None, HashSet::new())
+            .await
+    }
+
+    /// [`Self::refresh_shared_folder_children`] over the folders of `only` alone (`None`: all of them). `named` already
+    /// holds what was named elsewhere (what lies in a folder that was not listed), so that nothing of it is left out.
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_shared_folder_children_in(
+        &self,
+        root: &SharedRootMapping,
+        root_path: String,
+        folder_key: &[u8; 32],
+        folder_keys_response: &serde_json::Value,
+        now: i64,
+        back: &mut usize,
+        only: Option<&HashSet<String>>,
+        mut named: HashSet<String>,
+    ) -> Result<Option<(HashSet<String>, bool)>, EngineError> {
+        let (mut whole, mut asks_again) = (true, false);
         let key_map = folder_keys_map(folder_keys_response);
         // With each folder: whether it is live here. What is in one that is still in the Trash here waits for it.
         let root_is_live = self.db.get_file(&root.file_id)?.is_some_and(|row| row.status != FileStatus::Trashing);
@@ -1052,13 +1208,56 @@ impl EngineBridge {
                     is_live = came > 0;
                 }
 
-                if entry.item_kind == ItemKind::Folder {
+                if entry.item_kind == ItemKind::Folder
+                    && only.is_none_or(|only| only.contains(&child_id))
+                {
                     queue.push_back((Some(child_id.clone()), child_id, entry.path, is_live));
                 }
             }
         }
 
         Ok(whole.then_some((named, asks_again)))
+    }
+
+    /// What this PC has in the folders of the share `root` that the partial list `only` does not read: every row whose
+    /// folder chain under the root holds no changed folder and every folder of it is in `known`. What is in a changed
+    /// folder, or in one that went, is not named: the list names it, or it goes.
+    fn named_beside(
+        &self,
+        root: &str,
+        only: &HashSet<String>,
+        known: &ShareDigests,
+    ) -> Result<HashSet<String>, EngineError> {
+        let rows = self.db.rows_inside(root)?;
+        let parent_of: HashMap<&str, Option<&str>> =
+            rows.iter().map(|row| (row.file_id.as_str(), row.parent_id.as_deref())).collect();
+        let mut named = HashSet::new();
+        for row in &rows {
+            let mut at = row.parent_id.as_deref();
+            let mut inside_unchanged = false;
+            let mut steps = 0;
+            while let Some(parent) = at {
+                if parent == root || steps > rows.len() {
+                    break;
+                }
+                steps += 1;
+                if !known.digests.contains_key(parent) {
+                    // A folder that went: nothing of it is named.
+                    inside_unchanged = false;
+                    break;
+                }
+                if !only.contains(parent) {
+                    // Inside a folder the partial list does not read.
+                    inside_unchanged = true;
+                    break;
+                }
+                at = parent_of.get(parent).copied().flatten();
+            }
+            if inside_unchanged {
+                named.insert(row.file_id.clone());
+            }
+        }
+        Ok(named)
     }
 
     /// What the owner of the shared folder `root` deleted or moved out of it goes here too, also when it is
@@ -1508,20 +1707,65 @@ impl EngineBridge {
             if let Some((folder_key, folder_keys_response)) = folder_material {
                 // A share at rest is one request, not one for each folder in it and a write for each item.
                 let here = self.share_as_it_is(root, &root_path, &folder_keys_response);
-                let (nothing_new, digest) = self.nothing_new_in(&root.file_id, here).await;
+                let (nothing_new, digest, kept_digests) = self.nothing_new_in(&root.file_id, here).await;
                 if nothing_new {
                     continue;
                 }
-                let children = self
-                    .refresh_shared_folder_children(
-                        root,
-                        root_path.clone(),
-                        &folder_key,
-                        &folder_keys_response,
-                        now,
-                        &mut back,
+                // When the share has the digests of its folders and the walk reads them before the lists, only the
+                // folders that changed are listed. A walk that does not answer, or a digest that did not move while
+                // the root's did, lists whole as before.
+                let mut changed_now: Option<(HashSet<String>, ShareDigests, usize)> = None;
+                if let Some(known) = kept_digests.as_ref().filter(|_| digest.is_some()) {
+                    let count = crate::folder_digest::RequestCount::default();
+                    if let Ok(changed) = crate::folder_digest::changed_folders(
+                        &self.api,
+                        &root.file_id,
+                        &known.digests,
+                        &count,
                     )
-                    .await;
+                    .await
+                        && !changed.is_empty()
+                        && let Some(updated) = known.after_walk(&changed, &root.file_id)
+                    {
+                        let only: HashSet<String> = changed.iter().map(|folder| folder.id.clone()).collect();
+                        changed_now = Some((only, updated, changed.len()));
+                    }
+                }
+                let (children, left_digests) = if let Some((only, updated, changed_count)) = changed_now {
+                    let seeded = self.named_beside(&root.file_id, &only, &updated)?;
+                    tracing::debug!(
+                        changed = changed_count,
+                        named_beside = seeded.len(),
+                        "shared folder listed in part"
+                    );
+                    let children = self
+                        .refresh_shared_folder_children_in(
+                            root,
+                            root_path.clone(),
+                            &folder_key,
+                            &folder_keys_response,
+                            now,
+                            &mut back,
+                            Some(&only),
+                            seeded,
+                        )
+                        .await;
+                    (children, Some(updated))
+                } else {
+                    // Read before the lists, so that a change between the two is found the next time.
+                    let read = self.whole_share_digests(&root.file_id).await;
+                    let children = self
+                        .refresh_shared_folder_children(
+                            root,
+                            root_path.clone(),
+                            &folder_key,
+                            &folder_keys_response,
+                            now,
+                            &mut back,
+                        )
+                        .await;
+                    (children, read)
+                };
                 let settled = match children {
                     Ok(Some((named, asks_again))) => {
                         self.drop_left_out(&root.file_id, &named).map(|()| !asks_again)
@@ -1533,7 +1777,8 @@ impl EngineBridge {
                     Ok(true) => {
                         if let Some(left) = self.share_as_it_is(root, &root_path, &folder_keys_response) {
                             let digest = digest.filter(|_| here == Some(left));
-                            let look = LookedThrough { at: Instant::now(), here: left, digest };
+                            let digests = left_digests.filter(|_| here == Some(left));
+                            let look = LookedThrough { at: Instant::now(), here: left, digest, digests };
                             self.looked_through
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)

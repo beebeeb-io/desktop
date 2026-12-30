@@ -1543,3 +1543,355 @@ async fn what_is_in_a_folder_shared_on_its_own_has_not_ended() {
     let item = pc.bridge.db.get_file_contract_state("in-inner").unwrap().expect("it is still shared");
     assert_eq!(item.shared_root_id.as_deref(), Some("inner"), "its own share's next list judges it");
 }
+
+
+// ---- W295: a look through a shared folder asks only for the folders that changed ----
+
+mod digest_look {
+    use super::*;
+    use crate::test_api::{FakeApi, Reply, Request};
+    use beebeeb_core::folder_digest::{self as fd, ChildRecord, Digest};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    const ROOT_ID: &str = "aaaa0000-0000-4000-8000-000000000001";
+    const INVITE_ID: &str = "invite-w295";
+    const FOLDER_KEY_BYTES: [u8; 32] = [55; 32];
+    const OWNER_SEED: [u8; 32] = [8; 32];
+    const MEMBER_SEED: [u8; 32] = [7; 32];
+
+    #[derive(Clone)]
+    struct Item {
+        id: String,
+        parent: Option<String>,
+        is_folder: bool,
+        size_bytes: u64,
+        version_number: u32,
+    }
+
+    struct State {
+        items: HashMap<String, Item>,
+        folder_keys: Vec<serde_json::Value>,
+        /// For each `GET /api/v1/files` of the share: the `parent_id` asked (None = the root).
+        listings: Vec<Option<String>>,
+    }
+
+    impl State {
+        fn children(&self, folder: &str) -> Vec<&Item> {
+            let mut kids: Vec<&Item> = self
+                .items
+                .values()
+                .filter(|item| item.parent.as_deref() == Some(folder))
+                .collect();
+            kids.sort_by_key(|item| Uuid::parse_str(&item.id).unwrap());
+            kids
+        }
+    }
+
+    struct Look {
+        api: FakeApi,
+        state: Arc<Mutex<State>>,
+        temp: tempfile::TempDir,
+        bridge: EngineBridge,
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn folder_id(n: usize) -> String {
+        format!("bbbb0000-0000-4000-8000-{n:012x}")
+    }
+
+    fn file_id(n: usize) -> String {
+        format!("cccc0000-0000-4000-8000-{n:012x}")
+    }
+
+    fn item(id: &str, parent: Option<&str>, is_folder: bool) -> Item {
+        Item {
+            id: id.to_string(),
+            parent: parent.map(str::to_string),
+            is_folder,
+            size_bytes: 12,
+            version_number: 1,
+        }
+    }
+
+    fn digest_tree(state: &State, folder: &str, out: &mut HashMap<String, Digest>) -> Digest {
+        if let Some(digest) = out.get(folder) {
+            return *digest;
+        }
+        let kids = state.children(folder);
+        let records: Vec<ChildRecord> = kids
+            .iter()
+            .map(|kid| {
+                let id = Uuid::parse_str(&kid.id).unwrap();
+                let name = fd::name_hash(&format!("sealed-{}", kid.id));
+                if kid.is_folder {
+                    ChildRecord::folder(id, name, digest_tree(state, &kid.id, out))
+                } else {
+                    ChildRecord::file(
+                        id,
+                        false,
+                        false,
+                        kid.size_bytes as i64,
+                        i64::from(kid.version_number),
+                        None,
+                        name,
+                    )
+                }
+            })
+            .collect();
+        let digest = fd::folder_digest(records);
+        out.insert(folder.to_string(), digest);
+        digest
+    }
+
+    fn reply(req: &Request, state: &Arc<Mutex<State>>) -> Reply {
+        if req.bearer() != Some("token") {
+            return Reply::error(401, "unauthorized");
+        }
+        let route = req.route();
+        if route == "GET /api/v1/shares/invites/incoming" {
+            let private = beebeeb_core::opaque::derive_x25519_private(&MasterKey::from_bytes(OWNER_SEED));
+            let public = beebeeb_core::opaque::derive_x25519_public(&private);
+            let member = MasterKey::from_bytes(MEMBER_SEED);
+            let member_public =
+                beebeeb_core::opaque::derive_x25519_public(&beebeeb_core::opaque::derive_x25519_private(&member));
+            let secret = beebeeb_core::opaque::x25519_shared_secret(&private, &member_public).unwrap();
+            let share = beebeeb_core::opaque::derive_share_key(&secret, ROOT_ID.as_bytes());
+            let encrypted_folder = beebeeb_core::encrypt::encrypt_chunk_raw(
+                &FileKey::from_bytes(*share),
+                &FOLDER_KEY_BYTES,
+            )
+            .unwrap();
+            return Reply::ok(serde_json::json!({
+                "invites": [{
+                    "id": INVITE_ID,
+                    "file_id": ROOT_ID,
+                    "status": "approved",
+                    "permission": "write",
+                    "can_reshare": false,
+                    "is_folder": true,
+                    "is_folder_share": true,
+                    "file_name_encrypted": null,
+                    "sender_email": "owner@example.eu",
+                    "sender_public_key": b64(&public),
+                    "size_bytes": 0,
+                    "encrypted_folder_key": b64(&encrypted_folder),
+                }]
+            }));
+        }
+        if route == format!("GET /api/v1/shared-folders/{ROOT_ID}") {
+            let private = beebeeb_core::opaque::derive_x25519_private(&MasterKey::from_bytes(OWNER_SEED));
+            let member = MasterKey::from_bytes(MEMBER_SEED);
+            let member_public =
+                beebeeb_core::opaque::derive_x25519_public(&beebeeb_core::opaque::derive_x25519_private(&member));
+            let secret = beebeeb_core::opaque::x25519_shared_secret(&private, &member_public).unwrap();
+            let share = beebeeb_core::opaque::derive_share_key(&secret, ROOT_ID.as_bytes());
+            let envelope =
+                beebeeb_core::encrypt::encrypt_chunk_raw(&FileKey::from_bytes(*share), &FOLDER_KEY_BYTES).unwrap();
+            return Reply::ok(serde_json::json!({
+                "folder_id": ROOT_ID,
+                "role": "member",
+                "key_version": 1,
+                "owner_wrapped_folder_key": null,
+                "wrapped_folder_key": b64(&envelope),
+            }));
+        }
+        if route == format!("GET /api/v1/shares/invites/{INVITE_ID}/folder-keys") {
+            let keys = state.lock().unwrap().folder_keys.clone();
+            return Reply::ok(serde_json::json!({ "keys": keys }));
+        }
+        if route == "GET /api/v1/files" && req.query("shared_folder_id") == Some(ROOT_ID) {
+            let folder = req.query("parent_id").unwrap_or(ROOT_ID).to_string();
+            let mut state = state.lock().unwrap();
+            state.listings.push((folder != ROOT_ID).then(|| folder.clone()));
+            let kids: Vec<serde_json::Value> = state
+                .children(&folder)
+                .into_iter()
+                .map(|item| {
+                    serde_json::json!({
+                        "id": item.id,
+                        "is_folder": item.is_folder,
+                        "size_bytes": item.size_bytes,
+                        "version_number": item.version_number,
+                        "name_encrypted": format!("sealed-{}", item.id),
+                        "updated_at": "2026-01-01T00:00:00Z",
+                    })
+                })
+                .collect();
+            return Reply::ok(serde_json::json!({ "files": kids, "next_cursor": null }));
+        }
+        if route == "GET /api/v1/folder-digests" {
+            let limit = match req.query("limit") {
+                None => 500usize,
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(limit) if limit <= 1000 => limit,
+                    _ => return Reply::error(400, "bad_limit"),
+                },
+            };
+            let state = state.lock().unwrap();
+            let folder = match req.query("folder_id") {
+                None => return Reply::error(400, "folder_required"),
+                Some(raw) => raw.to_string(),
+            };
+            let found = folder == ROOT_ID || state.items.get(&folder).is_some_and(|item| item.is_folder);
+            if !found {
+                return Reply::error(404, "folder_not_found");
+            }
+            let mut digests = HashMap::new();
+            let digest = digest_tree(&state, &folder, &mut digests);
+            let kids = state.children(&folder);
+            let child_count = kids.len();
+            let children: Vec<serde_json::Value> = if limit == 0 {
+                Vec::new()
+            } else {
+                kids.into_iter()
+                    .take(limit)
+                    .map(|kid| {
+                        serde_json::json!({
+                            "id": kid.id,
+                            "is_folder": kid.is_folder,
+                            "digest": kid.is_folder.then(|| fd::to_hex(&digest_tree(&state, &kid.id, &mut digests))),
+                        })
+                    })
+                    .collect()
+            };
+            let folder_id = Uuid::parse_str(&folder).unwrap_or(Uuid::nil());
+            return Reply::ok(serde_json::json!({
+                "folder_id": folder_id,
+                "algorithm": fd::ALGORITHM,
+                "digest": fd::to_hex(&digest),
+                "child_count": child_count,
+                "children": children,
+                "next_cursor": null,
+            }));
+        }
+        Reply::error(404, "not_found")
+    }
+
+    /// A share of `folders` folders under its root, each with one file of its own. The first refresh lists it all.
+    async fn set_up(folders: usize) -> Look {
+        let mut state = State { items: HashMap::new(), folder_keys: Vec::new(), listings: Vec::new() };
+        for n in 1..=folders {
+            let folder = folder_id(n);
+            state.items.insert(folder.clone(), item(&folder, Some(ROOT_ID), true));
+            let file = file_id(n);
+            state.items.insert(file.clone(), item(&file, Some(&folder), false));
+        }
+        let state = Arc::new(Mutex::new(state));
+        let handler_state = state.clone();
+        let api = FakeApi::start(Arc::new(move |req: &Request| reply(req, &handler_state)));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("Shared with me")).unwrap();
+        crate::engine_bridge::share_places::folder_for_tests::set(&root);
+        let bridge = test_bridge_with_api(&temp.path().join("state.db"), api.base.clone(), MEMBER_SEED);
+        bridge.db.set_sync_cursor(1).unwrap();
+        bridge.db.full_walk_ended(true).unwrap();
+        let look = Look { api, state, temp, bridge };
+        look.bridge.refresh_shared_roots().await.unwrap();
+        look.state.lock().unwrap().listings.clear();
+        look
+    }
+
+    fn listed(state: &Arc<Mutex<State>>) -> Vec<Option<String>> {
+        state.lock().unwrap().listings.clone()
+    }
+
+    /// One file added in one of 30 folders asks Beebeeb for that folder's list alone.
+    #[tokio::test]
+    async fn one_file_added_in_one_folder_lists_that_folder_alone() {
+        let look = set_up(30).await;
+        assert!(look.bridge.db.get_file(&folder_id(7)).unwrap().is_some(), "the first look read it all");
+        let added = file_id(900);
+        look.state.lock().unwrap().items.insert(added.clone(), item(&added, Some(&folder_id(7)), false));
+
+        look.bridge.refresh_shared_roots().await.unwrap();
+
+        let asked: Vec<Option<String>> = listed(&look.state);
+        let parents: Vec<String> = asked.iter().flatten().cloned().collect();
+        assert!(
+            parents.iter().all(|parent| parent == &folder_id(7)),
+            "only the changed folder is listed: {parents:?}"
+        );
+        assert!(parents.contains(&folder_id(7)), "the changed folder is listed");
+        assert!(asked.iter().any(Option::is_none), "the share's root is listed");
+        let row = look.bridge.db.get_file(&added).unwrap().expect("the new file's row");
+        assert_eq!(row.parent_id.as_deref(), Some(folder_id(7).as_str()));
+        let folder_path = look.bridge.db.get_file(&folder_id(7)).unwrap().expect("its folder's row").path;
+        assert!(row.path.starts_with(&format!("{folder_path}/")), "under its folder: {}", row.path);
+        drop(look);
+    }
+
+    /// A folder that went is dropped after the wait, with what was in it.
+    #[tokio::test]
+    async fn a_folder_that_went_is_dropped_with_what_was_in_it() {
+        let look = set_up(30).await;
+        let gone = folder_id(3);
+        let inside = file_id(3);
+        assert!(look.bridge.db.get_file(&gone).unwrap().is_some());
+        assert!(look.bridge.db.get_file(&inside).unwrap().is_some());
+        {
+            let mut state = look.state.lock().unwrap();
+            state.items.remove(&inside);
+            state.items.remove(&gone);
+        }
+        let soon = look.bridge.refresh_shared_roots().await.unwrap();
+        assert!(look.bridge.db.get_file(&gone).unwrap().is_some(), "the first look alone leaves it");
+        let _ = soon;
+        crate::engine_bridge::shared_roots::left_out_before(ROOT_ID, Instant::now() - Duration::from_secs(120));
+
+        look.bridge.refresh_shared_roots().await.unwrap();
+
+        assert!(look.bridge.db.get_file(&gone).unwrap().is_none(), "the folder is gone");
+        assert!(look.bridge.db.get_file(&inside).unwrap().is_none(), "what was in it is gone too");
+        drop(look);
+    }
+
+    /// A file moved between two folders is in the second and not in the first.
+    #[tokio::test]
+    async fn a_file_moved_between_two_folders_is_in_the_second_and_not_in_the_first() {
+        let look = set_up(30).await;
+        let moved = file_id(4);
+        let from = folder_id(4);
+        let to = folder_id(5);
+        let before = look.bridge.db.get_file(&moved).unwrap().expect("the file's row");
+        assert_eq!(before.parent_id.as_deref(), Some(from.as_str()));
+        look.state.lock().unwrap().items.get_mut(&moved).unwrap().parent = Some(to.clone());
+
+        look.bridge.refresh_shared_roots().await.unwrap();
+
+        let row = look.bridge.db.get_file(&moved).unwrap().expect("the file's row");
+        assert_eq!(row.parent_id.as_deref(), Some(to.as_str()), "in the second folder");
+        assert_ne!(row.parent_id.as_deref(), Some(from.as_str()), "not in the first");
+        assert_ne!(row.path, before.path, "its path moved with it");
+        let parents: Vec<String> = listed(&look.state).into_iter().flatten().collect();
+        assert!(parents.contains(&from) && parents.contains(&to), "both folders were asked for: {parents:?}");
+        drop(look);
+    }
+
+    /// A new key of the share lists everything again.
+    #[tokio::test]
+    async fn a_new_key_lists_everything() {
+        let look = set_up(30).await;
+        look.state.lock().unwrap().folder_keys.push(serde_json::json!({
+            "file_id": file_id(901),
+            "encrypted_file_key": b64(&[9u8; 16]),
+        }));
+
+        look.bridge.refresh_shared_roots().await.unwrap();
+
+        let asked = listed(&look.state);
+        let parents: HashSet<String> = asked.iter().flatten().cloned().collect();
+        for n in 1..=30 {
+            assert!(parents.contains(&folder_id(n)), "folder {n} is listed again");
+        }
+        assert!(asked.iter().any(Option::is_none), "the root is listed");
+        drop(look);
+    }
+}
