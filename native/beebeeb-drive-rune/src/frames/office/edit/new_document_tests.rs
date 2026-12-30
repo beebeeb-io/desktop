@@ -211,6 +211,30 @@ fn new_document_waits_for_the_answer_and_asks_once() {
 }
 
 #[test]
+fn new_document_says_the_reason_a_refusal_gives() {
+    let cases = [
+        (ActionError::NameTaken, "Couldn't make the file. Something here already has that name. Try again with another name.".to_string()),
+        (ActionError::Protected, "Couldn't make the file. This folder is read-only.".to_string()),
+        (ActionError::TooLarge, "Couldn't make the file. It is too large to make here.".to_string()),
+    ];
+    for (why, words) in cases {
+        let (mut rt, _) = runtime(true, Some(Settled::Refused(words.clone())));
+        open(&mut rt, None);
+        press_create(&mut rt);
+        assert_eq!(info(&rt, "doc-failed").text.as_deref(), Some(words.as_str()), "{why:?}");
+        assert_eq!(step(&rt), Some(Step::Document), "{why:?}: the dialog stays open");
+        assert_eq!(info(&rt, "btn-0").label.as_deref(), Some("Create"), "{why:?}: can press Create again");
+    }
+    let no_room = Toast::failure(Action::NewFile, ActionError::NoRoom);
+    assert!(no_room.starts_with("Couldn't make the file. There is not enough space on "), "{no_room}");
+    let (mut rt, _) = runtime(true, Some(Settled::Refused(no_room.clone())));
+    open(&mut rt, None);
+    press_create(&mut rt);
+    assert_eq!(info(&rt, "doc-failed").text.as_deref(), Some(no_room.as_str()));
+    assert_eq!(step(&rt), Some(Step::Document));
+}
+
+#[test]
 fn new_document_refusal_is_said_and_the_dialog_stays() {
     let (mut rt, asked) = runtime(false, None);
     open(&mut rt, None);

@@ -1147,7 +1147,26 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     Err(_) => Settled::Said("Your new document was made, but it could not be opened here.".to_string()),
                 }
             }
-            Err(EditRefused::ReadOnly) => Settled::Refused("You can't add files to this folder.".to_string()),
+            Err(EditRefused::ReadOnly) => Settled::Refused(
+                crate::frames::office::edit::new_document::refusal_words(
+                    crate::frames::files::source::ActionError::Protected,
+                ),
+            ),
+            Err(EditRefused::NameTaken) => Settled::Refused(
+                crate::frames::office::edit::new_document::refusal_words(
+                    crate::frames::files::source::ActionError::NameTaken,
+                ),
+            ),
+            Err(EditRefused::NoRoom) => Settled::Refused(
+                crate::frames::office::edit::new_document::refusal_words(
+                    crate::frames::files::source::ActionError::NoRoom,
+                ),
+            ),
+            Err(EditRefused::TooLarge) => Settled::Refused(
+                crate::frames::office::edit::new_document::refusal_words(
+                    crate::frames::files::source::ActionError::TooLarge,
+                ),
+            ),
             Err(_) => Settled::Failed,
         }
     }

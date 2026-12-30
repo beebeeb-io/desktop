@@ -611,6 +611,12 @@ pub enum EditRefused {
     /// write used up its tries; or a held edit of task 2524): it is not sent until it is settled in Sync history.
     /// Nothing is stored; the edit stays with the viewer.
     EarlierChangeHeld,
+    /// The name is already taken in the folder.
+    NameTaken,
+    /// There is no room left for the new file.
+    NoRoom,
+    /// The new file is too large to make.
+    TooLarge,
 }
 
 /// What a save came to.

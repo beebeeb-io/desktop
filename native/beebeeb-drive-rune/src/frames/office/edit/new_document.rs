@@ -4,8 +4,9 @@
 //! Files, holds the keyboard and goes with the route as that one does. **Nothing is made here**: Create asks the
 //! window's source (`ViewerSource::create_document`): the helper builds the document from the template, the engine
 //! uploads it encrypted as a new file in the folder shown, and the answer comes by `settled`; the new file is then
-//! opened in the editor from that same source. A refusal (or a failed creation) is said in the dialog, which stays
-//! open on the same choices, in the words of every failed action ("Couldn't make the file.").
+//! opened in the editor from that same source, and the folder it was made in is read again. A refusal is said in the
+//! dialog, which stays open on the same choices, in the same words a new text file uses for that reason; only a
+//! failure without a reason says "Couldn't make the file.".
 //!
 //! Must not: log or keep a name beyond the dialog.
 
@@ -25,6 +26,15 @@ use crate::ui::banner;
 use crate::ui::field;
 use crate::ui::kit;
 use crate::ui::settings_dialog::{Weight, button};
+
+/// Why a new document could not be made, in the words a new text file uses for it. A failure with no reason
+/// stays "Couldn't make the file." ([`Toast::failure`]).
+pub(crate) fn refusal_words(why: ActionError) -> String {
+    match why {
+        ActionError::Protected => "Couldn't make the file. This folder is read-only.".to_string(),
+        other => Toast::failure(Action::NewFile, other),
+    }
+}
 
 /// The name every new document starts with (the part that is selected, so typing replaces it).
 pub const UNTITLED: &str = "Untitled document";
@@ -207,6 +217,13 @@ pub fn poll(s: &mut State) {
         let settled = d.source.as_mut()?.settled("")?;
         match settled {
             Settled::Saved { id, .. } => d.source.take().map(|source| (source, id)),
+            Settled::Refused(words) => {
+                d.creating = false;
+                d.failed = Some(words);
+                // The keyboard goes back to the name: that also makes the window draw the sentence.
+                nf.focus = Some(NAME_INPUT);
+                None
+            }
             _ => {
                 d.creating = false;
                 d.failed = Some(Toast::failure(Action::NewFile, ActionError::Failed));
@@ -219,6 +236,9 @@ pub fn poll(s: &mut State) {
     .flatten();
     if let Some((source, id)) = made {
         new_file::open_made(s, source, &id);
+        // As after create_file: the folder the document was made in is read again, so its row stands there at once.
+        s.forget_undo();
+        s.shell.reread_files();
     }
 }
 
