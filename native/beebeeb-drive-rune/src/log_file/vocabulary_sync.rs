@@ -296,8 +296,9 @@ fn marked_item_words(toks: &[Tok], at: usize) -> (BTreeSet<String>, usize) {
     (found, j)
 }
 
-/// The words of every log call in `src` (`shell`: the file is the shell's, whose `log("words")` is a log call too): its
-/// string literals (format placeholders left out), its field names, and the literals of marked functions and constants.
+/// The words of every log call in `src` (`shell`: the file's bare `log("words")` is the shell's or the engine
+/// host's log too, see [`calls_host_log`]): its string literals (format placeholders left out), its field names, and
+/// the literals of marked functions and constants.
 fn log_call_words(src: &str, shell: bool) -> BTreeSet<String> {
     let toks = without_test_items(lex(src));
     let mut found = BTreeSet::new();
@@ -318,12 +319,14 @@ fn log_call_words(src: &str, shell: bool) -> BTreeSet<String> {
             && matches!(&toks[i + 3], Tok::Ident(level) if LEVELS.contains(&level.as_str()))
             && toks[i + 4] == Tok::Punct('!')
             && matches!(toks[i + 5], Tok::Punct('(' | '{' | '['));
-        // The shell's `log("words")` and `log(format!("words"))` (`shell::host::log`) is a log-file line too.
+        // The shell's and the engine host's `log("words")` and `log(format!("words"))` is a log-file line too. A
+        // declaration (`fn log`) and a method (`.log(`) are not calls of it.
         let shell_log = shell
             && !call
             && toks[i] == Tok::Ident("log".into())
             && toks[i + 1] == Tok::Punct('(')
-            && (i == 0 || toks[i - 1] != Tok::Ident("fn".into()));
+            && (i == 0 || toks[i - 1] != Tok::Ident("fn".into()))
+            && (i == 0 || toks[i - 1] != Tok::Punct('.'));
         if !call && !shell_log {
             i += 1;
             continue;
@@ -388,6 +391,28 @@ fn literal_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether this file's bare `log("words")` calls the shell's or the engine host's log: every file under `shell`
+/// and under `engine_host`, and any other file that names `shell::host::log` (a `use` or the full path before a
+/// call).
+fn calls_host_log(path: &Path, src: &str) -> bool {
+    if path
+        .components()
+        .any(|c| matches!(c.as_os_str().to_str(), Some("shell" | "engine_host")))
+    {
+        return true;
+    }
+    let toks = without_test_items(lex(src));
+    (0..toks.len()).any(|at| {
+        matches!(&toks[at], Tok::Ident(name) if name == "shell")
+            && matches!(toks.get(at + 1), Some(Tok::Punct(':')))
+            && matches!(toks.get(at + 2), Some(Tok::Punct(':')))
+            && matches!(toks.get(at + 3), Some(Tok::Ident(name)) if name == "host")
+            && matches!(toks.get(at + 4), Some(Tok::Punct(':')))
+            && matches!(toks.get(at + 5), Some(Tok::Punct(':')))
+            && matches!(toks.get(at + 6), Some(Tok::Ident(name)) if name == "log")
+    })
+}
+
 fn listed() -> BTreeSet<String> {
     VOCABULARY
         .lines()
@@ -414,10 +439,9 @@ fn every_word_of_every_log_call_is_in_the_vocabulary() {
     );
     let mut scanned = BTreeSet::new();
     for file in &files {
-        scanned.extend(log_call_words(
-            &std::fs::read_to_string(file).unwrap(),
-            file.components().any(|c| c.as_os_str() == "shell"),
-        ));
+        let src = std::fs::read_to_string(file).unwrap();
+        let shell = calls_host_log(file, &src);
+        scanned.extend(log_call_words(&src, shell));
     }
     assert!(
         scanned.len() > 300,
@@ -503,4 +527,34 @@ fn the_scan_reads_marked_functions_and_constants_only() {
     "##;
     let found: Vec<String> = log_call_words(src, true).into_iter().collect();
     assert_eq!(found, ["alpha", "beta", "eta", "gamma", "theta", "zeta"]);
+}
+
+#[test]
+fn the_scan_reads_a_line_under_the_engine_host_and_a_shell_log_use() {
+    let src = r##"
+        fn f() { log("engine host line"); }
+    "##;
+    let found: Vec<String> = log_call_words(src, calls_host_log(Path::new("src/engine_host/photos.rs"), src))
+        .into_iter()
+        .collect();
+    assert_eq!(found, ["engine", "host", "line"]);
+    assert!(calls_host_log(
+        Path::new("src/frames/settings/truth.rs"),
+        "use crate::shell::host::log;\nfn g() { log(\"other\"); }"
+    ));
+    assert!(calls_host_log(
+        Path::new("src/frames/settings/truth.rs"),
+        "fn g() { crate::shell::host::log(\"other\"); }"
+    ));
+    assert!(!calls_host_log(Path::new("src/frames/tray/mod.rs"), "fn g() { log(\"other\"); }"));
+}
+
+#[test]
+fn the_scan_ignores_a_method_named_log() {
+    let src = r##"
+        fn f() { Failure::DownloadStalled.log(); }
+        impl S { fn say(&self) { self.log("not a log line"); } }
+    "##;
+    let found: Vec<String> = log_call_words(src, true).into_iter().collect();
+    assert!(found.is_empty(), "{found:?}");
 }
