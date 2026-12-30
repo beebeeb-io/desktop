@@ -2132,10 +2132,11 @@ impl<E: ViewerEngine> ViewerSource for EngineViewerSource<E> {
         false
     }
 
-    /// The editor opens for a text or a note the account may change, whose version was read or which stays on this PC.
+    /// The editor opens for a text or a note the account may change, whose version was read, which stays on this PC or
+    /// whose create still waits to be sent.
     fn can_save(&self) -> bool {
         self.change_facts()
-            .is_some_and(|(_, edit)| edit.can_write && (edit.version > 0 || edit.only_here))
+            .is_some_and(|(_, edit)| edit.can_write && (edit.version > 0 || edit.only_here || edit.not_made_yet))
             && self
                 .open
                 .as_ref()

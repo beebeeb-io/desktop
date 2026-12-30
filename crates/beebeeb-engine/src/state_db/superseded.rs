@@ -10,6 +10,10 @@
 //! - nothing the caller did not name was queued for the file after any named one (a save from Explorer or Finder, a
 //!   move, a trash): then nothing at all is retired.
 //!
+//! A save of a file that is not made yet waits behind the file's create, and nothing of it was sent. A later save of the
+//! same window takes its place there ([`waiting_behind_its_create_conn`]), so the file is made and then gets the last
+//! words alone. The create and its bytes are never changed.
+//!
 //! Each staged copy is released in the journal ([`retire_parked_conn`]); the caller unlinks the returned paths after
 //! its commit. Op ids only: no name, path or byte is logged.
 
@@ -79,6 +83,61 @@ pub(super) fn retire_superseded_conn<C: std::ops::Deref<Target = Connection>>(
     superseded: &Superseded<'_>,
 ) -> Result<Vec<String>> {
     retire_matching_conn(tx, superseded, "")
+}
+
+/// The save `after_write_id`, which the write being accepted goes after, when that write can take its place: it is one
+/// the caller names, it waits behind the queued create of the file, nothing of it was sent, it is the last change of the
+/// file, and the new write is for the same folder. Read before the new write is queued.
+pub(super) fn waiting_behind_its_create_conn(
+    conn: &Connection,
+    superseded: &Superseded<'_>,
+    after_write_id: Option<&str>,
+    parent_id: Option<&str>,
+) -> Result<Option<Predecessor>> {
+    let Some(write_id) = after_write_id else {
+        return Ok(None);
+    };
+    let Some(earlier) = predecessor_conn(conn, write_id)? else {
+        return Ok(None);
+    };
+    if earlier.origin != Some(WriteOrigin::Minted)
+        || earlier.parent_id.as_deref() != parent_id
+        || !superseded.op_ids.contains(&earlier.op_id)
+    {
+        return Ok(None);
+    }
+    let waits: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM operation_queue AS q JOIN operation_queue AS made ON made.write_id = q.after_write_id
+             WHERE q.op_id = ?1 AND q.file_id = ?2 AND made.file_id = q.file_id
+               AND q.kind = 'upload_version' AND q.claim_id IS NULL AND q.attempts < q.max_attempts
+               AND CASE WHEN json_valid(made.metadata_json)
+                        THEN json_extract(made.metadata_json, '$.operation') END = 'create_file'
+               AND NOT EXISTS (SELECT 1 FROM upload_resume AS r WHERE r.op_id = q.op_id)
+               AND NOT EXISTS (SELECT 1 FROM operation_queue AS later
+                               WHERE later.file_id = q.file_id AND later.rowid > q.rowid
+                                 AND later.kind NOT IN ('hydrate_file', 'pin_tree')))",
+        params![earlier.op_id, superseded.file_id],
+        |row| row.get(0),
+    )?;
+    Ok(waits.then_some(earlier))
+}
+
+/// The write just queued as `op_id` takes the role of `earlier` ([`waiting_behind_its_create_conn`]): it waits behind the
+/// create in its stead. Returns the staged copy to unlink after the commit.
+pub(super) fn take_over_waiting_conn(
+    conn: &Connection,
+    op_id: &str,
+    write_id: &str,
+    earlier: Predecessor,
+) -> Result<Option<String>> {
+    let op = conn.query_row(
+        &format!("SELECT {PENDING_OPERATION_COLUMNS} FROM operation_queue WHERE op_id = ?1"),
+        params![op_id],
+        pending_operation_from_row,
+    )?;
+    hand_over_conn(conn, op_id, write_id, &op, &earlier)?;
+    Ok(earlier.payload_path)
 }
 
 impl StateDb {

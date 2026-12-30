@@ -781,7 +781,7 @@ pub use release_refused::RefusedShared;
 mod keep_both_edit;
 #[cfg(not(target_os = "macos"))]
 pub use keep_both_edit::{PlaceHolds, RefusedEdit, RefusingVersion};
-use superseded::retire_superseded_conn;
+use superseded::{retire_superseded_conn, take_over_waiting_conn, waiting_behind_its_create_conn};
 use unsent::{NOT_DOWNLOADED_SQL, REFUSAL_PAUSES_SQL, UNSENT_KINDS_SQL, send_again_conn};
 pub use unsent::{RetryOutcome, UnsentChange, UnsentPage};
 pub use unsent_cancel::{CancelDone, CancelNew, was_cancelled};

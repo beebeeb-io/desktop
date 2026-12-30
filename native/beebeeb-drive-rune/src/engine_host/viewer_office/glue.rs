@@ -231,7 +231,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         if let Some(view) = shown.view.as_mut() {
             view.rebind_session(turn);
         }
-        // A document made here stays one: its first save waits for its upload.
+        // A document made here stays one: its saves wait behind its upload.
         for (id, made_for) in &mut self.office.work.made_here {
             if id.as_str() == file_id {
                 *made_for = turn;
@@ -312,13 +312,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             OfficeKind::Doc | OfficeKind::Xls | OfficeKind::Ppt => None,
         }
         .filter(|edit| self.office.edit_on && self.office.edits.allows(*edit))
-        // A document made here has no version until its upload lands, and is this PC's own until then: the editor too. One
-        // that this version does not send has none either.
+        // A document made here has no version until its upload lands, and is this PC's own until then: the editor too, also
+        // after a new start of the app. One that this version does not send has none either.
         .filter(|_| {
             let made_here = self.office_made_here(&opening.file_id, opening.session);
-            opening
-                .edit
-                .is_some_and(|facts| facts.can_write && (facts.version > 0 || made_here || facts.only_here))
+            opening.edit.is_some_and(|facts| {
+                facts.can_write && (facts.version > 0 || made_here || facts.only_here || facts.not_made_yet)
+            })
         });
         // The file a New document just made opens on the bytes it was made from, never on its copy on this PC.
         let made = self

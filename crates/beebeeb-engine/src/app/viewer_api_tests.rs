@@ -1172,6 +1172,9 @@ mod chain;
 #[path = "viewer_staged_tests.rs"]
 mod staged_copy;
 
+#[path = "viewer_not_made_yet_tests.rs"]
+mod not_made_yet;
+
 #[path = "viewer_shared_tests.rs"]
 mod shared_items;
 

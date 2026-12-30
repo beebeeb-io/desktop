@@ -18,7 +18,7 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 
 /// A stored zip that `check_package` accepts (a content-types part and a main part), with one more part named `marker`
 /// so two packages differ in their bytes and in their length.
-fn package(marker: &str) -> Zeroizing<Vec<u8>> {
+pub(super) fn package(marker: &str) -> Zeroizing<Vec<u8>> {
     let names = ["[Content_Types].xml", "word/document.xml", marker];
     let mut out = Vec::new();
     let mut dir = Vec::new();
@@ -58,7 +58,7 @@ fn package(marker: &str) -> Zeroizing<Vec<u8>> {
 
 /// The note, as a Mac holds a kept file: in sync at `version` with its agreed content recorded, writable by the
 /// account, and NO copy in the account's own folder (Finder holds the file's one copy there).
-fn note_at(engine: &TestEngine, fake: &Fake, version: i64) -> (tempfile::TempDir, tempfile::TempDir, StateDb) {
+pub(super) fn note_at(engine: &TestEngine, fake: &Fake, version: i64) -> (tempfile::TempDir, tempfile::TempDir, StateDb) {
     signed_in(engine, &fake.first);
     let (dir, root, db) = with_folder(engine, &fake.first, FileStatus::Local, None);
     set_current_version(&db, NOTE, version);
@@ -486,7 +486,7 @@ fn the_engines_own_folder_lookup_never_answers_with_a_staged_copy() {
 // ── The whole road, through the real upload ─────────────────────────────────────────────────────────────
 
 /// The fake server of `fake`, behind a switch: while it is on, the proxy in front of the API answers 502.
-fn behind_a_proxy(fake: &Fake) -> (crate::test_api::FakeApi, Arc<AtomicBool>) {
+pub(super) fn behind_a_proxy(fake: &Fake) -> (crate::test_api::FakeApi, Arc<AtomicBool>) {
     let inner = account_handler(fake.first.clone());
     let down = Arc::new(AtomicBool::new(false));
     let on = down.clone();
@@ -499,7 +499,7 @@ fn behind_a_proxy(fake: &Fake) -> (crate::test_api::FakeApi, Arc<AtomicBool>) {
     (api, down)
 }
 
-fn upload_pass(fake: &Fake, base: &str, state: &Path, root: &Path, now: i64) -> TransferLoopOutcome {
+pub(super) fn upload_pass(fake: &Fake, base: &str, state: &Path, root: &Path, now: i64) -> TransferLoopOutcome {
     let db = Arc::new(StateDb::open(state).unwrap());
     let api = Arc::new(ApiClient::new(
         base.to_string(),
@@ -516,7 +516,7 @@ fn upload_pass(fake: &Fake, base: &str, state: &Path, root: &Path, now: i64) -> 
 }
 
 /// What the server holds of `id`, opened against its stored name the way a reader does.
-fn stored_plain(account: &FakeAccount, id: &str) -> Vec<u8> {
+pub(super) fn stored_plain(account: &FakeAccount, id: &str) -> Vec<u8> {
     use beebeeb_core::chunk_stream::ChunkDecryptor;
     use beebeeb_core::encrypt::decrypt_file_metadata_with_key;
     use beebeeb_core::kdf::{derive_file_key, MasterKey};

@@ -164,6 +164,7 @@ impl Fake {
                     can_trash: true,
                     own: false,
                     only_here: false,
+                    not_made_yet: false,
                 }),
                 kept_calls: Vec::new(),
                 kept_refused: false,

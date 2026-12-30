@@ -576,6 +576,9 @@ pub struct EditFacts {
     /// A new file in a folder somebody else shared, whose newest bytes are staged on this PC: this version does not send
     /// it, so it has no version, and a save of it is answered [`SaveEnd::OnlyHere`].
     pub only_here: bool,
+    /// A new file of the account's own whose create still waits in the queue on this PC: it has no version yet, and a
+    /// save of it is stored behind that create and answered [`SaveEnd::Queued`].
+    pub not_made_yet: bool,
 }
 
 /// Why nothing was done.
@@ -665,6 +668,45 @@ fn changeable(db: &StateDb, file_id: &str) -> rusqlite::Result<Option<(FileContr
     Ok((row.status != FileStatus::Trashing).then_some((contract, row)))
 }
 
+/// The id the row of `file_id` has now: the one its create landed as, when that is another than it was made under.
+fn row_id_of(db: &StateDb, file_id: &str) -> rusqlite::Result<String> {
+    Ok(db.resolve_alias(file_id)?.unwrap_or_else(|| file_id.to_string()))
+}
+
+/// The queued writes of `file_id`'s content, oldest first: each op's id and whether it makes the file.
+fn content_writes(db: &StateDb, file_id: &str) -> rusqlite::Result<Vec<(String, bool)>> {
+    use crate::state_db::OperationKind;
+    Ok(db
+        .list_operations_for_file(file_id)?
+        .into_iter()
+        .filter(|op| matches!(op.kind, OperationKind::UploadFile | OperationKind::UploadVersion))
+        .map(|op| {
+            let raw = op.metadata_json.as_deref().unwrap_or_default();
+            let metadata = serde_json::from_str::<serde_json::Value>(raw).unwrap_or_default();
+            let makes = metadata["operation"] == "create_file";
+            (op.op_id, makes)
+        })
+        .collect())
+}
+
+/// The newest write of `file_id`, a file of the account's own whose create still waits in the queue on this PC (also one
+/// that is held back). `None`: it is made, or its create carries no write of this code. The caller read that the file has
+/// no version, and that it is not in a folder somebody else shared.
+fn waits_for_its_create(db: &StateDb, file_id: &str) -> rusqlite::Result<Option<StagedSaveSource>> {
+    let Some(save) = db.staged_save_source(file_id)? else {
+        return Ok(None);
+    };
+    Ok(content_writes(db, file_id)?.iter().any(|(_, makes)| *makes).then_some(save))
+}
+
+/// `save` is a file's create with the bytes it was made with: every text of that file began from it. A later save that
+/// took a create's role says whether it changed the name, which a create never does.
+fn is_the_create(save: &StagedSaveSource) -> bool {
+    save.metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata["operation"] == "create_file" && metadata["name_changed"].is_null())
+}
+
 /// How a save goes on in the own file its words went to before.
 enum GoesOn {
     /// What went there is the newest of that file: the save goes after it while it waits, else on the version it became.
@@ -721,22 +763,33 @@ impl<C: CredentialStores> Engine<C> {
         let read = state
             .with(|db| {
                 settle_carried(&self.acct.viewer_saves, db, file_id, session, opening);
-                let contract = db.get_file_contract_state(file_id)?;
+                let at = row_id_of(db, file_id)?;
+                let mut contract = db.get_file_contract_state(&at)?;
+                let new = contract.as_ref().is_some_and(|contract| contract.current_version <= 0);
+                let in_share = new && db.is_new_in_share(&at)?;
+                let mut not_made_yet = false;
+                if new && !in_share {
+                    match waits_for_its_create(db, &at)? {
+                        Some(save) => {
+                            not_made_yet = true;
+                            self.begins_from_its_create(db, session, file_id, opening, &save)?;
+                        }
+                        // Its create may have landed since the version was read.
+                        None => contract = db.get_file_contract_state(&row_id_of(db, file_id)?)?,
+                    }
+                }
                 let own = contract.as_ref().is_some_and(|contract| {
                     own_versions(&self.acct.viewer_saves, file_id, session, opening, |queued| {
                         landed_version(db, file_id, queued)
                     })
                     .contains_key(&contract.current_version)
                 });
-                let new = contract.as_ref().is_some_and(|contract| contract.current_version <= 0);
-                let only_here = new
-                    && db.is_new_in_share(file_id)?
-                    && db.staged_save_source(file_id)?.is_some_and(|save| !save.parked);
-                Ok::<_, rusqlite::Error>((contract, own, only_here))
+                let only_here = in_share && db.staged_save_source(&at)?.is_some_and(|save| !save.parked);
+                Ok::<_, rusqlite::Error>((contract, own, only_here, not_made_yet))
             })
             .map_err(|_| EditRefused::NotSignedIn)?
             .map_err(|_| EditRefused::Unavailable)?;
-        let (contract, own, only_here) = read;
+        let (contract, own, only_here, not_made_yet) = read;
         let contract = contract.ok_or(EditRefused::Unavailable)?;
         Ok(EditFacts {
             version: contract.current_version,
@@ -745,7 +798,59 @@ impl<C: CredentialStores> Engine<C> {
             can_trash: contract.can_write() && !contract.is_share_root(),
             own,
             only_here,
+            not_made_yet,
         })
+    }
+
+    /// The first look of the opening `opening` at a file that is not made yet: what it shows began from the create that
+    /// waits, so the opening carries that write on, and the version it lands as is the opening's own. Its saves go after
+    /// it while nothing else is queued; a save that waits behind it too is carried on by the open that reads its bytes
+    /// ([`Self::continue_unsent_save`]). Nothing when the opening knows a save already. `save`: the file's newest write.
+    fn begins_from_its_create(
+        &self,
+        db: &StateDb,
+        session: SessionGeneration,
+        file_id: &str,
+        opening: u64,
+        save: &StagedSaveSource,
+    ) -> rusqlite::Result<()> {
+        let store = &self.acct.viewer_saves;
+        let fresh = record_of(store, file_id, session, opening, |saves| {
+            saves.queued.is_empty() && saves.carried.is_empty()
+        });
+        if fresh != Some(true) || !store.ops_of(file_id, opening).is_empty() {
+            return Ok(());
+        }
+        let writes = content_writes(db, &row_id_of(db, file_id)?)?;
+        let Some((create, _)) = writes.into_iter().find(|(_, makes)| *makes) else {
+            return Ok(());
+        };
+        if create == save.op_id {
+            // The create itself, or a save made in the app that took its role. One of another program that did is not
+            // what an older text of the window was typed after.
+            let made_in_app = save.metadata.as_ref().is_some_and(|metadata| metadata["made_in_app"] == true);
+            if made_in_app || is_the_create(save) {
+                self.continue_unsent_save(session, file_id, opening, save);
+            }
+        } else if let Some(write) = db.finder_write(&create)? {
+            let token = crate::write_token::WriteToken {
+                base: 0,
+                write_id: write.write_id,
+            };
+            remember_queued(
+                store,
+                file_id,
+                QueuedSave {
+                    session,
+                    epoch: opening,
+                    base: 0,
+                    op_id: create,
+                    token: Some(token.render()),
+                    elsewhere: false,
+                },
+            );
+        }
+        Ok(())
     }
 
     /// The file came in through a file request: nothing is written over it. Local state only. A worker's.
@@ -822,38 +927,43 @@ impl<C: CredentialStores> Engine<C> {
                 base: save.base,
                 op_id: save.op_id.clone(),
                 token: Some(token),
-                elsewhere: !save.metadata.as_ref().is_some_and(|metadata| metadata["made_in_app"] == true),
+                // Nothing of the file is older than its create, whoever made it: no text of the file can have missed it.
+                elsewhere: !is_the_create(save)
+                    && !save.metadata.as_ref().is_some_and(|metadata| metadata["made_in_app"] == true),
             },
         )
     }
 
-    /// The write a save of the opening `opening` goes after when the opening has no queued save of its own, for a new file
-    /// in a folder somebody else shared, whose writes stay in the queue: the file's own create while nothing else is
-    /// queued for its content, or a save the window made before a lock. The opening carries it on. `None`: any other file,
-    /// or the newest write is somebody else's.
-    fn write_that_stays_here(
+    /// The write a save of the opening `opening` goes after when the opening has no queued save of its own, for a file the
+    /// server does not have: its own create while nothing else is queued for its content, or a save the window made before
+    /// a lock. In a folder somebody else shared those writes stay in the queue; in the account's own they wait for the
+    /// create, and one that is held back counts too (the save takes its role, `state_db/ops.rs`). The opening carries it
+    /// on. `None`: any other file, or the newest write is somebody else's. `at`: the id of the file's row.
+    fn write_not_made_yet(
         &self,
         state: &super::owned_state::OwnedState<'_>,
         session: SessionGeneration,
         file_id: &str,
+        at: &str,
         opening: u64,
     ) -> Option<String> {
-        use crate::state_db::OperationKind;
         let own = self.acct.viewer_saves.ops_of(file_id, opening);
         let read = state.with(|db| {
-            if !db.is_new_in_share(file_id)? {
-                return Ok(None);
-            }
-            let Some(save) = db.staged_save_source(file_id)?.filter(|save| !save.parked) else {
+            let in_share = db.is_new_in_share(at)?;
+            let waits = if in_share {
+                db.staged_save_source(at)?.filter(|save| !save.parked)
+            } else if db.get_file_contract_state(at)?.is_some_and(|contract| contract.current_version <= 0) {
+                waits_for_its_create(db, at)?
+            } else {
+                None
+            };
+            let Some(save) = waits else {
                 return Ok(None);
             };
-            let writes: Vec<String> = db
-                .list_operations_for_file(file_id)?
-                .into_iter()
-                .filter(|op| matches!(op.kind, OperationKind::UploadFile | OperationKind::UploadVersion))
-                .map(|op| op.op_id)
-                .collect();
-            let follows = own.contains(&save.op_id) || writes == [save.op_id.as_str()];
+            let writes = content_writes(db, at)?;
+            let alone = matches!(writes.as_slice(), [(only, _)] if *only == save.op_id);
+            let follows =
+                own.contains(&save.op_id) || (alone && (in_share || (own.is_empty() && is_the_create(&save))));
             Ok::<_, rusqlite::Error>(follows.then_some(save))
         });
         let save = read.ok()?.ok()??;
@@ -1090,14 +1200,32 @@ impl<C: CredentialStores> Engine<C> {
         if state.session() != session {
             return Err(EditRefused::NotSignedIn);
         }
-        let (contract, row) = state
-            .with(|db| changeable(db, file_id))
+        // `at`: the id of the row, which is another than the window's when the file's create landed under a new one.
+        // `making`: the newest write of a file whose create still waits here.
+        let (at, contract, row, making) = state
+            .with(|db| {
+                let at = row_id_of(db, file_id)?;
+                let Some((contract, row)) = changeable(db, &at)? else {
+                    return Ok(None);
+                };
+                if contract.current_version > 0 || db.is_new_in_share(&at)? {
+                    return Ok(Some((at, contract, row, None)));
+                }
+                if let Some(save) = waits_for_its_create(db, &at)? {
+                    return Ok(Some((at, contract, row, Some(save))));
+                }
+                // Its create may have landed since the version was read.
+                let at = row_id_of(db, file_id)?;
+                Ok::<_, rusqlite::Error>(changeable(db, &at)?.map(|(contract, row)| (at, contract, row, None)))
+            })
             .map_err(|_| EditRefused::NotSignedIn)?
             .map_err(|_| EditRefused::Unavailable)?
             .ok_or(EditRefused::Gone)?;
         if !contract.can_write() {
             return Err(EditRefused::ReadOnly);
         }
+        // No version yet: whatever the window calls the one it shows, the save is made from none.
+        let base = if making.is_some() { 0 } else { base };
         // The viewer's own earlier save, once landed, moved the version to the one it became: that is not another
         // device. A version past it is.
         let saves = &self.acct.viewer_saves;
@@ -1126,8 +1254,8 @@ impl<C: CredentialStores> Engine<C> {
         }
         let path = row.path.trim_matches('/').to_string();
         let leaf = path.rsplit('/').next().unwrap_or(&path).to_string();
-        let target = FinderWriteTarget {
-            file_id: Some(file_id.to_string()),
+        let mut target = FinderWriteTarget {
+            file_id: Some(at.clone()),
             parent_id: contract.parent_id.clone(),
             filename: leaf,
             rel_path: Some(path),
@@ -1154,7 +1282,16 @@ impl<C: CredentialStores> Engine<C> {
                 .map(|token| token.write_id)
         })
         .flatten()
-        .or_else(|| self.write_that_stays_here(&state, session, file_id, opening));
+        .or_else(|| self.write_not_made_yet(&state, session, file_id, &at, opening));
+        // Named by its write, not by a version: the save goes after the create while that waits, and over the version it
+        // became when it lands before the accept.
+        if let Some(save) = making.as_ref().filter(|save| own_write.as_deref() == Some(save.write_id.as_str())) {
+            let token = crate::write_token::WriteToken {
+                base: save.token_base,
+                write_id: save.write_id.clone(),
+            };
+            target.base_version_identifier = Some(token.render());
+        }
         let chain = own_write.map_or(ChainAfter::Nothing, ChainAfter::Only);
         // A save this opening made that the server refused is replaced by this one, in the accept's transaction.
         let replaces = saves.ops_of(file_id, opening);
@@ -1163,7 +1300,7 @@ impl<C: CredentialStores> Engine<C> {
             let api = Arc::new(ApiClient::new(self.config.api_base.clone(), token, *key));
             let written = EngineBridge::new(self.identity, db.clone(), api)
                 .with_chain_after(chain)
-                .with_superseded(file_id, replaces)
+                .with_superseded(&at, replaces)
                 .queue_modify_for_save(target, held.as_ref(), bytes, seal_kind);
             // Refused behind an earlier write: ONE read, after the refused accept, picks which refusal it is (held
             // back, or not sent yet). For the words alone: nothing was stored either way, so a change between the
@@ -1171,7 +1308,7 @@ impl<C: CredentialStores> Engine<C> {
             let write = written.map_err(|error| {
                 if error.downcast_ref::<BehindAnotherWrite>().is_none() {
                     EditRefused::Failed
-                } else if viewer_edit_held::earlier_change_is_held(&db, file_id) {
+                } else if viewer_edit_held::earlier_change_is_held(&db, &at) {
                     EditRefused::EarlierChangeHeld
                 } else {
                     EditRefused::EarlierChangeNotSent
@@ -1214,13 +1351,13 @@ impl<C: CredentialStores> Engine<C> {
         // copy and may fetch it). A sealed save has no plain staged copy to serve; its place follows the landing.
         #[cfg(target_os = "windows")]
         if seal_kind.is_none() {
-            self.place_follows(&state, file_id, &queued, bytes);
+            self.place_follows(&state, &at, &queued, bytes);
         }
         let queued_ms = began.elapsed().as_millis() as u64;
         tracing::info!(queued_after_ms = queued_ms, "viewer save queued");
         // A new item in a folder somebody else shared is not sent yet (`state_db/new_in_share.rs`): the save is stored
         // here with it, and there is no upload to wait for or to speak of.
-        match state.with(|db| db.is_new_in_share(file_id)) {
+        match state.with(|db| db.is_new_in_share(&at)) {
             Ok(Ok(true)) => return Ok(SaveEnd::OnlyHere { base }),
             Ok(_) => {}
             Err(_) => {
@@ -1228,12 +1365,24 @@ impl<C: CredentialStores> Engine<C> {
                 return Ok(SaveEnd::Queued { base });
             }
         }
+        // The file itself is not made yet: the save waits behind its create, and nobody waits for either. Both are sent
+        // from here when they can be.
+        if making.is_some() {
+            if self.is_syncing() && self.link_failure().is_none() {
+                self.send_in_background(&asking, &at);
+                if local_first {
+                    self.watch_landing(&state, file_id, queued, asking, bytes, began, queued_ms);
+                }
+            }
+            self.nudge_runner();
+            return Ok(SaveEnd::Queued { base });
+        }
         // mac-247: sent from here, at once. The runner's nudge waits for its loop (a tick of minutes, a second between
         // steps: a 6 KB save took 1 s on a quiet engine and 10 s on a busy one). The runner's own step skips the op
         // while this one sends it, and picks it up again if this send fails.
         if local_first && self.is_syncing() && self.link_failure().is_none() {
             // The answer is given here: the upload runs on the runtime, and its landing is watched there.
-            self.send_in_background(&asking, file_id);
+            self.send_in_background(&asking, &at);
             self.nudge_runner();
             if let Ok(mut last) = LAST_SAVE_MS.lock() {
                 *last = (queued_ms, 0);
@@ -1242,7 +1391,7 @@ impl<C: CredentialStores> Engine<C> {
             return Ok(SaveEnd::Uploading { base });
         }
         if !local_first {
-            self.send_now(&asking, file_id);
+            self.send_now(&asking, &at);
         }
         self.nudge_runner();
         // Wait, bounded, for the upload to land: the op leaves the queue, and the version it became is the one the
@@ -1264,7 +1413,7 @@ impl<C: CredentialStores> Engine<C> {
         };
         while self.is_syncing() && Instant::now() < deadline {
             use viewer_edit_landing::{look_with_head, Fate};
-            match state.with(|db| look_with_head(db, file_id, &queued, base, head)) {
+            match state.with(|db| look_with_head(db, &at, &queued, base, head)) {
                 // The server refused it before: it is not sent by itself.
                 Err(_) | Ok(Err(_)) if parked_stale => {
                     forget();
@@ -1313,7 +1462,7 @@ impl<C: CredentialStores> Engine<C> {
                     if asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                         asked = Some(Instant::now());
                         head = self
-                            .server_head(&asking.0, &asking.1, file_id)
+                            .server_head(&asking.0, &asking.1, &at)
                             .filter(|(v, _)| *v > base);
                         if head.is_some() {
                             continue;

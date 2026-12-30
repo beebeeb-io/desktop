@@ -644,6 +644,7 @@ impl ViewerEngine for TestEngine {
             can_trash: true,
             own: s.own,
             only_here: false,
+            not_made_yet: false,
         })
     }
 

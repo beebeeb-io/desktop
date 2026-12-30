@@ -823,9 +823,10 @@ fn a_new_document_opens_in_the_editor_before_its_upload_lands_and_ctrl_s_saves_i
 
 /// w36 (the owner's PC): the upload of a New document took minutes to land, so the wait for it ran out and the document came
 /// up as the read-only viewer, also when opened again. A document made here opens in the editor with NO upload pass
-/// at all, a save pressed then stores nothing and says why, and once the upload landed the save stores a new version.
+/// at all, two saves pressed then are stored on this PC behind the document's own upload, and with a connection the file
+/// has the last words as its version 2.
 #[test]
-fn a_new_document_whose_upload_never_ran_opens_in_the_editor_and_saves_once_it_landed() {
+fn a_new_document_whose_upload_never_ran_opens_in_the_editor_and_its_saves_wait_behind_it() {
     let mut w = window("new-unlanded");
     w.sign_in();
     let source = (w.make)();
@@ -859,11 +860,33 @@ fn a_new_document_whose_upload_never_ran_opens_in_the_editor_and_saves_once_it_l
         w.helper.asked_count("save") == 1
     });
     w.helper.saved(&edited_version(), 1);
-    // The document's own upload lands while the save waits for it.
-    assert_eq!(w.upload(), 1, "the new document was sent");
+    // Nothing was sent, and nobody waits for it: the save is on this PC.
     w.until("the save answered", |w| w.edit() == Some((false, false, None)));
-    let said = w.toast().unwrap_or_default();
-    assert!(said.starts_with("Saved"), "the window says it is saved: {said:?}");
+    assert_eq!(
+        w.toast().as_deref(),
+        Some(crate::frames::office::edit::save::QUEUED_TOAST),
+        "stored here, sent later"
+    );
+
+    // Typing goes on, and a second save takes the first one's place.
+    w.helper.answer(HostEdit::Edited(Box::new(edited(2, Dirty::All))));
+    w.until("the next edit is unsaved", |w| w.edit().is_some_and(|edit| edit.0));
+    w.ctrl('s');
+    w.until("the helper is asked for the bytes again", |w| {
+        w.helper.asked_count("save") == 2
+    });
+    w.helper.saved(&edited_version(), 2);
+    w.until("the second save answered", |w| w.edit() == Some((false, false, None)));
+
+    // The connection is back: the document, then the last words.
+    let sent = (0..4).map(|_| w.upload()).sum::<usize>();
+    assert_eq!(sent, 2, "the new document and one save were sent");
+    w.until("the window is on the version that landed", |w| {
+        w.rt.state.viewer.ui.as_ref().is_some_and(|ui| ui.file.version == 2)
+    });
+    let ui = w.rt.state.viewer.ui.as_ref().expect("the document is open");
+    assert!(ui.dialog.is_none() && ui.file.newer.is_none(), "no question about its own version");
+    assert_eq!(w.account.item_state(&ui.file.id).map(|state| state.0), Some(2));
 }
 
 /// A lock before any snapshot timer fired: the host's flush seals the typed text through the door the editor registered

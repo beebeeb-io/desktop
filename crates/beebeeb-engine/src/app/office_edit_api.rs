@@ -5,7 +5,8 @@
 //! - [`Engine::save_office_for`]: the bytes as the file's next version, bound to the version they were edited from.
 //!   It is [`Engine::save_text_for`]'s sibling and shares its body (`save_bytes_for`): the same opening epoch, the same
 //!   [`SaveEnd::Conflict`] (a version past `base` is the person's choice, never overwritten), the same chain rule
-//!   behind an unsent write, the same one write path every local edit takes, the same land wait.
+//!   behind an unsent write, the same one write path every local edit takes. A save of a document whose create still
+//!   waits in the queue is stored behind it and answered [`SaveEnd::Queued`].
 //! - [`Engine::save_office_copy_for`]: Keep both, under the Keep-both name every conflict copy takes.
 //! - [`Engine::save_office_at_the_top_for`]: a new file at the account's own top level, for a document that is not here or
 //!   can not be changed any more.
