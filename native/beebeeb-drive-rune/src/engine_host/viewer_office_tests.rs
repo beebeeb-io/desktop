@@ -1780,6 +1780,34 @@ fn an_edited_keeps_the_pictures_it_names_on_screen_until_the_new_ones_land() {
     assert!(view.picture(page_key(2)).is_some());
 }
 
+/// A refused slide change comes with the editor's own count and the change that waits after it, whatever an answer in
+/// between made of the window's count.
+#[test]
+fn a_refused_slide_change_comes_with_the_decks_own_count() {
+    use crate::frames::office::edit::slide::{self, Sent};
+    let fake = Fake::default();
+    let mut view = editing_view(&fake, EditKind::Pptx, pages(3));
+    let new_slide = |view: &mut OfficeView, count: u32| {
+        slide::sending_for_test(Sent {
+            count,
+            current: count,
+            delta: 1,
+        });
+        assert!(view.edit(EditOp::NewSlide { layout: None }));
+        fake.id_of("edit")
+    };
+    assert!(view.edit(typed()));
+    let refused = new_slide(&mut view, 3);
+    new_slide(&mut view, 4);
+    fake.answer(HostEdit::Edited(Box::new(edited(1, Dirty::Rects(vec![page_rect(0)])))));
+    fake.answer(HostEdit::Failed {
+        id: refused,
+        too_large: false,
+    });
+    view.poll();
+    assert_eq!(slide::refused_counts(), [4], "three slides, and the one that waits");
+}
+
 #[test]
 fn what_was_asked_before_an_edit_is_not_drawn_after_it() {
     let fake = Fake::default();

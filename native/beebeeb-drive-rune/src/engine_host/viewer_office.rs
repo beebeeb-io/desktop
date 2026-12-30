@@ -1844,7 +1844,8 @@ impl OfficeView {
                         self.model.get_mut().not_renamed(id);
                         if let Some(at) = self.tools.iter().position(|(tool, _)| *tool == id) {
                             if let Some((_, Some(sent))) = self.tools.remove(at) {
-                                slide_edit::refused(sent);
+                                let count = self.slides_without(&sent, at);
+                                slide_edit::refused(sent, count);
                             }
                             self.edit_out.push_back(EditAnswer::NotDone);
                         } else if let Some(at) = self.typed.iter().position(|(sent, _)| *sent == id) {
@@ -2393,6 +2394,17 @@ impl OfficeView {
         }
         model.sizes = sizes;
         model.dirty = true;
+    }
+
+    /// How many slides the deck has without the refused change `sent`, which was pressed before the tools from `later` on:
+    /// the editor's own count, and the slide changes among those tools, which are answered after it.
+    fn slides_without(&self, sent: &slide_edit::Sent, later: usize) -> u32 {
+        let known = match &self.model.borrow().body {
+            Body::Deck(deck) => deck.view.count,
+            _ => sent.count,
+        };
+        let waiting = self.tools.iter().skip(later).filter_map(|(_, sent)| sent.as_ref());
+        waiting.fold(known, |count, sent| count.saturating_add_signed(sent.delta)).max(1)
     }
 
     fn recount_deck(&mut self, count: u32) {

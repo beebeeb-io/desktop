@@ -81,19 +81,12 @@ pub(crate) struct Sent {
     pub(crate) count: u32,
     pub(crate) current: u32,
     pub(crate) delta: i32,
-    /// The helper's count generation when this change was sent: a helper count from a later answer wins.
-    helper_gen: u64,
 }
 
 /// A slide change the editor refused, until the poll puts the deck back ([`settle`]).
 struct Refused {
     sent: Sent,
-}
-
-/// The helper's own count from its last answer that had one, and how many such answers came.
-#[derive(Clone, Copy, Default)]
-struct HelperCount {
-    generation: u64,
+    /// How many slides the deck has without it.
     count: u32,
 }
 
@@ -102,8 +95,6 @@ thread_local! {
     static SENDING: RefCell<Option<Sent>> = const { RefCell::new(None) };
     /// Slide changes the editor refused, oldest first, until the poll takes them back ([`settle`]).
     static REFUSED: RefCell<VecDeque<Refused>> = const { RefCell::new(VecDeque::new()) };
-    /// The helper's own slide count, when an answer had one.
-    static HELPER: RefCell<HelperCount> = const { RefCell::new(HelperCount { generation: 0, count: 0 }) };
 }
 
 /// What one of the four slide changes does to the deck's count; `None`: not one of them.
@@ -126,18 +117,31 @@ pub(crate) fn sending() -> Option<Sent> {
     SENDING.with(|sending| sending.borrow_mut().take())
 }
 
-/// The helper's answer had a slide count: it wins over any count worked out from the presses.
+/// The helper's answer had a slide count: it wins over the one a refusal still waiting for the poll came with.
 pub(crate) fn helper_count(count: u32) {
-    HELPER.with(|h| {
-        let mut h = h.borrow_mut();
-        h.generation = h.generation.wrapping_add(1);
-        h.count = count;
+    REFUSED.with(|refused| {
+        if let Some(last) = refused.borrow_mut().back_mut() {
+            last.count = count;
+        }
     });
 }
 
-/// A slide change was refused: put back what the deck had ([`settle`]).
-pub(crate) fn refused(sent: Sent) {
-    REFUSED.with(|refused| refused.borrow_mut().push_back(Refused { sent }));
+/// A slide change was refused: put back what the deck had ([`settle`]). `count`: how many slides the deck has, by the
+/// editor's own count and the changes it did not answer yet; never worked out from what the window counted, which an
+/// answer in between may have set back already.
+pub(crate) fn refused(sent: Sent, count: u32) {
+    REFUSED.with(|refused| refused.borrow_mut().push_back(Refused { sent, count }));
+}
+
+/// Tests of the engine's view: the slide change it is handed next, and the counts its refusals came with.
+#[cfg(test)]
+pub(crate) fn sending_for_test(sent: Sent) {
+    SENDING.with(|sending| *sending.borrow_mut() = Some(sent));
+}
+
+#[cfg(test)]
+pub(crate) fn refused_counts() -> Vec<u32> {
+    REFUSED.with(|refused| refused.borrow().iter().map(|r| r.count).collect())
 }
 
 /// The document is closed: nothing of its refusals stays here.
@@ -146,32 +150,19 @@ pub(crate) fn clear_refused() {
     SENDING.with(|sending| *sending.borrow_mut() = None);
 }
 
-/// Put back the slides a refused change had moved on: the count it had (by one, over the slides there are now, or
-/// the helper's own count when its answer had one since) and the slide the person was on. Newest refusal first, so
-/// an older one puts the slide back furthest. One call per refused change. `true`: something changed.
+/// Put back the slides a refused change had moved on: the count the newest refusal came with, and the slide the person
+/// was on before the oldest. `true`: something changed.
 pub(crate) fn settle(ui: &mut viewers::Ui) -> bool {
     let refused: Vec<Refused> = REFUSED.with(|refused| refused.borrow_mut().drain(..).collect());
-    if refused.is_empty() {
+    let (Some(oldest), Some(newest)) = (refused.first(), refused.last()) else {
         return false;
-    }
+    };
     let Body::Deck(deck) = &mut ui.file.body else {
         return false;
     };
-    let helper = HELPER.with(|h| *h.borrow());
-    let mut changed = false;
-    for r in refused.into_iter().rev() {
-        let count = if helper.generation > r.sent.helper_gen {
-            helper.count.max(1)
-        } else {
-            (i64::from(deck.view.count) - i64::from(r.sent.delta)).max(1) as u32
-        };
-        let current = r.sent.current.min(count).max(1);
-        deck.set_count(count);
-        deck.go(current);
-        debug_assert!(r.sent.count >= 1 && r.sent.current >= 1);
-        changed = true;
-    }
-    changed
+    deck.set_count(newest.count);
+    deck.go(oldest.sent.current);
+    true
 }
 
 /// Hand one edit to the open file's editor. `false`: there is none or it did not take it.
@@ -183,12 +174,10 @@ pub fn send(s: &mut State, op: EditOp) -> bool {
     let id = id.to_string();
     let slides_change = delta.is_some();
     if let (Some(delta), Some(l)) = (delta, before) {
-        let helper_gen = HELPER.with(|h| h.borrow().generation);
         let sent = Sent {
             count: l.count,
             current: l.current,
             delta,
-            helper_gen,
         };
         SENDING.with(|sending| *sending.borrow_mut() = Some(sent));
     }

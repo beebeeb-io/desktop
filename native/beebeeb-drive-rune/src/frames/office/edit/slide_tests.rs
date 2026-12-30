@@ -70,7 +70,7 @@ impl ViewerSource for EditSource {
                 (true, None) => {}
                 (false, sent) => {
                     if let Some(sent) = sent {
-                        refused(sent);
+                        refused(sent, sent.count);
                     }
                     log.answers.push_back(EditAnswer::NotDone);
                 }
@@ -961,7 +961,8 @@ fn office_slides_edit_a_refused_change_after_one_that_worked_keeps_the_new_count
         let mut log = log.borrow_mut();
         let pending: Vec<super::Sent> = std::mem::take(&mut log.pending_refusals);
         for sent in pending {
-            refused(sent);
+            // As the engine's view counts: its own slides, and the change that waits for its answer.
+            refused(sent, sent.count + 1);
         }
         log.answers.push_back(EditAnswer::NotDone);
     }
@@ -989,7 +990,7 @@ fn office_slides_edit_the_helpers_count_wins_over_a_put_back() {
         let mut log = log.borrow_mut();
         let pending: Vec<super::Sent> = std::mem::take(&mut log.pending_refusals);
         for sent in pending {
-            refused(sent);
+            refused(sent, sent.count);
         }
         log.answers.push_back(EditAnswer::NotDone);
         log.answers.push_back(EditAnswer::Edited(e));
