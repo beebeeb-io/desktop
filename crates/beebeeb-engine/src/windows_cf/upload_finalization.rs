@@ -253,12 +253,16 @@ fn now_secs() -> i64 {
         .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// One line in `sent_while_open` for `file_id`: the version the account has, and the size and modified time the staged
-/// copy had when the file was saved (the file system's own steps).
+/// One line in `sent_while_open` for `file_id`, with the size and time of its staged copy ([`note_sent_with`]).
 pub(super) fn note_sent_while_open(db: &StateDb, file_id: &str, staged: &Path) {
-    let Some((modified_ticks, size_bytes)) = super::poison::content_key(staged) else {
-        return;
-    };
+    if let Some(sent) = super::poison::content_key(staged) {
+        note_sent_with(db, file_id, sent);
+    }
+}
+
+/// One line in `sent_while_open` for `file_id`: the version the account has, and the modified time and size its staged
+/// copy had, which are the file's when it was saved (the file system's own steps, `poison::content_key`).
+pub(super) fn note_sent_with(db: &StateDb, file_id: &str, (modified_ticks, size_bytes): (i64, i64)) {
     let version = match db.get_file_contract_state(file_id) {
         Ok(Some(contract)) => contract.current_version,
         Ok(None) => return,

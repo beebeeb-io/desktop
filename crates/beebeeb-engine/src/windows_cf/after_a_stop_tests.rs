@@ -146,7 +146,7 @@ mod sent_while_open_on_a_sync_root {
     use crate::state_db::{
         FileContractState, FileEntry, FileStatus, ItemKind, Namespace, PinState, SentWhileOpen,
     };
-    use crate::windows_cf::{placeholders, upload_finalization};
+    use crate::windows_cf::{own_save, placeholders, upload_finalization};
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use windows::core::PCWSTR;
@@ -282,6 +282,7 @@ mod sent_while_open_on_a_sync_root {
             unsafe {
                 let _ = CfDisconnectSyncRoot(self.key);
             }
+            let _ = crate::windows_cf::unregister_any_sync_root(&self.root);
         }
     }
 
@@ -324,6 +325,57 @@ mod sent_while_open_on_a_sync_root {
         assert!(root.lines().is_empty(), "a newer save took the line");
     }
 
+    /// The landing of a new version of a file the account had already.
+    #[test]
+    fn a_landing_notes_a_file_a_program_has_open_and_not_one_it_marked() {
+        let root = Root::connected();
+        let good = server_bytes(8);
+        let path = root.add_file("held.doc", &good, &good, 3, false);
+        let sent = poison::content_key(&path);
+        let held = std::fs::File::open(&path).unwrap();
+        own_save::after_landing(&root.db, &root.root, "held.doc", true, sent);
+        drop(held);
+        let lines = root.lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].version, 3);
+        assert_eq!(Some((lines[0].modified_ticks, lines[0].size_bytes)), sent);
+
+        let path = root.add_file("closed.doc", &good, &good, 1, false);
+        own_save::after_landing(&root.db, &root.root, "closed.doc", true, poison::content_key(&path));
+        assert_eq!(placeholders::placeholder_in_sync(&path), Some(true));
+        assert_eq!(root.lines().len(), 1, "a file that was marked gets no line");
+    }
+
+    /// A program that saves by replacing the file leaves an ordinary one.
+    #[test]
+    fn an_ordinary_file_with_zeros_at_its_end_is_emptied_too() {
+        let root = Root::connected();
+        let good = server_bytes(9);
+        let path = root.add_file("replaced.doc", &good, &good, 1, false);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, cut_short(&good)).unwrap();
+        root.note("replaced.doc", 1, &path);
+        at_start(&root.db, &root.root);
+        assert_eq!(root.status("replaced.doc"), FileStatus::CloudOnly);
+        assert!(!placeholders::fully_on_disk(&path), "the next read fetches it whole");
+        assert!(root.lines().is_empty());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_emptied_now_stays_as_it_is() {
+        let root = Root::connected();
+        let good = server_bytes(10);
+        let path = root.add_file("busy.doc", &cut_short(&good), &good, 1, false);
+        root.note("busy.doc", 1, &path);
+        let held = std::fs::File::open(&path).unwrap();
+        at_start(&root.db, &root.root);
+        drop(held);
+        assert_eq!(placeholders::placeholder_in_sync(&path), Some(false), "not marked");
+        assert_eq!(root.status("busy.doc"), FileStatus::Local);
+        assert_eq!(std::fs::read(&path).unwrap(), cut_short(&good));
+        assert_eq!(root.lines().len(), 1, "the next start looks again");
+    }
+
     #[test]
     fn a_file_with_another_time_is_left_alone() {
         let root = Root::connected();
@@ -362,7 +414,7 @@ mod sent_while_open_on_a_sync_root {
     }
 
     #[test]
-    fn a_file_that_is_the_agreed_content_ends_in_sync_and_stays() {
+    fn a_file_that_is_the_agreed_content_stays() {
         let root = Root::connected();
         // The agreed content itself ends in zeros: it is not a cut-short file.
         let good = cut_short(&server_bytes(5));

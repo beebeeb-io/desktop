@@ -882,13 +882,19 @@ impl EngineBridge {
         {
             let write_keyed = claim.and_then(|c| c.write.as_ref()).is_some();
             let place_holds_it = landed.place_held_the_write || !write_keyed;
+            // The time and size of a copy made from the file in the sync folder are the file's. Read here: the copy
+            // goes below.
+            let sent = payload_path
+                .as_deref()
+                .filter(|_| !write_keyed)
+                .and_then(|copy| crate::windows_cf::poison::content_key(Path::new(copy)));
             let (db, root, file_id) = (
                 self.db.clone(),
                 sync_root.to_path_buf(),
                 server_file_id.as_str().to_string(),
             );
             tokio::task::spawn_blocking(move || {
-                crate::windows_cf::own_save::after_landing(&db, &root, &file_id, place_holds_it)
+                crate::windows_cf::own_save::after_landing(&db, &root, &file_id, place_holds_it, sent)
             });
         }
         self.record_transfer_done(

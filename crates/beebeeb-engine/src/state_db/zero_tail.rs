@@ -184,7 +184,8 @@ impl StateDb {
     }
 
     /// One line for `file_id` in `sent_while_open` (a newer send of the same file replaces it): the version the account
-    /// has, the size and modified time the file had when it was staged, and when it was sent.
+    /// has, the size and modified time the file had when it was staged, and when it was sent. The same send told again
+    /// writes nothing.
     pub fn record_sent_while_open(&self, line: &SentWhileOpen) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         conn.execute(
@@ -194,7 +195,10 @@ impl StateDb {
                  version = excluded.version,
                  size_bytes = excluded.size_bytes,
                  modified_ticks = excluded.modified_ticks,
-                 sent_at = excluded.sent_at",
+                 sent_at = excluded.sent_at
+             WHERE sent_while_open.version != excluded.version
+                OR sent_while_open.size_bytes != excluded.size_bytes
+                OR sent_while_open.modified_ticks != excluded.modified_ticks",
             params![
                 line.file_id.as_str(),
                 line.version,
@@ -427,6 +431,9 @@ mod tests {
         assert_eq!(lines.len(), 2);
         let a = lines.iter().find(|l| l.file_id == "a").unwrap();
         assert_eq!((a.version, a.sent_at), (2, 1100));
+        // The same send again is the same line.
+        db.record_sent_while_open(&line("a", 2, 1200)).unwrap();
+        assert!(db.sent_while_open().unwrap().contains(&line("a", 2, 1100)));
         // The line goes when the file is marked in sync, a newer save takes its place, or it is looked at.
         assert!(db.forget_sent_while_open("a").unwrap());
         assert!(!db.forget_sent_while_open("a").unwrap());

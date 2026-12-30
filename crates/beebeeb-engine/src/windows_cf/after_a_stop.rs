@@ -4,9 +4,10 @@
 //! - [`at_start`], before the watcher or an upload looks at the sync folder: a file whose save still waits to be sent
 //!   gets its end back from the staged copy of that save, which was flushed and hashed before the queue named it;
 //! - [`looked_at_sent_while_open`], still in [`at_start`] and before the watcher: a file whose own upload landed while
-//!   a program had it open could not be marked in sync then, and is in no other group. When it still has the size and
-//!   time it was staged with and zeros at its end, while the account has exactly that version, it goes the way of
-//!   [`look_again`]: emptied when it is not the agreed content, so the next read fetches it whole;
+//!   a program had it open could not be marked in sync then (and is an ordinary file when that program saves by
+//!   replacing it), and is in no other group. When it still has the size and time it was staged with and zeros at its
+//!   end, while the account has exactly that version, it goes the way of [`look_again`]: emptied when it is not the
+//!   agreed content, so the next read fetches it whole;
 //! - [`look_again`], beside the engine: a file that came here last and is in sync goes through the zero tail repair
 //!   (`repair_zero_tail`), which empties it when it is not the agreed content, so the next read fetches it whole.
 //!
@@ -22,7 +23,7 @@ use std::path::Path;
 
 use windows::Win32::Foundation::HANDLE;
 
-use super::repair_zero_tail::{ZeroTail, repair_tail, tail_is_zero};
+use super::repair_zero_tail::{ZeroTail, repair_sent, repair_tail, tail_is_zero};
 use super::{placeholders, poison};
 use crate::state_db::{
     CameLast, FileStatus, ItemKind, SentWhileOpen, StateDb, ZeroTailCandidate,
@@ -188,7 +189,15 @@ fn looked_at_sent_while_open(db: &StateDb, sync_root: &Path) {
     let (mut looked_at, mut emptied, mut later) = (0usize, 0usize, 0usize);
     for line in &lines {
         looked_at += 1;
-        match look_at_sent_while_open(db, sync_root, line) {
+        let mut outcome = look_at_sent_while_open(db, sync_root, line);
+        for _again in 0..2 {
+            if outcome != ZeroTail::Later("in_use") {
+                break;
+            }
+            std::thread::sleep(TRY_AGAIN_AFTER);
+            outcome = look_at_sent_while_open(db, sync_root, line);
+        }
+        match outcome {
             ZeroTail::Emptied { .. } => emptied += 1,
             ZeroTail::Fine(_) => {}
             ZeroTail::Later(_) => later += 1,
@@ -264,13 +273,6 @@ fn look_at_sent_while_open(db: &StateDb, sync_root: &Path, line: &SentWhileOpen)
         forget_line(db, &line.file_id);
         return ZeroTail::Fine("not_wholly_on_disk");
     }
-    let in_sync = match placeholders::placeholder_in_sync(&place) {
-        Some(in_sync) => in_sync,
-        None => {
-            forget_line(db, &line.file_id);
-            return ZeroTail::Fine("not_a_placeholder");
-        }
-    };
     // The cheap look: only a file whose end reads as zeros is the one a stop cut short.
     let tail_zeros = match std::fs::File::open(&place) {
         Ok(mut file) => match tail_is_zero(&mut file, true) {
@@ -292,39 +294,17 @@ fn look_at_sent_while_open(db: &StateDb, sync_root: &Path, line: &SentWhileOpen)
         forget_line(db, &line.file_id);
         return ZeroTail::Fine("has_its_end");
     }
-    // The file was never marked in sync (that is why it has a line); the platform empties only a placeholder in sync.
-    // This is done only for the file with the line's size and time, zeros at its end, and the account's own version.
-    let mut marked = false;
-    if !in_sync {
-        if placeholders::mark_in_sync_without_data_access(&place).is_err() {
-            return ZeroTail::Later("in_sync");
-        }
-        marked = true;
-    }
     let candidate = ZeroTailCandidate {
         file_id: line.file_id.clone(),
         path: row.path.clone(),
         size_bytes: line.size_bytes,
         local_hash,
     };
-    let outcome = repair_tail(db, &candidate, &place, true);
-    match &outcome {
-        // Emptied: cloud-only again, as `repair_tail` leaves it; the line goes. Agreed content: the mark stands.
-        ZeroTail::Emptied { .. } => forget_line(db, &line.file_id),
-        ZeroTail::Fine("agreed") => forget_line(db, &line.file_id),
-        // Not emptied and not the agreed content: it stays as the landing left it, not in sync; the line was looked at
-        // and goes.
-        ZeroTail::Fine(_) => {
-            if marked {
-                let _ = placeholders::mark_not_in_sync_path(&place);
-            }
-            forget_line(db, &line.file_id);
-        }
-        ZeroTail::Later(_) => {
-            if marked {
-                let _ = placeholders::mark_not_in_sync_path(&place);
-            }
-        }
+    // Its size and time are compared again there, under the handle it is emptied through. A file that is not emptied is
+    // left as it is.
+    let outcome = repair_sent(db, &candidate, &place, (line.modified_ticks, line.size_bytes));
+    if !matches!(outcome, ZeroTail::Later(_)) {
+        forget_line(db, &line.file_id);
     }
     outcome
 }
