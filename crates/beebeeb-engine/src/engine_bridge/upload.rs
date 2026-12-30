@@ -325,18 +325,12 @@ impl EngineBridge {
                         session = Some(previous);
                     }
                     upload_v2::ResumeStep::Restart => {
-                        if same_payload && shared.is_none() && previous.direct && previous.acked_chunks > 0 {
-                            // W292: a direct session goes on its way; the server says at the resume which parts it
-                            // holds (they come back skipped) and the other parts go straight to storage.
-                            tracing::info!(
-                                op_id = %op.op_id,
-                                file_id = %previous.server_file_id,
-                                acked_chunks = previous.acked_chunks,
-                                "upload: the direct session is continued — the server tells which parts it holds"
-                            );
-                            session = Some(previous);
-                        } else if same_payload
+                        // A session keeps its way: the parts of a direct one that are still missing go straight to
+                        // storage, unless this op gave that way up.
+                        let is_given_up = previous.direct && direct_gave_up(&op.op_id);
+                        if same_payload
                             && shared.is_none()
+                            && !is_given_up
                             && let Some(plan) = self.goes_on(&previous, &metadata, payload_path).await?
                         {
                             tracing::info!(
@@ -477,7 +471,7 @@ impl EngineBridge {
                     let members = self.for_members(op.parent_id.as_deref(), place.as_deref());
                     self.owe_member_keys(&members, &proposed_id, crate::owner_keys::publish::Added::Made);
                 }
-                let direct = upload.is_direct();
+                let direct = direct && upload.is_direct();
                 let session = UploadResume {
                     op_id: op.op_id.clone(),
                     payload_path: payload_path_str.clone(),
@@ -541,17 +535,18 @@ impl EngineBridge {
             Ok(completed) => Ok(completed),
             Err(error) => {
                 let error = land_error_to_anyhow(error);
-                // W292: a direct session gave up part-way. The session is abandoned (its plan on disk is forgotten
-                // with it), the op notes that it goes over the API, and the same attempt opens a new session from
-                // the first part. It counts as no failed try.
+                // W292: a direct session gave up part-way. The op notes that it goes over the API, the session is
+                // abandoned (its plan on disk is forgotten with it), and the same attempt opens a new session from
+                // the first part. It counts as no failed try. A replacement's session is ended at the server too: a
+                // file has one upload in flight.
                 if engine_cause::<DirectGaveUp>(&error).is_some() {
                     tracing::info!(
                         op_id = %op.op_id,
                         file_id = %session.server_file_id,
                         "upload: direct transfer gave up — abandoning the session and sending the file over the API"
                     );
-                    self.abandon_upload_session(&session).await?;
                     note_direct_gave_up(&op.op_id);
+                    self.abandon_own_session(&session).await?;
                     continue 'session;
                 }
                 // A new item in somebody else's folder whose session the server ended: the key write is refused without
@@ -1080,10 +1075,9 @@ impl EngineBridge {
             progress.update(payload_total);
             self.stored_completion_name(op, metadata, session, &name_key, shared).await?
         } else {
-            // A v2 writer never continues a stream it did not start: this session is a fresh one, core's plan of it
-            // is here and the writer goes on with the same version, or it is a direct session going on after a
-            // restart: its parts go straight to storage again, and the server says which ones it already holds.
-            let resuming = going_on.is_some() || (session.direct && acked != 0);
+            // A v2 writer never continues a stream it did not start: this session is a fresh one, or core's plan of it
+            // is here and the writer goes on with the same version. That holds for both ways a session is sent.
+            let resuming = going_on.is_some();
             if acked != 0 && !resuming {
                 return Err(anyhow::anyhow!("an upload never continues a persisted session").into());
             }
@@ -1180,6 +1174,10 @@ impl EngineBridge {
             };
             let upload_session_id = session.upload_session_id.as_str();
             let op_id = op.op_id.as_str();
+            // How often a direct part ran out of time, by its number. Its lane sends it again beside fewer others; a
+            // part that used as many links as one part gets sends the file over the API.
+            let late_parts = std::sync::Mutex::new(std::collections::BTreeMap::<u64, u32>::new());
+            let late_parts = &late_parts;
             // Up to four chunks in flight (`chunk_lanes`); each acknowledgement is persisted, in order, before
             // the next chunk is sealed.
             super::chunk_lanes::send_rest_in_lanes(
@@ -1253,7 +1251,20 @@ impl EngineBridge {
                             Err(crate::api_client::DirectUploadFailed::GaveUp) => {
                                 Err(anyhow::Error::new(DirectGaveUp))
                             }
-                            Err(crate::api_client::DirectUploadFailed::Failed(error)) => Err(error),
+                            Err(crate::api_client::DirectUploadFailed::Failed(error)) => {
+                                let is_spent = crate::api_client::line_stalled(&error) && {
+                                    let mut late =
+                                        late_parts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let times = late.entry(chunk_index).or_default();
+                                    *times += 1;
+                                    *times >= beebeeb_core::direct_transfer::MAX_GRANTS_PER_CHUNK
+                                };
+                                if is_spent {
+                                    self.api.note_direct_upload_gave_up();
+                                    return Err(anyhow::Error::new(DirectGaveUp));
+                                }
+                                Err(error)
+                            }
                         }
                     } else {
                         self.api

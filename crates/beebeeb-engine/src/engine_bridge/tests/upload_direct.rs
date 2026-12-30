@@ -4,10 +4,10 @@
 //! session's way (`UploadResume.direct`). A direct session sends every part with `upload_part_direct`
 //! in the same lanes, with the same pace and the same acknowledgements as the API path. When direct
 //! gives up part-way, the session is abandoned and the same attempt opens a new one over the API. A
-//! session that goes on after a restart keeps its way; the server says which parts it already holds
-//! (they come back skipped).
+//! session that goes on after a restart keeps its way and its version: its plan is on disk
+//! (`upload_goes_on`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -61,8 +61,6 @@ struct MockSession {
 }
 
 struct DirectMockState {
-    /// 0: first pass; 1: the server was restarted (parts in `held` are there already).
-    phase: AtomicUsize,
     inits: AtomicUsize,
     sessions: Mutex<HashMap<String, MockSession>>,
 }
@@ -77,25 +75,21 @@ struct DirectMock {
 
 impl DirectMock {
     /// `offer_direct`: discovery offers direct uploads. `give_up_at`: a grant for this index or above
-    /// answers `409 direct_unavailable`. `wait_from`: during the first pass, grants for this index or
-    /// above wait until the phase changes. `held`: parts the server holds after the phase is 1.
-    fn start(offer_direct: bool, give_up_at: Option<u32>, wait_from: Option<u32>, held: Vec<u32>) -> Self {
+    /// answers `409 direct_unavailable`.
+    fn start(offer_direct: bool, give_up_at: Option<u32>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let auth = base_url.trim_start_matches("http://").to_string();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(DirectMockState {
-            phase: AtomicUsize::new(0),
             inits: AtomicUsize::new(0),
             sessions: Mutex::new(HashMap::new()),
         });
-        let held: BTreeSet<u32> = held.into_iter().collect();
         let stop = Arc::new(AtomicBool::new(false));
         let server_requests = Arc::clone(&requests);
         let server_state = Arc::clone(&state);
         let server_stop = Arc::clone(&stop);
-        let server_base = base_url.clone();
         let handle = thread::spawn(move || {
             let started = std::time::Instant::now();
             while !server_stop.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(120) {
@@ -104,17 +98,11 @@ impl DirectMock {
                         stream.set_nonblocking(false).unwrap();
                         let requests = Arc::clone(&server_requests);
                         let state = Arc::clone(&server_state);
-                        let stop = Arc::clone(&server_stop);
                         let auth = auth.clone();
-                        let base = server_base.clone();
-                        let held = held.clone();
                         thread::spawn(move || {
                             let request = read_http_request(&mut stream);
                             requests.lock().unwrap().push(request.clone());
-                            let response = direct_mock_response(
-                                &request, &state, &stop, &auth, &base, offer_direct, give_up_at, wait_from,
-                                &held,
-                            );
+                            let response = direct_mock_response(&request, &state, &auth, offer_direct, give_up_at);
                             let _ = stream.write_all(&response);
                         });
                     }
@@ -134,8 +122,17 @@ impl DirectMock {
         }
     }
 
-    fn set_phase(&self, phase: usize) {
-        self.state.phase.store(phase, Ordering::SeqCst);
+    /// The server has the live direct session `session` of `file_id` already.
+    fn holds_direct_session(&self, session: &str, file_id: &str, size: i64) {
+        self.state.sessions.lock().unwrap().insert(
+            session.to_string(),
+            MockSession {
+                file_id: file_id.to_string(),
+                object: "object-1".to_string(),
+                direct: true,
+                size,
+            },
+        );
     }
 
     fn finish(self) -> Vec<RecordedRequest> {
@@ -145,17 +142,12 @@ impl DirectMock {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn direct_mock_response(
     request: &RecordedRequest,
     state: &DirectMockState,
-    stop: &AtomicBool,
     auth: &str,
-    base: &str,
     offer_direct: bool,
     give_up_at: Option<u32>,
-    wait_from: Option<u32>,
-    held: &BTreeSet<u32>,
 ) -> Vec<u8> {
     let method = request.method.as_str();
     let path = request.path.as_str();
@@ -175,8 +167,15 @@ fn direct_mock_response(
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
         let file_id = body["file_id"].as_str().unwrap_or("server-file").to_string();
         let size = body["file_size_bytes"].as_i64().unwrap_or(0);
-        let chunk_size = body["chunk_size_bytes"].as_i64().unwrap_or(LARGE_CHUNK);
-        let chunk_count = body["chunk_count"].as_i64().unwrap_or(LARGE_PARTS);
+        // The server's answer decides the plan: a large file is four parts here.
+        let (chunk_size, chunk_count) = if size as u64 >= LARGE_SIZE {
+            (LARGE_CHUNK, LARGE_PARTS)
+        } else {
+            (
+                body["chunk_size_bytes"].as_i64().unwrap_or(LARGE_CHUNK),
+                body["chunk_count"].as_i64().unwrap_or(1),
+            )
+        };
         let advertised = request
             .capabilities
             .as_deref()
@@ -219,7 +218,7 @@ fn direct_mock_response(
     if method == "POST" && path.ends_with("/upload/abandon") {
         return http_json("200 OK", serde_json::json!({ "abandoned": true })).into_bytes();
     }
-    if method == "POST" && path.ends_with("/upload/heartbeat") {
+    if method == "POST" && path.ends_with("/heartbeat") {
         return http_json("200 OK", serde_json::json!({ "alive": true })).into_bytes();
     }
     if let Some(rest) = path.strip_prefix("/api/v1/uploads/") {
@@ -244,25 +243,6 @@ fn direct_mock_response(
                     )
                     .into_bytes();
                 }
-                if let Some(from) = wait_from
-                    && index >= from
-                    && state.phase.load(Ordering::SeqCst) == 0
-                {
-                    let started = std::time::Instant::now();
-                    while state.phase.load(Ordering::SeqCst) == 0
-                        && !stop.load(Ordering::SeqCst)
-                        && started.elapsed() < Duration::from_secs(30)
-                    {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                }
-                if state.phase.load(Ordering::SeqCst) > 0 && held.contains(&index) {
-                    return http_json(
-                        "200 OK",
-                        serde_json::json!({ "transport": DIRECT_CAP, "index": index, "skipped": true }),
-                    )
-                    .into_bytes();
-                }
                 return http_json(
                     "200 OK",
                     serde_json::json!({
@@ -278,9 +258,10 @@ fn direct_mock_response(
                 .into_bytes();
             }
             if next == "commit" && is_direct {
+                let asked: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
                 return http_json(
                     "200 OK",
-                    serde_json::json!({ "index": index, "size": request.body.len(), "skipped": false }),
+                    serde_json::json!({ "index": index, "size": asked["size"], "skipped": false }),
                 )
                 .into_bytes();
             }
@@ -316,7 +297,6 @@ fn direct_mock_response(
     if method == "PUT" && path.starts_with(&format!("/{BUCKET}/")) {
         return http_bytes("200 OK", b"");
     }
-    let _ = base;
     http_json(
         "404 Not Found",
         serde_json::json!({ "error": format!("unexpected {method} {path}") }),
@@ -352,7 +332,7 @@ fn the_direct_threshold_is_64_mib() {
 async fn a_large_file_in_four_parts_goes_direct_and_completes() {
     let dir = tempfile::tempdir().unwrap();
     let payload = sparse_payload(dir.path(), LARGE_SIZE);
-    let server = DirectMock::start(true, None, None, Vec::new());
+    let server = DirectMock::start(true, None);
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), [41u8; 32]);
     bridge.db.enqueue_operation(&large_create_op(&payload)).unwrap();
 
@@ -375,8 +355,6 @@ async fn a_large_file_in_four_parts_goes_direct_and_completes() {
         .collect();
     assert_eq!(inits.len(), 1);
     assert!(has_direct_capability(inits[0]), "init asks for direct transfer");
-    let init_body: serde_json::Value = serde_json::from_slice(&inits[0].body).unwrap();
-    assert_eq!(init_body["chunk_count"].as_i64(), Some(4), "the file is four parts");
 
     let grants: Vec<_> = requests
         .iter()
@@ -407,7 +385,7 @@ async fn a_large_file_in_four_parts_goes_direct_and_completes() {
 async fn a_give_up_at_the_second_part_starts_over_the_api_and_lands_once() {
     let dir = tempfile::tempdir().unwrap();
     let payload = sparse_payload(dir.path(), LARGE_SIZE);
-    let server = DirectMock::start(true, Some(1), None, Vec::new());
+    let server = DirectMock::start(true, Some(1));
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), [42u8; 32]);
     bridge.db.enqueue_operation(&large_create_op(&payload)).unwrap();
 
@@ -468,86 +446,111 @@ async fn a_give_up_at_the_second_part_starts_over_the_api_and_lands_once() {
     assert_eq!(indices, vec![0, 1, 2, 3], "all four parts go over the API in the new session");
 }
 
+/// A direct session with parts 0 and 1 at the server and part 2 sealed when the program stopped: the plan on disk goes
+/// on with the same version, and only the other parts are sent, straight to storage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_after_two_parts_sends_the_other_two_direct() {
+    const PART: usize = 4096;
     let dir = tempfile::tempdir().unwrap();
-    let payload = sparse_payload(dir.path(), LARGE_SIZE);
-    // First pass: parts 0 and 1 go direct; grants for 2 and 3 wait until the restart.
-    let server = DirectMock::start(true, None, Some(2), vec![0, 1]);
+    let state = tempfile::tempdir().unwrap();
+    let plain: Vec<u8> = (0..4 * PART).map(|byte| (byte % 251) as u8).collect();
+    let payload = dir.path().join("large.bin");
+    std::fs::write(&payload, &plain).unwrap();
+    let server = DirectMock::start(true, None);
+    server.holds_direct_session("session-1", LOCAL_ID, plain.len() as i64);
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), [43u8; 32]);
     bridge.db.enqueue_operation(&large_create_op(&payload)).unwrap();
 
-    {
-        let first = bridge.process_due_operations(dir.path(), 200);
-        tokio::pin!(first);
-        loop {
-            tokio::select! {
-                outcome = &mut first => panic!("the first pass must be cut, not finish: {outcome:?}"),
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {
-                    if bridge
-                        .db
-                        .get_upload_resume(OP_ID)
-                        .unwrap()
-                        .is_some_and(|row| row.acked_chunks >= 2 && row.direct)
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    // The process (or the line) was cut after two parts. The server comes back; it still holds 0 and 1.
-    server.set_phase(1);
-    let outcome = bridge.process_due_operations(dir.path(), 200).await.unwrap();
+    let session = UploadResume {
+        op_id: OP_ID.into(),
+        payload_path: payload.to_string_lossy().into_owned(),
+        payload_size: plain.len() as i64,
+        payload_mtime_ns: payload_mtime_ns(&payload),
+        upload_session_id: "session-1".into(),
+        server_file_id: LOCAL_ID.into(),
+        object_version_id: "object-1".into(),
+        chunk_size_bytes: PART as i64,
+        chunk_count: 4,
+        acked_chunks: 0,
+        metadata_applied: true,
+        is_create: true,
+        self_minted: true,
+        direct: true,
+        completed_version: None,
+        completed_object_version_id: None,
+        completed_mime_type: None,
+    };
+    bridge.db.put_upload_resume(&session).unwrap();
+    let (key, record) = bridge.upload_material(None, true, LOCAL_ID).unwrap();
+    let name_key = beebeeb_core::kdf::FileKey::from_bytes(*key.as_bytes());
+    let mut writer = beebeeb_core::chunk_stream::ChunkEncryptor::from_reader_with_file_key(
+        key,
+        LOCAL_ID,
+        plain.len() as u64,
+        PART as u64,
+        std::fs::File::open(&payload).unwrap(),
+    )
+    .unwrap()
+    .with_recorded_pin(record.format)
+    .unwrap();
+    let plan_dir = state.path().join("going-out").join(OP_ID);
+    let staged_hash = bridge.db.staged_payload_hash(&payload.to_string_lossy()).unwrap();
+    let mut plan =
+        crate::engine_bridge::upload_goes_on::start_in(plan_dir.clone(), &session, &payload, staged_hash.as_deref())
+            .expect("the plan is made");
+    let mut frames: Vec<Vec<u8>> = (0..3)
+        .map(|index| plan.frame(index, &mut writer, None).unwrap())
+        .collect();
+    let name = upload_v2::seal_completion_name(
+        &bridge.db,
+        LOCAL_ID,
+        &writer,
+        &name_key,
+        record,
+        true,
+        "large.bin",
+        None,
+        None,
+    )
+    .unwrap();
+    bridge.db.set_upload_completion_name(OP_ID, &name).unwrap();
+    plan.landed(0);
+    plan.landed(1);
+    bridge.db.set_upload_resume_acked(OP_ID, 2).unwrap();
+    drop(plan);
+
+    let outcome = crate::state_paths::STATE_DIR_OVERRIDE
+        .scope(state.path().to_path_buf(), bridge.process_due_operations(dir.path(), 200))
+        .await
+        .unwrap();
     assert_eq!(outcome.completed_op_ids, vec![OP_ID.to_string()]);
     assert!(outcome.retried_op_ids.is_empty());
 
     let requests = server.finish();
-    let inits: Vec<_> = requests
-        .iter()
-        .filter(|r| r.method == "POST" && r.path == "/api/v1/uploads/init")
-        .collect();
-    assert_eq!(inits.len(), 1, "the session keeps its way; no new session opens");
-    assert!(has_direct_capability(inits[0]));
+    assert!(
+        !requests.iter().any(|r| r.path == "/api/v1/uploads/init"),
+        "the session keeps its way; no new session opens"
+    );
     assert!(!requests.iter().any(|r| r.path.ends_with("/upload/abandon")));
-
-    // Only the other two parts go to storage: 0 and 1 come back skipped from the server.
-    let storage_puts: Vec<_> = requests
+    let mut stored: Vec<(String, Vec<u8>)> = requests
         .iter()
         .filter(|r| r.method == "PUT" && r.path.starts_with(&format!("/{BUCKET}/")))
+        .map(|r| (r.path.split('?').next().unwrap_or_default().to_string(), r.body.clone()))
         .collect();
-    let put_parts: BTreeSet<String> = storage_puts
-        .iter()
-        .map(|r| {
-            let name = r.path.trim_start_matches(&format!("/{BUCKET}/u/"));
-            name.trim_end_matches(".bin")
-                .rsplit('-')
-                .next()
-                .unwrap()
-                .to_string()
-        })
-        .collect();
-    assert_eq!(put_parts, ["2", "3"].into_iter().map(str::to_string).collect(), "the other two parts go direct");
-    let commits: Vec<_> = requests
-        .iter()
-        .filter(|r| r.method == "POST" && r.path.ends_with("/commit"))
-        .collect();
-    let committed: BTreeSet<String> = commits
-        .iter()
-        .map(|r| {
-            r.path
-                .trim_end_matches("/commit")
-                .rsplit('/')
-                .next()
-                .unwrap()
-                .to_string()
-        })
-        .collect();
-    assert_eq!(committed, ["2", "3"].into_iter().map(str::to_string).collect());
-    let completes: Vec<_> = path_of(&requests, "POST", "/complete");
+    stored.sort();
+    assert_eq!(
+        stored.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
+        [
+            format!("/{BUCKET}/u/session-1-2.bin"),
+            format!("/{BUCKET}/u/session-1-3.bin")
+        ],
+        "the other two parts go direct"
+    );
+    assert_eq!(stored[0].1, frames[2], "a part that was sealed before goes out as the same bytes");
+    assert_eq!(path_of(&requests, "POST", "/commit").len(), 2);
+    let completes = path_of(&requests, "POST", "/complete");
     assert_eq!(completes.len(), 1);
     assert_eq!(completes[0].path, "/api/v1/uploads/session-1/complete");
-    // The skipped parts are granted but never PUT into storage; the complete comes after every commit.
     let last_commit = requests
         .iter()
         .rposition(|r| r.method == "POST" && r.path.ends_with("/commit"))
@@ -557,6 +560,18 @@ async fn a_restart_after_two_parts_sends_the_other_two_direct() {
         .position(|r| r.method == "POST" && r.path.ends_with("/complete"))
         .unwrap();
     assert!(last_commit < complete_pos, "complete only after every part is committed");
+
+    // The four parts together are one version that opens whole.
+    frames.push(stored[1].1.clone());
+    let (published, _) = uploaded_record(&requests, &name_key);
+    let mut reader = published.decryptor(name_key, LOCAL_ID);
+    let mut opened = Vec::new();
+    for frame in &frames {
+        opened.extend_from_slice(&reader.push_frame(frame).expect("a part opens").data);
+    }
+    reader.finish().expect("the version is whole");
+    assert_eq!(opened, plain);
+    assert!(!plan_dir.exists(), "a sent file leaves no plan");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -564,7 +579,7 @@ async fn a_file_under_64_mib_never_asks_for_direct() {
     let dir = tempfile::tempdir().unwrap();
     let payload = dir.path().join("small.bin");
     std::fs::write(&payload, b"0123456789abcdefghij").unwrap();
-    let server = DirectMock::start(true, None, None, Vec::new());
+    let server = DirectMock::start(true, None);
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), [44u8; 32]);
     let mut op = uploads_3::resumable_create_op(&payload);
     op.op_id = "op-upload-small".into();
