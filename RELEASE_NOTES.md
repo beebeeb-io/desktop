@@ -32,7 +32,7 @@
 - **A folder deleted for good while a program is in it** is gone here and in the account.
 - **What the app saved** is right in Finder while it waits and after it is sent, and a file saved while another program held it open is whole after a power cut.
 - **A second Save of a file from an ended share** goes into the same file in Files.
-- **Finder** never takes the place of an earlier list after one was made again, and a start after a damaged list shows its window at once.
+- **Finder** never takes the place of an earlier list after one was made again, and on Windows a start after a damaged list shows its window at once.
 - **A start at login on a Mac** says what is so, and is read again when the app comes to the front.
 - **A log line for a start** stands as it was written.
 - Repairs in keeping files, saving, signing in and sharing.
