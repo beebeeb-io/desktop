@@ -324,7 +324,7 @@ mod usn {
         /// `sync_root` as the system spells it (`\\?\C:\…`), to compare resolved paths against.
         canonical_root: PathBuf,
         /// Parent folder id to its path under the sync root (`None`: elsewhere or unreadable).
-        parents: HashMap<u64, Option<PathBuf>>,
+        pub(super) parents: HashMap<u64, Option<PathBuf>>,
         /// 0.9.5: a folder that is not under the sync root: whether it is in the Recycle Bin (`None`: it cannot be opened).
         outside: HashMap<u64, Option<bool>>,
         /// The last take named changed content ([`ChangeFeed::told_content`]).
@@ -515,11 +515,11 @@ mod usn {
                 }
                 self.last_rename = Some((folder, parent));
                 self.unplaced.remove(&folder);
-                if parent == DELETED_BUT_OPEN {
+                if self.parent_path(parent).is_some() {
+                    FolderChange::Moved
+                } else if parent == DELETED_BUT_OPEN {
                     // Before anything is opened: a program with administrator rights can open that place.
                     FolderChange::Gone
-                } else if self.parent_path(parent).is_some() {
-                    FolderChange::Moved
                 } else {
                     let own = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
                     let to = resolve(&self.root_dir, parent, FILE_FLAG_BACKUP_SEMANTICS)
@@ -607,7 +607,7 @@ mod usn {
         }
 
         /// The path under the sync root of the folder with file id `parent`, cached.
-        fn parent_path(&mut self, parent: u64) -> Option<PathBuf> {
+        pub(super) fn parent_path(&mut self, parent: u64) -> Option<PathBuf> {
             if self.parents.len() > 100_000 {
                 self.parents.clear();
             }
@@ -615,6 +615,11 @@ mod usn {
                 return known.clone();
             }
             let resolved = self.under_root(resolve(&self.root_dir, parent, FILE_FLAG_BACKUP_SEMANTICS));
+            if resolved.as_deref().is_some_and(in_place_of_deleted) {
+                // Nothing comes back from there; a program with administrator rights can open it, and answers the
+                // same as one without.
+                return None;
+            }
             self.parents.insert(parent, resolved.clone());
             resolved
         }
@@ -1190,6 +1195,65 @@ mod tests {
 
         feed.note_folder(OTHER, NOWHERE, RENAMED);
         assert_eq!(feed.take_folders().changes, [(OTHER, FolderChange::Moved)]);
+    }
+
+    /// A folder renamed into a folder the feed knows is a move, also when that folder carries the number NTFS uses
+    /// for the place of deleted folders. A folder that is gone while a program has it open stays gone, also when
+    /// that place can be opened.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_known_folder_is_a_move_and_the_place_of_deleted_folders_is_gone() {
+        const RENAMED: u32 = 0x0000_2000;
+        const FOLDER: u64 = 0x7ffe_7fff_ffff_fff0;
+        const OTHER: u64 = 0x7ffe_7fff_ffff_fff1;
+        const THIRD: u64 = 0x7ffe_7fff_ffff_fff2;
+        const FOURTH: u64 = 0x7ffe_7fff_ffff_fff3;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sync-root");
+        let known_dir = root.join("own");
+        std::fs::create_dir_all(&known_dir).unwrap();
+        let mut feed = usn::UsnFeed::open(&root).expect("the journal opens");
+        let (known, _) = crate::windows_cf::placeholders::folder_at(&known_dir).expect("the folder has an id");
+
+        // The number belongs to a known folder: a move.
+        feed.note_folder(FOLDER, known, RENAMED);
+        assert_eq!(feed.take_folders().changes, [(FOLDER, FolderChange::Moved)]);
+
+        // The number of the place of deleted folders is a folder the feed knows: a move as well.
+        feed.parents.insert(usn::DELETED_BUT_OPEN, Some(known_dir));
+        feed.note_folder(OTHER, usn::DELETED_BUT_OPEN, RENAMED);
+        assert_eq!(feed.take_folders().changes, [(OTHER, FolderChange::Moved)]);
+        feed.parents.remove(&usn::DELETED_BUT_OPEN);
+
+        // The number does not belong to a known folder: gone.
+        feed.note_folder(THIRD, usn::DELETED_BUT_OPEN, RENAMED);
+        assert_eq!(feed.take_folders().changes, [(THIRD, FolderChange::Gone)]);
+
+        // The place of deleted folders at the root of the volume can be opened: still gone, and its path is not
+        // kept. Only a program with administrator rights opens it; without, the second number above stands for it.
+        let letter = std::fs::canonicalize(&root)
+            .unwrap()
+            .components()
+            .next()
+            .and_then(|c| match c {
+                std::path::Component::Prefix(p) => match p.kind() {
+                    std::path::Prefix::VerbatimDisk(d) | std::path::Prefix::Disk(d) => Some(d as char),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        let place = PathBuf::from(format!(r"{letter}:\$Extend\$Deleted"));
+        if let Ok((deleted, _)) = crate::windows_cf::placeholders::folder_at(&place) {
+            let mut feed = usn::UsnFeed::open(&root).expect("the journal opens");
+            assert_eq!(feed.parent_path(deleted), None);
+            assert!(!feed.parents.contains_key(&deleted));
+            feed.note_folder(FOURTH, deleted, RENAMED);
+            assert_eq!(feed.take_folders().changes, [(FOURTH, FolderChange::Gone)]);
+        } else {
+            feed.note_folder(FOURTH, usn::DELETED_BUT_OPEN, RENAMED);
+            assert_eq!(feed.take_folders().changes, [(FOURTH, FolderChange::Gone)]);
+        }
     }
 
     /// On a real NTFS folder: one that is deleted while it is open is gone before the handle is closed, through every way
