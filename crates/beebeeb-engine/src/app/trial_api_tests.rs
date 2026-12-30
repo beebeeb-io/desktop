@@ -147,6 +147,10 @@ fn the_offer_is_what_the_document_says() {
         assert_eq!(s.engine.trial_offer(), expected);
     }
     assert_eq!(s.sent(START), 0, "asking starts nothing");
+    // The server offers a trial only to a system it knows.
+    let requests = s.api.requests();
+    let asked = requests.iter().find(|r| r.route() == "GET /api/v1/onboarding").unwrap();
+    assert_eq!(asked.header("X-Beebeeb-Client-OS"), Some(std::env::consts::OS));
 }
 
 #[test]

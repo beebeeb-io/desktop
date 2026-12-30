@@ -19,8 +19,7 @@ pub(super) fn set_region_body(preferred_region: Option<&str>, region_strict: Opt
     body
 }
 
-/// The free trial as the onboarding document offers it to this account (`offers.trial`). The document names an address
-/// to start it at too: it is not read, the app has a path of its own ([`ApiClient::start_trial`]).
+/// The onboarding document's `offers.trial`. The address it names to start at is not read: the app has its own path.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TrialOfferAnswer {
     pub available: bool,
@@ -76,9 +75,12 @@ impl ApiClient {
         Ok(self.get_typed("/api/v1/billing/subscription").await?)
     }
 
-    /// `GET /api/v1/onboarding`, only its trial offer. `None`: the document carries none.
+    /// `GET /api/v1/onboarding`, only its trial offer. `None`: the document carries none. Says which system this is
+    /// (`macos`, `windows`): the server offers a trial to a desktop app only when it knows.
     pub async fn trial_offer(&self) -> anyhow::Result<Option<TrialOfferAnswer>> {
-        let document: serde_json::Value = self.get_typed("/api/v1/onboarding").await?;
+        let url = self.url("/api/v1/onboarding");
+        let ask = || self.client.get(&url).header("X-Beebeeb-Client-OS", std::env::consts::OS);
+        let document: serde_json::Value = self.send_with_retry(ask).await?.json().await?;
         match document.pointer("/offers/trial").filter(|trial| !trial.is_null()) {
             Some(trial) => Ok(Some(TrialOfferAnswer::deserialize(trial)?)),
             None => Ok(None),
