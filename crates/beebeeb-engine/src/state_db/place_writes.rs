@@ -83,6 +83,7 @@ pub(super) fn create_tables(conn: &Connection) -> Result<()> {
              version INTEGER NOT NULL,
              landed_at INTEGER NOT NULL
          );
+         CREATE INDEX IF NOT EXISTS idx_landed_writes_landed_at ON landed_writes(landed_at);
          CREATE TABLE IF NOT EXISTS place_writes (
              file_id TEXT PRIMARY KEY,
              write_id TEXT NOT NULL,
@@ -258,18 +259,28 @@ impl StateDb {
     /// W286: a fetch of `write.file_id` wrote `write`'s plain bytes to the place from the queued upload's staged
     /// copy (Finder hydrate on macOS): the place's bytes are that save's now. One `place_writes` record, replaced by
     /// a later save's as the table does (the landing of the write it names takes it); no `own_placements` record —
-    /// the engine did not place a placeholder. `false` (nothing written): that save already landed, so the place is
-    /// a copy of the version it became and no record is put back for it.
+    /// the engine did not place a placeholder. `false` (no record): that save already landed, so the place is a copy
+    /// of the version it became. The row then says so as the landing would have, while that version is the file's
+    /// current one and nothing else is queued for it.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn record_place_write_fetched(&self, write: &PlaceWrite) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let landed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM landed_writes WHERE write_id = ?1)",
-            params![write.write_id],
-            |row| row.get(0),
-        )?;
-        if landed {
+        let landed: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT file_id, version FROM landed_writes WHERE write_id = ?1",
+                params![write.write_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((file_id, version)) = landed {
+            tx.execute(
+                "UPDATE files SET local_base_version = ?2, local_hash = ?3, fetched_min_version = 0, fetched_hash = NULL
+                 WHERE file_id = ?1 AND status = 'local' AND current_version = ?2 AND local_base_version < ?2
+                   AND NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.file_id = files.file_id)",
+                params![file_id, version, write.hash],
+            )?;
+            tx.commit()?;
             return Ok(false);
         }
         tx.execute(
@@ -361,6 +372,23 @@ impl StateDb {
         )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The records of saves no queued upload carries any more, where the system keeps the place itself (a Mac): it
+    /// fetches the file anew by its version, so nothing is put back at the place and only the record goes. The number
+    /// that went. An empty table is only read: this is asked on every tick.
+    pub fn forget_dead_fetch_records(&self) -> Result<usize> {
+        const DEAD: &str = "NOT EXISTS (SELECT 1 FROM operation_queue q WHERE q.write_id = place_writes.write_id)";
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let any: bool = conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM place_writes WHERE {DEAD})"),
+            [],
+            |row| row.get(0),
+        )?;
+        if !any {
+            return Ok(0);
+        }
+        conn.execute(&format!("DELETE FROM place_writes WHERE {DEAD}"), [])
     }
 
     /// The recorded saves no queued upload carries any more: each place goes back to the server's version. A save
@@ -562,6 +590,45 @@ mod tests {
         }
         assert_eq!(db.place_write("f").unwrap(), None);
         assert!(!db.record_place_write_fetched(&write("w2")).unwrap(), "already landed: no record put back");
+        assert_eq!(db.place_write("f").unwrap(), None);
+    }
+
+    /// A fetch that ends after its save landed says so on the row: the place holds the version that save became. A
+    /// newer version leaves the row behind.
+    #[test]
+    fn a_fetch_that_ends_after_the_landing_makes_the_row_that_version() {
+        let (_dir, db) = db();
+        let agreed = |db: &StateDb| {
+            let contract = db.get_file_contract_state("f").unwrap().unwrap();
+            (contract.local_base_version, contract.local_hash)
+        };
+        db.test_execute("INSERT INTO landed_writes (write_id, file_id, version, landed_at) VALUES ('w1', 'f', 4, 1)")
+            .unwrap();
+        db.test_execute("UPDATE files SET current_version = 5 WHERE file_id = 'f'")
+            .unwrap();
+        assert!(!db.record_place_write_fetched(&write("w1")).unwrap());
+        assert_eq!(agreed(&db), (3, Some("agreed".to_string())));
+        db.test_execute("UPDATE files SET current_version = 4 WHERE file_id = 'f'")
+            .unwrap();
+        assert!(!db.record_place_write_fetched(&write("w1")).unwrap());
+        assert_eq!(agreed(&db), (4, Some("hash-w1".to_string())));
+        assert_eq!(db.place_write("f").unwrap(), None);
+    }
+
+    /// The record of a fetched save goes once its write left the queue, and stays while it is queued.
+    #[test]
+    fn a_fetch_record_goes_when_its_write_left_the_queue() {
+        let (_dir, db) = db();
+        db.test_execute(
+            "INSERT INTO operation_queue (op_id, kind, file_id, write_id) VALUES ('op', 'upload_version', 'f', 'w1')",
+        )
+        .unwrap();
+        assert!(db.record_place_write_fetched(&write("w1")).unwrap());
+        assert_eq!(db.forget_dead_fetch_records().unwrap(), 0);
+        assert_eq!(db.place_write("f").unwrap(), Some(write("w1")));
+        db.test_execute("DELETE FROM operation_queue WHERE op_id = 'op'")
+            .unwrap();
+        assert_eq!(db.forget_dead_fetch_records().unwrap(), 1);
         assert_eq!(db.place_write("f").unwrap(), None);
     }
 }
