@@ -238,6 +238,63 @@ fn the_list_comes_from_the_engine_and_a_device_it_cannot_read_says_so() {
 }
 
 #[test]
+fn a_device_without_a_status_file_is_shown_with_its_folders_and_can_be_deleted() {
+    let fake = Fake::new();
+    fake.devices
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|(account, _)| account == A)
+        .expect("account A's devices")
+        .1
+        .push(BackupDevice {
+            folder_id: "no-status".into(),
+            folder_name: Some("Invented phone".into()),
+            read: DeviceRead::NoStatusFile { folders: 3 },
+            may_be_this_pc: false,
+        });
+    let mut calls = opened(&fake);
+    let rows = calls.devices();
+    let row = rows.iter().find(|row| row.id == "no-status").expect("listed");
+    assert_eq!(row.name, "Invented phone");
+    assert_eq!(
+        (row.backed, row.kind, row.model.as_str(), row.last_backup.as_deref()),
+        (Backed::Folders(3), DeviceKind::Unknown, "device", None)
+    );
+    assert!(row.deletable, "the same delete as a device with its status file");
+    assert!(calls.delete("no-status", PASSWORD));
+    settle(&mut calls);
+    assert!(
+        fake.deletes.lock().unwrap().iter().any(|(_, id, _)| id == "no-status"),
+        "the delete reached Beebeeb"
+    );
+    let rows = calls.devices();
+    assert!(rows.iter().all(|row| row.id != "no-status"), "gone after the delete");
+}
+
+#[test]
+fn a_device_without_a_status_file_and_no_folders_shows_zero_folders() {
+    let fake = Fake::new();
+    fake.devices
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|(account, _)| account == A)
+        .expect("account A's devices")
+        .1
+        .push(BackupDevice {
+            folder_id: "empty".into(),
+            folder_name: Some("Invented tablet".into()),
+            read: DeviceRead::NoStatusFile { folders: 0 },
+            may_be_this_pc: false,
+        });
+    let calls = opened(&fake);
+    let rows = calls.devices();
+    let row = rows.iter().find(|row| row.id == "empty").expect("listed");
+    assert_eq!((row.backed, row.kind), (Backed::Folders(0), DeviceKind::Unknown));
+}
+
+#[test]
 fn a_failed_read_keeps_the_older_list_and_says_so_until_the_next_answer() {
     let fake = Fake::new();
     let mut calls = opened(&fake);

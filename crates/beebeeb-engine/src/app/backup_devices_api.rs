@@ -108,8 +108,9 @@ impl std::fmt::Debug for DeviceSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceRead {
     Read(DeviceSummary),
-    /// The device's folder holds no manifest (an old mirror's folder).
-    NoStatusFile,
+    /// The device's folder holds no manifest (an old mirror's folder, or a device that writes none yet): the
+    /// backed-up folders actually listed in it.
+    NoStatusFile { folders: u32 },
     /// It is there and does not open on this PC (no key, no record, a name or a frame that does not open, not JSON).
     Unreadable,
     /// The device's folder could not be listed, or its manifest could not be downloaded, now.
@@ -302,7 +303,13 @@ async fn read_device<T: DeviceTree>(
         None if failed || unopened => (DeviceRead::Unreadable, false, None),
         // The manifest may be in the part that was not listed.
         None if !complete => (DeviceRead::NotReached, false, None),
-        None => (DeviceRead::NoStatusFile, false, None),
+        None => (
+            DeviceRead::NoStatusFile {
+                folders: u32::try_from(folders).unwrap_or(u32::MAX),
+            },
+            false,
+            None,
+        ),
     }
 }
 
@@ -364,7 +371,7 @@ fn adopted_by_this_pc(
                 name: folder.name.clone().unwrap_or_else(|| format!("\u{0}{}", folder.id)),
                 manifest: match (device, manifest) {
                     (DeviceRead::Read(_), Some(manifest)) => FolderManifest::Parsed(manifest.clone()),
-                    (DeviceRead::NoStatusFile, _) => FolderManifest::Absent,
+                    (DeviceRead::NoStatusFile { .. }, _) => FolderManifest::Absent,
                     _ => FolderManifest::Unreadable,
                 },
             })

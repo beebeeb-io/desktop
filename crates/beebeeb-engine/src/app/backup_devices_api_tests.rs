@@ -209,7 +209,7 @@ fn a_device_this_pc_cannot_read_is_a_row_that_says_so() {
             ("d-closed", &DeviceRead::Unreadable),
             ("d-garbled", &DeviceRead::Unreadable),
             ("d-unnamed", &DeviceRead::Unreadable),
-            ("d-none", &DeviceRead::NoStatusFile),
+            ("d-none", &DeviceRead::NoStatusFile { folders: 1 }),
             ("d-short", &DeviceRead::NotReached),
             ("d-gone", &DeviceRead::NotReached),
             ("d-dropped", &DeviceRead::NotReached),
@@ -233,7 +233,7 @@ fn the_old_mirrors_folder_of_this_pc_is_left_out_while_no_layout_names_this_pcs_
     // With a layout, its folder is this PC's; a manifest-less folder of the same name is listed as it is.
     let (devices, _) = read(&tree, Some(THIS_PC)).unwrap();
     assert_eq!(devices.len(), 2);
-    assert_eq!(devices[0].read, DeviceRead::NoStatusFile);
+    assert_eq!(devices[0].read, DeviceRead::NoStatusFile { folders: 1 });
 }
 
 /// While no layout names this PC's folder, a folder of this PC's device-folder name (bare or
@@ -617,7 +617,7 @@ fn the_cached_root_is_listed_and_this_pcs_folder_is_left_out() {
         read.devices[0].folder_name, None,
         "a name that does not open stays unknown"
     );
-    assert_eq!(read.devices[0].read, DeviceRead::NoStatusFile);
+    assert_eq!(read.devices[0].read, DeviceRead::NoStatusFile { folders: 0 });
     let routes = routes(&rig);
     assert!(
         !routes.iter().any(|r| r.contains("/backups/root")),

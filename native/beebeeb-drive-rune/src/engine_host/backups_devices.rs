@@ -5,7 +5,8 @@
 //! - The list: [`Engine::backup_devices_for`] (the device folders under the Backups root, each manifest read and
 //!   decrypted by the engine and core; this PC left out). Read when the section opens (again only when what is held
 //!   is older than [`FRESH_FOR`]), and after every delete that was sent. A device whose manifest this PC cannot read
-//!   is a row that says so, never hidden. Whether another device is signed in, and what its backup does now, is not
+//!   is a row that says so, never hidden. One without a status file is shown with its folder's name and the folders
+//!   it holds. Whether another device is signed in, and what its backup does now, is not
 //!   known on this PC: never drawn.
 //! - Delete this backup: [`Engine::delete_device_backup_for`], the account PASSWORD proven first (owner ruling Q4),
 //!   then one move to Trash. Only an id the list holds for the session that is here is sent; one delete at a time.
@@ -497,7 +498,18 @@ fn device_of(device: &BackupDevice, today: chrono::NaiveDate) -> Device {
                 deletable: !device.may_be_this_pc,
             }
         }
-        DeviceRead::NoStatusFile | DeviceRead::Unreadable | DeviceRead::NotReached => Device {
+        DeviceRead::NoStatusFile { folders } => Device {
+            id: device.folder_id.clone(),
+            name: folder_name(),
+            model: "device".to_string(),
+            kind: DeviceKind::Unknown,
+            backed: Backed::Folders(*folders),
+            size: None,
+            last_backup: None,
+            signed_in: None,
+            deletable: !device.may_be_this_pc,
+        },
+        DeviceRead::Unreadable | DeviceRead::NotReached => Device {
             id: device.folder_id.clone(),
             name: folder_name(),
             model: "device".to_string(),
