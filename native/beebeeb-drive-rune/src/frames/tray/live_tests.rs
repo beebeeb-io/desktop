@@ -612,6 +612,15 @@ fn sync_anyway_is_offered_while_the_engine_holds_on_a_metered_connection() {
     });
     assert_eq!(held.status, Status::WaitingMetered);
     assert_eq!(held.button, Some((Action::SyncAnyway, false)));
+    // The same while the system saves its battery, in the engine's words.
+    let saver = snap(&Facts {
+        report: Report::Saver,
+        ..ready()
+    });
+    assert_eq!(saver.status, Status::WaitingPower);
+    assert_eq!(saver.button, Some((Action::SyncAnyway, false)));
+    let words = beebeeb_engine::power::PausedFor::BatterySaver.words();
+    assert_eq!(saver.status.line("Beebeeb").as_deref(), Some(words));
     // The person's own pause says Paused, never metered.
     let paused = snap(&Facts {
         paused: true,

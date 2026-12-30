@@ -59,6 +59,9 @@ pub enum Report {
     /// Paused by the engine itself: this PC is on a metered connection and syncing on those is off (the
     /// `paused` report with reason `metered`). Sync anyway lifts it until the connection changes.
     Metered,
+    /// Paused by the engine itself while the system saves its battery (reason `battery_saver`: Low Power Mode on a
+    /// Mac, battery saver on a PC). Sync anyway lifts it until that goes off.
+    Saver,
 }
 
 /// The numbers of the engine's last report while it syncs.
@@ -215,6 +218,9 @@ fn ready(facts: &Facts, now: DateTime<LocalTime>) -> Status {
     // DW-1222: the engine holds sync on a metered connection; the button is Sync anyway.
     if facts.report == Report::Metered {
         return Status::WaitingMetered;
+    }
+    if facts.report == Report::Saver {
+        return Status::WaitingPower;
     }
     if local.held_for_quota > 0 {
         return Status::StorageFull {
