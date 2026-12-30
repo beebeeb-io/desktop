@@ -1212,16 +1212,21 @@ fn anchor_number(since_anchor: Option<&[u8]>) -> Result<i64> {
 /// dm-41: an anchor ahead of everything this database ever issued came from another database (a replica left
 /// over from 0.8.x, or a state.db made fresh): answer "sync anchor expired" so the system lists again. The
 /// high-water mark is the larger of the log tip and the persistent cursor, so a swept log never expires a
-/// current anchor.
+/// current anchor. An anchor from before the number this list began at is of an earlier list: the same answer.
 fn check_anchor_not_ahead(conn: &rusqlite::Connection, since: i64, tip: i64) -> Result<()> {
-    let cursor: i64 = conn
+    let (cursor, starts_at): (i64, i64) = conn
         .query_row(
-            "SELECT last_anchor FROM fp_sync_anchor WHERE domain_id = '__default__'",
+            "SELECT last_anchor, starts_at FROM fp_sync_anchor WHERE domain_id = '__default__'",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
-        .unwrap_or(0);
+        .unwrap_or((0, 0));
+    if since > 0 && since < starts_at {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "fp sync anchor is of an earlier list (expired)".into(),
+        ));
+    }
     if since > tip.max(cursor) {
         return Err(rusqlite::Error::InvalidParameterName(
             "fp sync anchor is ahead of this database (expired)".into(),

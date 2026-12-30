@@ -369,6 +369,8 @@ impl StateDb {
         // How far Finder read the change log (NULL: it never asked), and the newest line that was ever dropped from it.
         ensure_column(conn, "fp_sync_anchor", "read_to", "INTEGER")?;
         ensure_column(conn, "fp_sync_anchor", "dropped_to", "INTEGER NOT NULL DEFAULT 0")?;
+        // The number this list began at; a place below it is of an earlier list. 0 on a list from before this column.
+        ensure_column(conn, "fp_sync_anchor", "starts_at", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "operation_queue", "last_error_class", "TEXT")?;
         ensure_column(conn, "operation_queue", "paused_reason", "TEXT")?;
         // Task 0811: additive backup-origin tag. Existing rows migrate to NULL
@@ -863,20 +865,20 @@ impl StateDb {
         )?;
         // A new list numbers its changes above every earlier one: a list with no anchor line, no change and no counter
         // of its own starts at seconds × 1000 (a clock before 2020 counts as 2020). Every old place then lies below
-        // `dropped_to`, so the working set says it expired instead of reading a list that never had those numbers.
+        // `dropped_to` and `starts_at`, so the working set and every folder say it expired instead of reading a list
+        // that never had those numbers.
         // A list with changes, an anchor or a counter (also one emptied by a sign-out) keeps its numbers.
-        let anchor_rows: i64 = conn.query_row("SELECT COUNT(*) FROM fp_sync_anchor", [], |row| row.get(0))?;
-        let change_rows: i64 = conn.query_row("SELECT COUNT(*) FROM fp_changes", [], |row| row.get(0))?;
-        let counter_rows: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_sequence WHERE name = 'fp_changes'",
+        let numbers_nothing_yet: bool = conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM fp_sync_anchor) AND NOT EXISTS (SELECT 1 FROM fp_changes)
+                AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'fp_changes')",
             [],
             |row| row.get(0),
         )?;
-        if anchor_rows == 0 && change_rows == 0 && counter_rows == 0 {
+        if numbers_nothing_yet {
             let first_anchor = now_secs().max(FIRST_ANCHOR_FLOOR_SECS) * 1000;
             conn.execute(
-                "INSERT INTO fp_sync_anchor (domain_id, last_anchor, dropped_to, read_to)
-                 VALUES ('__default__', ?1, ?1, ?1)",
+                "INSERT INTO fp_sync_anchor (domain_id, last_anchor, dropped_to, read_to, starts_at)
+                 VALUES ('__default__', ?1, ?1, ?1, ?1)",
                 params![first_anchor],
             )?;
             conn.execute(

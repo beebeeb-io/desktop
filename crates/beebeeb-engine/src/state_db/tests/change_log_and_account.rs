@@ -1599,8 +1599,10 @@ fn a_new_list_starts_at_its_first_number_and_answers_every_question() {
     assert_eq!(anchor, Some(first.to_string().into_bytes()));
     assert!(!db.finder_has_unread_changes().unwrap(), "nothing waits on an empty new list");
     assert_eq!(db.sweep_file_changes(i64::MAX).unwrap(), 0, "and nothing is swept");
-    // One from an earlier list is expired.
+    // One from an earlier list is expired, for the working set and for a folder.
     let err = db.list_working_set_changes(Some("5000".as_bytes()), 100).unwrap_err();
+    assert!(err.to_string().contains("(expired)"), "got {err}");
+    let err = db.list_file_changes_paged(Some("5000".as_bytes()), 100).unwrap_err();
     assert!(err.to_string().contains("(expired)"), "got {err}");
 }
 
@@ -1618,8 +1620,10 @@ fn a_place_of_five_thousand_against_a_new_list_with_six_thousand_changes_is_expi
     let (changes, anchor) = db.list_working_set_changes(None, 10_000).unwrap().unwrap();
     assert!(changes.len() >= 6000, "got {} changes", changes.len());
     assert_eq!(anchor, Some(tip));
-    // The place of an earlier list is expired.
+    // The place of an earlier list is expired, for the working set and for a folder.
     let err = db.list_working_set_changes(Some("5000".as_bytes()), 100).unwrap_err();
+    assert!(err.to_string().contains("(expired)"), "got {err}");
+    let err = db.list_file_changes_paged(Some("5000".as_bytes()), 100).unwrap_err();
     assert!(err.to_string().contains("(expired)"), "got {err}");
 }
 
