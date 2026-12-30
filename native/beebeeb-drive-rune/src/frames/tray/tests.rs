@@ -682,13 +682,14 @@ fn the_fixture_follows_the_shells_tray_state_in_the_boards_order() {
         change(&mut inputs);
         inputs
     };
-    let cases: [(TrayInputs, &str); 14] = [
+    let cases: [(TrayInputs, &str); 15] = [
         (ready.clone(), "DW-1202"),
         (with(|i| i.engine = EngineState::Syncing), "DW-1203"),
         (with(|i| i.files_remaining = Some(3)), "DW-1203"),
         (with(|i| i.paused = true), "DW-1204"),
         (with(|i| i.engine = EngineState::Checking), "DW-1212"),
         (with(|i| i.engine = EngineState::NotRunning), "DW-1212"),
+        (with(|i| i.engine = EngineState::Waiting), "DW-1222"),
         (with(|i| i.conflicts = 2), "DW-1205"),
         (with(|i| i.engine = EngineState::Offline), "DW-1206"),
         (with(|i| i.engine = EngineState::Error), "DW-1207"),

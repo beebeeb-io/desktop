@@ -194,6 +194,7 @@ pub enum BackupsError {
 
 impl BackupsError {
     /// The error's name, for a log line (no name, no path).
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::Refused(refused) => refused.kind(),

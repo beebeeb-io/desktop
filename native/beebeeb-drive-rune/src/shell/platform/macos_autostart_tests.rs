@@ -94,8 +94,7 @@ fn only_nothing_at_all_is_left_off() {
         (Status::RequiresApproval, false),
         (Status::Unknown(9), false),
     ] {
-        assert_eq!(left_off_with(status, false), left_off, "{status:?}");
-        assert!(!left_off_with(status, true), "{status:?} with a LaunchAgent of 0.8.x");
+        assert_eq!(left_off_with(status), left_off, "{status:?}");
     }
 }
 
@@ -111,4 +110,32 @@ fn reopening_is_asked_and_taken_back_in_pairs() {
     ] {
         assert_eq!(change(&left, on), call);
     }
+}
+
+#[test]
+fn on_then_off_gives_one_call_back_to_appkit() {
+    let left = AtomicBool::new(false);
+    let calls = Cell::new(Vec::new());
+    let tell = |on: bool| {
+        let mut now = calls.take();
+        now.push(on);
+        calls.set(now);
+    };
+    // On, then off: one call each way, nothing while the answer stays the same.
+    follow(&left, true, tell);
+    follow(&left, true, tell);
+    follow(&left, false, tell);
+    follow(&left, false, tell);
+    assert_eq!(calls.take(), vec![true, false]);
+}
+
+#[test]
+fn a_read_for_reopening_is_due_at_most_once_in_ten_seconds() {
+    let t0 = Instant::now();
+    let seconds = Duration::from_secs;
+    assert_eq!(wait_from(None, t0), Some(Duration::ZERO));
+    assert_eq!(wait_from(Some(t0), t0 + seconds(10)), Some(Duration::ZERO));
+    // Sooner: it waits for the rest of the ten seconds, and the ones after it need no read of their own.
+    assert_eq!(wait_from(Some(t0), t0 + seconds(4)), Some(seconds(6)));
+    assert_eq!(wait_from(Some(t0 + seconds(10)), t0 + seconds(5)), None);
 }

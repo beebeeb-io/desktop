@@ -1285,3 +1285,103 @@ impl StateDb {
         Ok(FinderEnqueue::Queued)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state_db::PlaceWrite;
+
+    fn db_with_row(dir: &tempfile::TempDir) -> StateDb {
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        db.test_execute(
+            "INSERT INTO files (file_id, path, status, item_kind, size_bytes, modified_at, current_version,
+                                local_base_version, local_hash, fetched_min_version)
+             VALUES ('f', 'notes.txt', 'local', 'file', 10, 1700000000, 1, 1, 'agreed', 0);",
+        )
+        .unwrap();
+        db
+    }
+
+    fn landing(write_id: &str, place_written: bool) -> LandingInput<'_> {
+        LandingInput {
+            op_id: "op-1",
+            claim_id: None,
+            write_id: Some(write_id),
+            local_file_id: "f",
+            server_file_id: "f",
+            target_path: Some("notes.txt"),
+            parent_id: None,
+            landed_base: Some(1),
+            produced_version: 2,
+            produced_object_version_id: "obj-v2",
+            size_bytes: 12,
+            content_type: Some("text/plain"),
+            mime_type: None,
+            completed_payload: None,
+            completed_payload_hash: None,
+            place_written,
+            finalization: None,
+            now: 1_700_000_100,
+        }
+    }
+
+    /// A fetch's place record is found by `land_write_conn`, so `place_written` is true and the hash, version
+    /// and "only here" note come out as for a save that wrote the place.
+    #[test]
+    fn a_fetched_record_lands_as_a_save_that_wrote_the_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db_with_row(&dir);
+        db.test_execute(
+            "INSERT INTO operation_queue (op_id, kind, file_id, write_id, payload_path)
+             VALUES ('op-1', 'upload_version', 'f', 'w1', '/staged');",
+        )
+        .unwrap();
+        assert!(
+            db.record_place_write_fetched(&PlaceWrite {
+                file_id: "f".into(),
+                write_id: "w1".into(),
+                hash: "plain-hash".into(),
+                payload_path: "/staged".into(),
+                size_bytes: 12,
+                modified_at: 1_700_000_050,
+            })
+            .unwrap()
+        );
+        let rekey = |op: &PendingOperation,
+                     _: &str|
+         -> std::result::Result<Option<String>, StateDbError> {
+            Ok(op.metadata_json.clone())
+        };
+        let outcome = db
+            .apply_landing(&landing("w1", false), &rekey)
+            .unwrap()
+            .expect("the op lands");
+        assert!(outcome.place_held_the_write, "the record was found by land_write_conn");
+        assert_eq!(db.place_write("f").unwrap(), None, "the landing took the record");
+        let contract = db.get_file_contract_state("f").unwrap().unwrap();
+        assert_eq!(contract.local_base_version, 2, "the place is the version that landed");
+        assert_eq!(contract.local_hash.as_deref(), Some("plain-hash"), "the place's hash is the agreed content");
+        assert_eq!(db.landed_write_version("w1").unwrap(), Some(2));
+
+        // The same landing of a save that reported `place_written` true gives the same version and hash.
+        let dir2 = tempfile::tempdir().unwrap();
+        let db2 = db_with_row(&dir2);
+        let outcome2 = db2
+            .apply_landing(
+                &LandingInput {
+                    completed_payload_hash: Some("plain-hash"),
+                    ..landing("w1", true)
+                },
+                &rekey,
+            )
+            .unwrap()
+            .expect("the op lands");
+        assert!(!outcome2.place_held_the_write);
+        let contract2 = db2.get_file_contract_state("f").unwrap().unwrap();
+        assert_eq!(
+            (contract2.local_base_version, contract2.local_hash.as_deref()),
+            (contract.local_base_version, contract.local_hash.as_deref()),
+            "hash and version as for a save that wrote the place"
+        );
+    }
+}

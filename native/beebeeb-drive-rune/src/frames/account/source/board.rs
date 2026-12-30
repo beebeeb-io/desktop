@@ -53,6 +53,12 @@ pub struct BoardAccount {
     marks: Vec<(CallKind, u64)>,
     /// A sign-out that answered `Pending`: all apps or this one, and the polls until its answer.
     signing_out: Option<(bool, u32)>,
+    /// How many accounts other than this one keep a key here; `None`: not known.
+    kept_keys: Option<usize>,
+    /// A removal leaves a key behind: the row's place says so.
+    kept_keys_stay: bool,
+    /// A removal left a key behind.
+    kept_keys_failed: bool,
 }
 
 /// How the fixture answers a sign-out of this app.
@@ -252,6 +258,9 @@ impl BoardAccount {
             queued: std::collections::VecDeque::new(),
             serial: 0,
             marks: Vec::new(),
+            kept_keys: None,
+            kept_keys_stay: false,
+            kept_keys_failed: false,
         }
     }
 
@@ -277,6 +286,18 @@ impl BoardAccount {
                 Some(SignOutAnswer::Pending)
             }
         }
+    }
+    /// How many accounts other than this one keep a key here (`None`: not known).
+    #[cfg(test)]
+    pub fn keeping_keys(mut self, count: Option<usize>) -> Self {
+        self.kept_keys = count;
+        self
+    }
+    /// A removal leaves a key behind.
+    #[cfg(test)]
+    pub fn kept_keys_stay(mut self) -> Self {
+        self.kept_keys_stay = true;
+        self
     }
     /// A source that answers for the three sections and for no page under them.
     pub fn sections_only(mut self) -> Self {
@@ -676,6 +697,20 @@ impl AccountSource for BoardAccount {
             product.1 = ProductState::NotSignedIn;
         }
         SignOutAnswer::Done
+    }
+    fn kept_keys(&self) -> Option<usize> {
+        self.kept_keys
+    }
+    fn kept_keys_failed(&self) -> bool {
+        self.kept_keys_failed
+    }
+    fn remove_kept_keys(&mut self) {
+        if self.kept_keys_stay {
+            self.kept_keys_failed = true;
+        } else {
+            self.kept_keys_failed = false;
+            self.kept_keys = self.kept_keys.map(|_| 0);
+        }
     }
     fn sign_out_result(&mut self) -> Option<SignOutAnswer> {
         let (all, polls) = self.signing_out?;

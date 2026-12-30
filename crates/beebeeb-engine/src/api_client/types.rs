@@ -110,6 +110,17 @@ pub struct DesktopUploadInitResponse {
     pub storage_format_version: i64,
     pub storage_pool_id: String,
     pub region: String,
+    /// The transport the server selected for this session (`object-upload-v1` for direct upload);
+    /// absent from a server that does not know the field.
+    #[serde(default)]
+    pub transport: Option<String>,
+}
+
+impl DesktopUploadInitResponse {
+    /// Did the server open this session for direct upload (presigned PUTs straight to storage)?
+    pub fn is_direct(&self) -> bool {
+        beebeeb_core::direct_transfer::upload_init_selects_direct(self.transport.as_deref())
+    }
 }
 
 /// The server's 409 messages at `init` (spec §8.4); a test pins both.

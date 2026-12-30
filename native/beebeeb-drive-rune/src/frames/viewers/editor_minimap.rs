@@ -45,6 +45,11 @@ pub fn note_scroll(at: ScrollPos) {
     SCROLL.with(|s| s.set([at.offset[1], at.viewport[1], at.max[1]]));
 }
 
+#[cfg(test)]
+pub(super) fn set_scroll_for_test(offset: f32) {
+    SCROLL.with(|s| s.set([offset, 0.0, 0.0]));
+}
+
 /// The scroll the editor last reported.
 pub fn current_scroll() -> f32 {
     SCROLL.with(|s| s.get()[0])

@@ -2,10 +2,15 @@
 //! PC (`engine_host/viewer_office/text_draft.rs`), and a draft found when the file opens is offered in the reader with the
 //! Office editor's band (`frames/office/edit/recovery.rs`): Restore opens the editor on it, Discard drops it.
 //!
+//! A draft of this very window (typed before a lock, not saved) is put back by itself, with no question, when the file
+//! is the version it was typed on (`own_draft`); another version, or a run of the app before this one, keeps its band.
+//! And where the person was in the text is put back once its reader or editor is on screen (`place.rs`).
+//!
 //! Must not: put a file's name in a log.
 
 use rune::El;
 
+use super::place::TextAt;
 use super::source::{Body, KeptText, OpenFile};
 use super::{EDITOR_KEY, Editor, Intent, Ui};
 use crate::frames::office::edit::recovery::{self, Banner};
@@ -22,6 +27,22 @@ pub(super) fn band(ui: &Ui, t: &Theme) -> Option<El> {
     Some(recovery::view(&banner, &ui.file.name, t))
 }
 
+/// The caret's byte in `text` at `line` and character `column` (from 0), or the end of a line that is shorter by now,
+/// or in the last line of a text that is. Numbers only: the text is never copied out.
+fn caret_byte(text: &str, line: usize, column: usize) -> usize {
+    let last = text.split('\n').count().saturating_sub(1);
+    let line = line.min(last);
+    let mut start = 0usize;
+    for _ in 0..line {
+        match text[start..].find('\n') {
+            Some(i) => start += i + 1,
+            None => break,
+        }
+    }
+    let end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+    text[start..end].char_indices().nth(column).map_or(end, |(i, _)| start + i)
+}
+
 impl Ui {
     /// The text the editor would open on. `None`: not a text, or not one the editor takes.
     fn editable_text(&self) -> Option<String> {
@@ -32,8 +53,53 @@ impl Ui {
         }
     }
 
+    /// Put the caret at `spot`'s line and column in `editor` (the text is shorter by now: the last line, the end of its
+    /// line) and answer the line to put at the top. The scroller itself ends at the last line of a shorter text.
+    fn apply_spot(editor: &mut Editor, spot: TextAt) -> usize {
+        let byte = caret_byte(&editor.edit.text, spot.caret_line, spot.caret_column);
+        editor.edit.set_caret(byte);
+        editor.edit.focused = true;
+        spot.first_line
+    }
+
+    /// The text is on screen again at `spot`'s place: the editor as it was, the caret there, the line at the top; or
+    /// the reader at its line, also when the text cannot be edited now. Returns the line to put at the top, or `None`
+    /// while an earlier draft's band waits for its answer (the spot then waits in `text_restore` for `restore_text`).
+    fn put_text_spot(&mut self, spot: TextAt) -> Option<usize> {
+        if spot.editing {
+            if self.text_offer.is_some() {
+                return None;
+            }
+            // Nobody pressed Edit: where it would not open the editor, nothing is said about it.
+            if self.source.can_save() && !self.source.saving() {
+                self.edit();
+            }
+            if let Some(editor) = self.editor.as_mut() {
+                self.focus = Some(EDITOR_KEY);
+                return Some(Self::apply_spot(editor, spot));
+            }
+        }
+        Some(spot.first_line)
+    }
+
+    /// A draft of this very window, typed on the version on screen: back in its editor by itself, with no question, at
+    /// `spot`.
+    fn put_own_draft(&mut self, opened: &str, kept: KeptText, spot: Option<TextAt>) {
+        self.set_aside = false;
+        self.text_offer = None;
+        self.source.draft_begin(&self.file.id, opened, &kept.text, kept.base, true);
+        let mut editor = Editor::new(kept.text.to_string(), opened.to_string());
+        if let Some(at) = spot {
+            self.text_top = Some(Self::apply_spot(&mut editor, at));
+        }
+        self.editor = Some(editor);
+        self.toast = None;
+        self.focus = Some(EDITOR_KEY);
+    }
+
     /// Between presses: the source is told what the editor holds; with no editor open, a draft of the text on screen is
-    /// asked for, once per open. `open`: the session gate is (a locked app asks nothing). `true`: a band came.
+    /// asked for, once per open. `open`: the session gate is (a locked app asks nothing). Where the person was in the
+    /// text (`text_restore`) is put back once the reader or the editor is on screen. `true`: the view must run again.
     pub(super) fn draft_poll(&mut self, open: bool) -> bool {
         self.note_draft();
         if self.editor.is_some() || self.text_offer_read || !open {
@@ -45,8 +111,34 @@ impl Ui {
             return false;
         };
         self.text_offer_read = true;
-        self.text_offer = kept;
-        self.text_offer.is_some()
+        let own = self.own_draft.take();
+        let mut spot = self.text_restore.take();
+        let mut changed = false;
+        if let Some(kept) = kept {
+            // Only the draft of this very window, typed on the version on screen; any other is offered in the band, and
+            // so is one that could not be saved from the editor now.
+            if own == Some(kept.base) && kept.base == self.file.version && self.source.can_save() {
+                self.put_own_draft(&text, kept, spot.take());
+            } else {
+                self.text_offer = Some(kept);
+            }
+            changed = true;
+        }
+        if let Some(at) = spot
+            && self.editor.is_none()
+        {
+            match self.put_text_spot(at) {
+                Some(top) => {
+                    self.text_top = Some(top);
+                    changed = true;
+                }
+                None if self.text_offer.is_some() => {
+                    self.text_restore = Some(at); // after the band's answer
+                }
+                None => {}
+            }
+        }
+        changed
     }
 
     /// What the text editor holds now goes to its draft (also right before the app ends or hides).
@@ -115,8 +207,11 @@ impl Ui {
         let Some(kept) = self.text_offer.take() else { return false };
         self.set_aside = false;
         self.source.draft_begin(&self.file.id, &opened, &kept.text, kept.base, true);
-        let mut editor = Editor::new(kept.text.to_string(), opened);
+        let mut editor = Editor::new(kept.text.to_string(), opened.to_string());
         editor.from = (kept.base != self.file.version).then_some(kept.base);
+        if let Some(at) = self.text_restore.take() {
+            self.text_top = Some(Self::apply_spot(&mut editor, at));
+        }
         self.editor = Some(editor);
         self.toast = Some(recovery::brought_words(&kept.at));
         self.focus = Some(EDITOR_KEY);

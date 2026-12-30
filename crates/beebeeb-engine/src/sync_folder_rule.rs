@@ -52,6 +52,7 @@ pub enum SyncFolderRefused {
 
 impl SyncFolderRefused {
     /// The refusal's name, for a log line.
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::NotAFullPath => "not_a_full_path",

@@ -26,6 +26,7 @@ mod form;
 mod forms;
 pub mod icons;
 pub mod late;
+mod kept_keys;
 mod overview;
 mod passkeys;
 mod plan;
@@ -43,6 +44,8 @@ mod tests_calls;
 mod tests_late;
 #[cfg(test)]
 mod tests_offline;
+#[cfg(test)]
+mod tests_kept_keys;
 #[cfg(test)]
 mod tests_security;
 #[cfg(test)]
@@ -227,6 +230,8 @@ pub enum Dialog {
     DeletionPassword(delete::DeletionAsk),
     /// Before a deletion is asked for: only the person can stop a plan a store renews. "I know, go on" asks for it.
     StoreRenewal,
+    /// Remove the keys other accounts kept on this computer: how many accounts they are for.
+    RemoveKeptKeys(usize),
 }
 
 // By hand: which confirm it is, never the id it holds.
@@ -253,6 +258,7 @@ impl std::fmt::Debug for Dialog {
             Dialog::ApproveTooLate => f.write_str("ApproveTooLate"),
             Dialog::StoreRenewal => f.write_str("StoreRenewal"),
             Dialog::DeletionPassword(ask) => write!(f, "DeletionPassword({ask:?})"),
+            Dialog::RemoveKeptKeys(_) => f.write_str("RemoveKeptKeys(..)"),
         }
     }
 }
@@ -282,7 +288,8 @@ impl Dialog {
             | Dialog::PasskeyMenu(_)
             | Dialog::RemovePasskey(_)
             | Dialog::LeaveCodes
-            | Dialog::StoreRenewal => false,
+            | Dialog::StoreRenewal
+            | Dialog::RemoveKeptKeys(_) => false,
             // DW-0708: the plan's size, use, renewal day and billing period. No key material.
             Dialog::Plan => false,
             // DW-0716: four lengths of time. No key material.

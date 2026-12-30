@@ -145,6 +145,7 @@ pub enum DeviceRequestRefused {
 
 impl DeviceRequestRefused {
     /// The refusal's name, for a log line: the kind only.
+    // words for the log
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Offline => "offline",

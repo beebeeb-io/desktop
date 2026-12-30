@@ -6,6 +6,8 @@ Modules 105–139, sorted by path.
 
 | Module | Purpose | Public API |
 |---|---|---|
+| `shares_api_tests.rs` | `Engine::shares_overview` and `Engine::share_change` on a real handle against the engine's fake account on loopback, with the share routes a | — |
+| `signin_api.rs` | A sign-in step a host's screens need beside the password, the code and the twelve words (`super`): leaving a sign-in that is half done. | — |
 | `signin_api_tests.rs` | The wipe of a half-done password sign-in: what the engine holds between the password and the end of the sign-in goes when the sign-in ends, | — |
 | `signin_unreachable_tests.rs` | A sign-in while the API cannot be reached, said promptly and never as a wrong password or the generic failure: a gateway's 502/503/504 is "B | — |
 | `signup_api.rs` | Creating an account, for a host without a UI toolkit (the native sign-up screens, DW-A31 to DW-A44): the email code, the password and its br | — |
@@ -39,5 +41,3 @@ Modules 105–139, sorted by path.
 | `viewer_chain_tests.rs` | The viewer's save and the write queue: a save never queues behind a write of the file that is not its own opening's. | — |
 | `viewer_copy_tests.rs` | A viewer save refused behind an earlier change to the file on this PC (task 2530, item 1): the refusal says whether that change is held back | — |
 | `viewer_edit_api.rs` | Keep a file on this PC and save a text edit, for the native viewer window: the pieces the viewer's switch and its editor ask of the engine, | — |
-| `viewer_edit_held.rs` | Which refusal a viewer save behind an earlier write of the file is (task 2530, item 1): the earlier change is held back and is not sent unti | — |
-| `viewer_edit_landing.rs` | What became of a viewer save's own queued upload, one look at the local state (w26, v5 bug 8). | — |

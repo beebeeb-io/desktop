@@ -235,7 +235,9 @@ impl<C: CredentialStores> BackupsEngine for Engine<C> {
             return Some("They go on when you resume sync.");
         }
         Some(match beebeeb_engine::power::current()? {
-            PausedFor::BatterySaver => "They go on when battery saver is off.",
+            PausedFor::BatterySaver => beebeeb_engine::power::battery_hold_words(
+                beebeeb_engine::power::BatteryHold::Backups,
+            ),
             PausedFor::Metered => "They go on when the network isn't metered.",
         })
     }

@@ -455,15 +455,26 @@ pub fn open<C: CredentialStores>(
         bind_to_server(&state_dir, entries, api_base)?;
     }
     super::new_app_note::look(identity);
-    // An older version's database gets its new form here, with a window that says so: the main one needs the engine.
-    if beebeeb_engine::local_state::state_db_has_an_older_form(&state_dir) {
+    // A list that is read whole, and an older version's database that gets its new form, go here behind a window that
+    // says so: the main one needs the engine. First the reading, then the form.
+    if beebeeb_engine::local_state::state_db_is_to_be_read_whole(&state_dir)
+        || beebeeb_engine::local_state::state_db_has_an_older_form(&state_dir)
+    {
         let folder = state_dir.clone();
         let (done, room) = mpsc::channel();
         crate::shell::platform::current().while_preparing(
             crate::shell::identity::AppIdentity::CURRENT.product_name(),
             PREPARING_WORDS,
             Box::new(move || {
-                let _ = done.send(beebeeb_engine::local_state::give_state_db_todays_form(&folder));
+                if beebeeb_engine::local_state::state_db_is_to_be_read_whole(&folder) {
+                    beebeeb_engine::local_state::read_state_db_whole(&folder);
+                }
+                let room = if beebeeb_engine::local_state::state_db_has_an_older_form(&folder) {
+                    beebeeb_engine::local_state::give_state_db_todays_form(&folder)
+                } else {
+                    true
+                };
+                let _ = done.send(room);
             }),
         );
         if room.recv() == Ok(false) {
@@ -487,4 +498,27 @@ pub fn open<C: CredentialStores>(
     }
     let gate = engine.restore();
     Ok((Opened { engine, identity, gate }, messages))
+}
+
+#[cfg(test)]
+mod tests {
+    fn squeezed(text: &str) -> String {
+        text.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// A list to read whole goes behind the same window and line as an older form, and the reading comes before the form.
+    #[test]
+    fn a_list_to_read_whole_goes_behind_the_window_and_is_read_before_the_form() {
+        let source = squeezed(include_str!("open.rs").split("#[cfg(test)]").next().unwrap());
+        let body = &source[source.find(&squeezed("pub fn open<C: CredentialStores>(")).unwrap()..];
+        let at = |step: &str| body.find(&squeezed(step)).unwrap_or_else(|| panic!("open has {step}"));
+        let window = at("while_preparing(");
+        assert!(at("state_db_is_to_be_read_whole(&state_dir)") < window);
+        assert!(at("state_db_has_an_older_form(&state_dir)") < window);
+        assert!(window < at("PREPARING_WORDS"));
+        let read = at("read_state_db_whole(&folder)");
+        let form = at("give_state_db_todays_form(&folder)");
+        assert!(window < read && read < form, "first the reading, then the form");
+        assert!(form < at("room.recv()"));
+    }
 }

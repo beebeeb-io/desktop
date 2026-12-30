@@ -157,10 +157,22 @@ pub async fn changed_folders(
     known: &Known,
     count: &RequestCount,
 ) -> Result<Vec<FolderDigests>, WalkError> {
+    Ok(few_changed_folders(api, root, known, count, usize::MAX).await?.unwrap_or_default())
+}
+
+/// [`changed_folders`] for a caller that has another way when much changed: `None` once more than `most` folders differ.
+/// The walk asks for one folder at a time.
+pub async fn few_changed_folders(
+    api: &ApiClient,
+    root: &str,
+    known: &Known,
+    count: &RequestCount,
+    most: usize,
+) -> Result<Option<Vec<FolderDigests>>, WalkError> {
     if let Some(trusted) = known.get(root)
         && digest_now(api, root, count).await? == *trusted
     {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let mut out = Vec::new();
     let mut queue = VecDeque::from([read_folder(api, root, count).await?]);
@@ -169,6 +181,9 @@ pub async fn changed_folders(
         for (child, digest) in &folder.child_folders {
             if known.get(child) == Some(digest) {
                 continue;
+            }
+            if out.len() + queue.len() + 1 >= most {
+                return Ok(None);
             }
             match read_folder(api, child, count).await {
                 Ok(read) => queue.push_back(read),
@@ -184,5 +199,5 @@ pub async fn changed_folders(
         requests = count.get(),
         "folder digest walk finished"
     );
-    Ok(out)
+    Ok(Some(out))
 }

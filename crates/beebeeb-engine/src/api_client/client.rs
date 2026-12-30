@@ -28,6 +28,12 @@ pub struct ApiClient {
     /// no default headers (so no `X-Beebeeb-*`), no cookies, no `Authorization`, redirects
     /// refused, https only (loopback http when the API itself is on loopback http).
     pub(super) storage_client: std::sync::OnceLock<Option<Client>>,
+    /// The same for presigned upload links (`upload_direct`): one for every part, so a connection to storage is used
+    /// again. Apart from `storage_client`, whose read timeout is too short for a part on its way out.
+    pub(super) upload_storage_client: std::sync::OnceLock<Option<Client>>,
+    /// The last discovery that offered direct uploads: what the links of a session that is already on its way are
+    /// checked against while the server does not answer the discovery.
+    pub(super) upload_discovery: std::sync::Mutex<Option<beebeeb_core::direct_transfer::Discovery>>,
     /// The pause after a 429, shared by every client of this account at this API base (`shared_rate_pause`).
     pub(super) rate_pause: std::sync::Arc<RatePause>,
 }
@@ -102,6 +108,8 @@ impl ApiClient {
             link: std::sync::Arc::new(crate::link_health::LinkMonitor::new()),
             direct_discovery: tokio::sync::Mutex::new(beebeeb_core::direct_transfer::DiscoveryCache::new()),
             storage_client: std::sync::OnceLock::new(),
+            upload_storage_client: std::sync::OnceLock::new(),
+            upload_discovery: std::sync::Mutex::new(None),
             rate_pause,
         }
     }
@@ -187,6 +195,8 @@ impl ApiClient {
             link: self.link.clone(),
             direct_discovery: tokio::sync::Mutex::new(beebeeb_core::direct_transfer::DiscoveryCache::new()),
             storage_client: std::sync::OnceLock::new(),
+            upload_storage_client: std::sync::OnceLock::new(),
+            upload_discovery: std::sync::Mutex::new(None),
             rate_pause: self.rate_pause.clone(),
         }
     }

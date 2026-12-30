@@ -807,7 +807,7 @@ pub use types_surface::{BandwidthSample, HeldGroup, QueueHold, StagedSaveSource,
 
 // Win-27: the one-time repair of the copies 0.9.x left with a zero tail (`windows_cf::repair_zero_tail`).
 mod zero_tail;
-pub use zero_tail::{CameLast, StagedLast, ZeroTailCandidate};
+pub use zero_tail::{CameLast, SentWhileOpen, StagedLast, ZeroTailCandidate};
 
 mod sql;
 use sql::*;

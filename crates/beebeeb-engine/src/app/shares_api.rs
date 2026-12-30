@@ -266,6 +266,7 @@ pub enum ShareChangeError {
 }
 
 impl ShareChangeError {
+    // words for the log
     pub fn words(self) -> &'static str {
         match self {
             Self::NotSignedIn => "not signed in",
@@ -377,6 +378,7 @@ pub enum ShareRefused {
 }
 
 impl ShareRefused {
+    // words for the log
     pub fn words(self) -> &'static str {
         match self {
             Self::NotSignedIn => "not signed in",

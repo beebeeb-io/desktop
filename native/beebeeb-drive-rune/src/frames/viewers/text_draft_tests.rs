@@ -17,6 +17,8 @@ struct Seen {
     counts: Cell<bool>,
     /// An edit of a document is taken.
     takes_edits: Cell<bool>,
+    /// The engine holds this file's editor across a lock of the screen.
+    kept_over: Cell<bool>,
 }
 
 struct Drafts {
@@ -70,6 +72,9 @@ impl ViewerSource for Drafts {
             base,
             at: "14:32".into(),
         }))
+    }
+    fn kept_across_lock(&self, _: &str) -> bool {
+        self.seen.kept_over.get()
     }
 }
 
@@ -238,4 +243,70 @@ fn words_dropped_at_the_quit_question_stay_dropped() {
     crate::shell::host::on_quit(&mut state, &mut tx);
     assert!(seen.calls.borrow().iter().any(|call| call == "discard quit prompt"));
     assert!(!seen.calls.borrow().iter().any(|call| call.contains("SetCell")), "nothing is sent after it");
+}
+
+/// A draft of this very window, typed before a lock on the version on screen: the editor comes back on it by itself, with
+/// no band and no question, and a save goes from its version. The title says it is not saved, as before the lock.
+#[test]
+fn a_draft_of_this_window_is_put_back_by_itself() {
+    let (source, seen) = source(Some(("typed before the lock", 3)));
+    let mut ui = Ui::open(source, board::NOTES).expect("the note opens");
+    ui.own_draft = Some(3);
+    assert!(ui.draft_poll(true));
+    assert!(!ui.has_text_offer() && !ui.set_aside, "no question, no band");
+    assert!(ui.dirty(), "the title says it is not saved, as before the lock");
+    let editor = ui.editor.as_ref().expect("the editor is back");
+    assert!(editor.from.is_none(), "typed on the version on screen");
+    assert!(ui.toast.is_none(), "nothing is said about it");
+    assert_eq!(ui.focus, Some(EDITOR_KEY));
+    assert_eq!(*seen.calls.borrow(), ["begin from 3, restored: true"]);
+    ui.save();
+    assert_eq!(
+        seen.calls.borrow().last().map(String::as_str),
+        Some("save typed before the lock from 3")
+    );
+}
+
+/// A draft of this window typed on another version than the one on screen: the band asks, as for any draft.
+#[test]
+fn a_draft_of_this_window_on_another_version_asks() {
+    let (source, _) = source(Some(("typed earlier", 2)));
+    let mut ui = Ui::open(source, board::NOTES).expect("the note opens");
+    ui.own_draft = Some(2);
+    assert!(ui.draft_poll(true));
+    assert!(ui.has_text_offer() && ui.editor.is_none() && !ui.dirty(), "the question first");
+}
+
+/// A draft of an earlier run of the app keeps its question, even on the version on screen.
+#[test]
+fn a_draft_of_an_earlier_run_keeps_its_question() {
+    let (source, _) = source(Some(("typed earlier", 3)));
+    let mut ui = Ui::open(source, board::NOTES).expect("the note opens");
+    assert!(ui.draft_poll(true));
+    assert!(ui.has_text_offer() && ui.editor.is_none() && !ui.dirty(), "the question first");
+    ui.edit();
+    assert_eq!(ui.toast.as_deref(), Some(ANSWER_FIRST));
+}
+
+/// A lock holds the editor in the window and keeps the version its draft was typed on; a sign-out drops both the draft's
+/// mark and the place.
+#[test]
+fn a_lock_marks_this_windows_draft_and_a_sign_out_drops_it() {
+    let mut state = crate::init();
+    let (source, seen) = source(None);
+    seen.kept_over.set(true);
+    assert!(super::super::open_from(&mut state, source, board::NOTES));
+    let ui = state.viewer.ui.as_mut().expect("the note is open");
+    ui.edit();
+    ui.editor.as_mut().expect("the editor").edit.text.push_str("typed");
+    crate::shell::host::dispatch(&mut state, Event::Gate(GateState::Locked));
+    super::super::lock_covers(&mut state);
+    assert_eq!(
+        state.viewer.own_text_draft,
+        Some((board::NOTES.to_string(), 3)),
+        "a draft of this window, on version 3"
+    );
+    super::super::end_session(&mut state, true);
+    assert!(state.viewer.own_text_draft.is_none(), "it goes with the account");
+    assert!(state.viewer.place.is_none(), "and so does the place");
 }

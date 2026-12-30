@@ -299,6 +299,7 @@ pub enum NotOurs {
 
 impl NotOurs {
     /// For the log: fixed words, never a SID.
+    // words for the log
     pub fn words(self) -> &'static str {
         match self {
             NotOurs::OwnUserUnknown => "this process's own user could not be read",

@@ -857,11 +857,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 }
                 settle(saved, id, name)
             };
-            // The document is not here, or not the account's to change, any more: a new file in Files, which the window
-            // goes to.
+            // The document is not here, or not the account's to change, any more: a new file in Files (or the next version
+            // of the own file this session's saves already took these words into), which the window goes to.
             let in_files = || {
                 let at = hhmm();
-                let made = match engine.save_at_the_top(session, &name, AtTheTop::Office(&bytes), &this_pc(), &at) {
+                let made = match engine.save_at_the_top(session, &id, &name, AtTheTop::Office(&bytes), &this_pc(), &at) {
                     Ok(copy) => new_file(copy, at),
                     Err(_) => Settled::Failed,
                 };
@@ -870,6 +870,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             };
             let save = |from: i64| match engine.save_office(session, &id, &bytes, from, epoch) {
                 Err(EditRefused::Gone | EditRefused::ReadOnly) => in_files(),
+                // The save failed while the engine already moved the change of this ended share to an own file: go on in
+                // that file.
+                Err(EditRefused::Failed)
+                    if engine.not_here(session, &id).is_some_and(|gone| gone.copy.is_some()) =>
+                {
+                    in_files()
+                }
                 saved => settle(saved, &id, &name),
             };
             // The version this save is made from: what its landing is told apart by ([`Unconfirmed::base`]).
@@ -1140,7 +1147,26 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     Err(_) => Settled::Said("Your new document was made, but it could not be opened here.".to_string()),
                 }
             }
-            Err(EditRefused::ReadOnly) => Settled::Refused("You can't add files to this folder.".to_string()),
+            Err(EditRefused::ReadOnly) => Settled::Refused(
+                crate::frames::office::edit::new_document::refusal_words(
+                    crate::frames::files::source::ActionError::Protected,
+                ),
+            ),
+            Err(EditRefused::NameTaken) => Settled::Refused(
+                crate::frames::office::edit::new_document::refusal_words(
+                    crate::frames::files::source::ActionError::NameTaken,
+                ),
+            ),
+            Err(EditRefused::NoRoom) => Settled::Refused(
+                crate::frames::office::edit::new_document::refusal_words(
+                    crate::frames::files::source::ActionError::NoRoom,
+                ),
+            ),
+            Err(EditRefused::TooLarge) => Settled::Refused(
+                crate::frames::office::edit::new_document::refusal_words(
+                    crate::frames::files::source::ActionError::TooLarge,
+                ),
+            ),
             Err(_) => Settled::Failed,
         }
     }

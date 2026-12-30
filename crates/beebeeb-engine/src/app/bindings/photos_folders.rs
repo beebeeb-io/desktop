@@ -60,6 +60,7 @@ pub enum PhotoFoldersRefused {
 
 impl PhotoFoldersRefused {
     /// A fixed word for a log line.
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::NotSignedIn => "not signed in",

@@ -384,6 +384,16 @@ pub fn promote_fetched_content(
     Ok(db.promote_fetched_content(file_id, version, &candidate)?)
 }
 
+/// From this plaintext size on an upload asks the server for direct (straight-to-storage) transfer.
+pub(super) const DIRECT_UPLOAD_FROM: u64 = 64 * 1024 * 1024;
+
+/// Does a fresh upload of `plaintext_size` bytes ask the server for direct transfer? Only a file of
+/// at least [`DIRECT_UPLOAD_FROM`], not of a share (`in_share`) and not one that gave direct transfer
+/// up earlier in this run (`gave_up`). Backups never take this path (`upload_version` refuses them).
+pub(super) fn upload_asks_direct(plaintext_size: u64, in_share: bool, gave_up: bool) -> bool {
+    plaintext_size >= DIRECT_UPLOAD_FROM && !in_share && !gave_up
+}
+
 /// The `init` request for one upload attempt. `proposed_id` is the item id this
 /// device has chosen for the operation — a create's own (possibly freshly
 /// minted) id, a replace's row id — and it is always sent: the server never

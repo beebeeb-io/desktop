@@ -645,7 +645,7 @@ async fn a_delete_waits_until_a_scan_looked_at_what_is_at_its_place() {
     std::fs::write(root.join("back.txt"), b"hello").unwrap();
     bridge.trash_hold.scans_run(true);
     the_delete_waits(&server, &bridge, &root).await;
-    bridge.trash_hold.look_ended(std::time::Instant::now());
+    bridge.trash_hold.look_ended(std::time::Instant::now(), Default::default());
     the_delete_goes(&bridge, &root).await;
     let _ = server.finish();
 }
@@ -660,7 +660,7 @@ async fn a_scan_that_began_before_does_not_count() {
     let began = std::time::Instant::now();
     std::thread::sleep(std::time::Duration::from_millis(5));
     the_delete_waits(&server, &bridge, &root).await;
-    bridge.trash_hold.look_ended(began);
+    bridge.trash_hold.look_ended(began, Default::default());
     the_delete_waits(&server, &bridge, &root).await;
     let _ = server.finish();
 }

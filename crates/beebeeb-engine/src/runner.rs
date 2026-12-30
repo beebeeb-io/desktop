@@ -748,6 +748,7 @@ async fn run(
         tracker: tracker.clone(),
         app: app.clone(),
         live: Arc::clone(&live),
+        pulled: Arc::new(AtomicBool::new(false)),
         #[cfg(target_os = "windows")]
         kept: kept_refetch.clone(),
     };
@@ -916,7 +917,7 @@ async fn run(
                 // The loop keeps running so it can receive the cancel
                 // signal and so it wakes up promptly when resumed.
                 let user_paused = sync_paused.load(Ordering::Relaxed);
-                let hold = power_hold(identity, user_paused);
+                let hold = power_hold(identity, user_paused, awaiting_first_list);
                 let mode = RunMode::of_flag(user_paused || hold.is_some());
                 if mode.is_paused() {
                     backup_scheduler.pause();
@@ -1044,6 +1045,7 @@ async fn run(
                 let early_placeholders = awaiting_first_list.then(|| crate::windows_cf::EarlyPasses::start(&sync_root));
                 let pulled = sync_tick_outcome(&bridge, &sync_root).await;
                 pulled_this_run = true;
+                beside.pulled.store(true, Ordering::SeqCst);
                 #[cfg(target_os = "windows")]
                 if let Some(early) = early_placeholders {
                     early.stop().await;
@@ -1080,7 +1082,6 @@ async fn run(
                     ));
                 }
                 match pulled {
-                    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
                     Ok(mut tick) => {
                         // `Ok` is not proof the session works: a refused pull also returns `Ok` (task 2521). Only a
                         // pull that came back clears the auth-failure streak (task 1546 finding 5); a 401 pull adds
@@ -1268,6 +1269,42 @@ async fn run(
                         }
                         #[cfg(target_os = "macos")]
                         step_ended("finder items", 0);
+                        // RC2-6b: whether this tick changed what the windows list (they read their lists again only
+                        // then, not after every check): items applied, a queued operation finished, a conflict, a
+                        // shared root removed, or (below) a native pin or "Free up space" reconciled.
+                        let mut tick_changed = !tick.applied_item_ids.is_empty()
+                            || !tick.conflicts.is_empty()
+                            || tick.rebuilt_agreed > 0
+                            || shared_roots_changed;
+                        // Something in a folder the account shares is asked about now.
+                        tick_changed |= bridge.take_noted_for_members();
+                        #[cfg(target_os = "windows")]
+                        {
+                            tick_changed |= followed > 0;
+                        }
+                        // The first backup, or what waits to be sent, can take hours from here on: Finder and the windows
+                        // hear before it what this pull brought, and on Windows the pulls beside it place that.
+                        if backups_after_pull.is_some() || db.anything_queued().unwrap_or(true) {
+                            let applied = std::mem::take(&mut tick.applied_item_ids);
+                            signal_working_set_owing(
+                                &mut owed_working_set_signal,
+                                &db,
+                                "remote_changes_applied",
+                                &applied,
+                            );
+                            // The bridge gate was busy: the first look beside the step signals it.
+                            #[cfg(target_os = "macos")]
+                            if owed_working_set_signal.is_owing() {
+                                owe_working_set_signal(&std::mem::take(&mut owed_working_set_signal).ids);
+                            }
+                            loop_state.changed_beside.fetch_add(applied.len(), Ordering::SeqCst);
+                            if tick_changed {
+                                if let Some(status) = tracker.note_change_now() {
+                                    emit_payload(&app, status);
+                                }
+                                app.wake();
+                            }
+                        }
                         if let Some(sources) = backups_after_pull {
                             let source_count = sources.len();
                             let passes = backup_scheduler.tick(&bridge, &sync_root, sources, std::time::Instant::now());
@@ -1285,20 +1322,7 @@ async fn run(
                         );
                         let completed_sync_work = beside.beside(PullLock::Free, step).await + kept_both;
                         step_ended("queue", completed_sync_work as usize);
-                        // RC2-6b: whether this tick changed what the windows list (they read their lists again only
-                        // then, not after every check): items applied, a queued operation finished, a conflict, a
-                        // shared root removed, or (below) a native pin or "Free up space" reconciled.
-                        let mut tick_changed = !tick.applied_item_ids.is_empty()
-                            || completed_sync_work > 0
-                            || !tick.conflicts.is_empty()
-                            || tick.rebuilt_agreed > 0
-                            || shared_roots_changed;
-                        // Something in a folder the account shares is asked about now.
-                        tick_changed |= bridge.take_noted_for_members();
-                        #[cfg(target_os = "windows")]
-                        {
-                            tick_changed |= followed > 0;
-                        }
+                        tick_changed |= bridge.take_noted_for_members() || completed_sync_work > 0;
                         enforce_cache_budget(&app, &bridge, &mut quota_warning_notifications);
                         step_ended("cache limit", 0);
 
@@ -1717,10 +1741,10 @@ fn signal_working_set_owing(owed: &mut OwedWorkingSetSignal, db: &StateDb, reaso
 }
 
 /// The tick's queue step: one run of the local operation queue and the one working-set signal it owes. `applied` is
-/// the tick's remote applies, merged into that one signal (task 1697 review fix T3). Spec 2026-10-10 §6.2 (task 1887):
-/// the send phase's wake runs this same step between ticks, with no remote applies, so the phase adds no signal site;
-/// while a phase is armed, what each attempt met is noted on its link, the tick's attempts included. Returns how many
-/// operations completed.
+/// the tick's remote applies, merged into that one signal (task 1697 review fix T3); none when they were told before the
+/// step. Spec 2026-10-10 §6.2 (task 1887): the send phase's wake runs this same step between ticks, with no remote
+/// applies, so the phase adds no signal site; while a phase is armed, what each attempt met is noted on its link, the
+/// tick's attempts included. Returns how many operations completed.
 async fn queue_step(
     bridge: &Arc<EngineBridge>,
     sync_root: &Path,

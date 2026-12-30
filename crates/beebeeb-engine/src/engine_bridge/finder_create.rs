@@ -2,6 +2,40 @@
 
 use super::*;
 
+/// Hashes the plain bytes as `write_hydrated_from_reader` takes them, so the place's record names what was
+/// written without reading it again.
+struct HashingReader<R> {
+    inner: R,
+    hasher: sha2::Sha256,
+    bytes: u64,
+}
+
+impl<R: std::io::Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        use sha2::Digest;
+        Self {
+            inner,
+            hasher: sha2::Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn finish(self) -> (String, u64) {
+        use sha2::Digest;
+        (format!("{:x}", self.hasher.finalize()), self.bytes)
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes += n as u64;
+        Ok(n)
+    }
+}
+
 impl EngineBridge {
     /// mac-258: one line per File Provider create the engine queued, so a Finder create that never
     /// reached the engine shows by its absence (mac-255 had none to look for). The kind only: no
@@ -445,26 +479,13 @@ impl EngineBridge {
         // server for the current version, and the item keeps the parked status (§9.1).
         let mut copy_missing = false;
         for _ in 0..2 {
-            let Some((path, parked)) = self.db.queue_fetch_source(&file_id)? else {
+            let Some((op_id, write_id, path, parked, sealed)) = self.db.queue_fetch_source(&file_id)? else {
                 copy_missing = false;
                 break;
             };
             self.seam("hydrate:before_open");
-            match std::fs::File::open(&path) {
-                Ok(mut staged) => {
-                    if let Some(parent) = dest.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let bytes = write_hydrated_from_reader(dest, allowed_roots, &mut staged)?;
-                    // Recorded as the server path records it, so the sign-out sweep finds a
-                    // copy written outside the hydrate cache.
-                    self.record_hydrated_destination(&file_id, dest)?;
-                    if let Some(progress) = progress {
-                        progress(bytes, bytes);
-                    }
-                    log_hydrate_served(&file_id, HydrateSource::Queue);
-                    return Ok(HydrateSource::Queue);
-                }
+            let mut staged_file = match std::fs::File::open(&path) {
+                Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && parked => {
                     copy_missing = false;
                     break;
@@ -474,7 +495,54 @@ impl EngineBridge {
                     continue;
                 }
                 Err(e) => return Err(e.into()),
+            };
+            // A sealed Office save is opened in memory and the place gets its plain document, as every other
+            // file there; plaintext lives only in memory until the write and at `dest` after it. If the copy does
+            // not open (a lock, a wrong hash) the error goes back and the system asks again: never the sealed bytes.
+            let (hash, bytes, hashed) = if sealed {
+                drop(staged_file);
+                let Some(op) = self.db.get_operation(&op_id)? else {
+                    // The write left the queue while the fetch was being decided: ask again, the server has it.
+                    copy_missing = false;
+                    break;
+                };
+                let staged_hash = self.db.staged_payload_hash(&path)?;
+                let plain = self.open_sealed_office(&op, Path::new(&path), staged_hash.as_deref())?;
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut reader = HashingReader::new(std::io::Cursor::new(&plain[..]));
+                let bytes = write_hydrated_from_reader(dest, allowed_roots, &mut reader)?;
+                let (hash, hashed) = reader.finish();
+                (hash, bytes, hashed)
+            } else {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut reader = HashingReader::new(&mut staged_file);
+                let bytes = write_hydrated_from_reader(dest, allowed_roots, &mut reader)?;
+                let (hash, hashed) = reader.finish();
+                (hash, bytes, hashed)
+            };
+            // The bytes are at `dest`: one place_writes record for the file with this write id and the SHA-256
+            // and size hashed while writing, so the landing finds its copy was the place's.
+            let fetched = crate::state_db::PlaceWrite {
+                file_id: file_id.clone(),
+                write_id: write_id.clone(),
+                hash,
+                payload_path: path.clone(),
+                size_bytes: i64::try_from(hashed).unwrap_or(i64::MAX),
+                modified_at: now_secs(),
+            };
+            self.db.record_place_write_fetched(&fetched)?;
+            // Recorded as the server path records it, so the sign-out sweep finds a
+            // copy written outside the hydrate cache.
+            self.record_hydrated_destination(&file_id, dest)?;
+            if let Some(progress) = progress {
+                progress(bytes, bytes);
             }
+            log_hydrate_served(&file_id, HydrateSource::Queue);
+            return Ok(HydrateSource::Queue);
         }
         if copy_missing {
             return Err(anyhow::Error::new(QueuedCopyMissing));
@@ -587,5 +655,303 @@ impl EngineBridge {
 fn say_it_is_owed(owed: bool, outcome: &mut FinderWriteOutcome) {
     if owed && let FinderWriteOutcome::Queued { message, .. } = outcome {
         *message = "queued for encrypted sync".to_string();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state_db::{FileEntry, FileStatus, ItemKind, LandingInput, PlaceWrite, StateDb};
+
+    const KEY: [u8; 32] = [171u8; 32];
+    const FILE: &str = "44a1b0e4-52b5-4c8a-9d1e-1f2a3b4c5d6e";
+
+    fn bridge() -> (tempfile::TempDir, EngineBridge) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path().join("state.db")).unwrap());
+        let api = Arc::new(crate::api_client::ApiClient::new(
+            "http://127.0.0.1:9".into(),
+            "token".into(),
+            KEY,
+        ));
+        (dir, EngineBridge::new(&crate::identity::TEST, db, api))
+    }
+
+    /// A row of a file whose version 1 is at the place, with `write_id` queued for its staged copy at `path`.
+    fn seed_save(bridge: &EngineBridge, write_id: &str, path: &str, metadata: Option<serde_json::Value>) {
+        bridge
+            .db
+            .upsert_file_with_contract(
+                &FileEntry {
+                    file_id: FILE.into(),
+                    path: "notes.txt".into(),
+                    status: FileStatus::Local,
+                    size_bytes: 10,
+                    modified_at: 1_700_000_000,
+                    content_hash: None,
+                    remote_updated_at: 1,
+                    parent_id: None,
+                    item_kind: ItemKind::File,
+                },
+                |contract| {
+                    contract.current_version = 1;
+                    contract.local_base_version = 1;
+                    contract.local_hash = Some("agreed-v1".into());
+                    contract.item_kind = ItemKind::File;
+                },
+            )
+            .unwrap();
+        let metadata_sql = match metadata.map(|value| value.to_string()) {
+            Some(raw) => format!("'{raw}'"),
+            None => "NULL".to_string(),
+        };
+        bridge
+            .db
+            .test_execute(&format!(
+                "UPDATE files SET held_write_id = '{write_id}' WHERE file_id = '{FILE}';"
+            ))
+            .unwrap();
+        bridge
+            .db
+            .test_execute(&format!(
+                "INSERT INTO operation_queue (op_id, kind, file_id, write_id, payload_path, metadata_json) \
+                 VALUES ('op-1', 'upload_version', '{FILE}', '{write_id}', '{path}', {metadata_sql})"
+            ))
+            .unwrap();
+    }
+
+    fn land(bridge: &EngineBridge, write_id: &str, produced_version: i64) -> crate::state_db::LandingOutcome {
+        let input = LandingInput {
+            op_id: "op-1",
+            claim_id: None,
+            write_id: Some(write_id),
+            local_file_id: FILE,
+            server_file_id: FILE,
+            target_path: Some("notes.txt"),
+            parent_id: None,
+            landed_base: Some(1),
+            produced_version,
+            produced_object_version_id: "obj-v2",
+            size_bytes: 10,
+            content_type: Some("text/plain"),
+            mime_type: None,
+            completed_payload: Some("unused"),
+            completed_payload_hash: None,
+            // As a macOS Finder save that the system did not hand over: the landing learns the place only from the
+            // record the fetch wrote.
+            place_written: false,
+            finalization: None,
+            now: 1_700_000_100,
+        };
+        let rekey = |op: &crate::state_db::PendingOperation,
+                     _: &str|
+         -> std::result::Result<Option<String>, crate::state_db::StateDbError> {
+            Ok(op.metadata_json.clone())
+        };
+        bridge.db.apply_landing(&input, &rekey).unwrap().expect("the op lands")
+    }
+
+    /// A stored zip of one small entry, so the bytes at the place open as a zip: local header, central directory, end
+    /// of central directory.
+    fn zip_of(name: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut z = Vec::new();
+        let crc: u32 = {
+            let mut c = 0xFFFF_FFFFu32;
+            for &b in body {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        };
+        let n = name.len() as u16;
+        let len = body.len() as u32;
+        z.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x08\x00\x00\x00\x00\x00");
+        z.extend_from_slice(&crc.to_le_bytes());
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&n.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(name);
+        z.extend_from_slice(body);
+        let cd_offset = z.len() as u32;
+        z.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x08\x00\x00\x00\x00\x00");
+        z.extend_from_slice(&crc.to_le_bytes());
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&n.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&cd_offset.to_le_bytes());
+        z.extend_from_slice(name);
+        let cd_size = (z.len() as u32) - cd_offset;
+        z.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00");
+        z.extend_from_slice(&1u16.to_le_bytes());
+        z.extend_from_slice(&1u16.to_le_bytes());
+        z.extend_from_slice(&cd_size.to_le_bytes());
+        z.extend_from_slice(&cd_offset.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z
+    }
+
+    /// A waiting text save is fetched from its staged copy, the place's record names what was written, and the
+    /// landing knows the place held that save: the row is not behind.
+    #[tokio::test]
+    async fn a_waiting_text_save_is_fetched_and_its_landing_leaves_the_row_not_behind() {
+        let (dir, bridge) = bridge();
+        let staged = dir.path().join("staged-text");
+        std::fs::write(&staged, b"queued text").unwrap();
+        seed_save(&bridge, "w1", &staged.to_string_lossy(), None);
+        let dest = dir.path().join("place").join("notes.txt");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        assert_eq!(
+            bridge.serve_hydrate(FILE, &dest, &[dir.path()], None).await.unwrap(),
+            HydrateSource::Queue
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"queued text");
+        let write = bridge.db.place_write(FILE).unwrap().unwrap();
+        assert_eq!(write.write_id, "w1");
+        assert_eq!(write.hash, crate::engine_bridge::sha256_hex(b"queued text"));
+        assert_eq!(write.size_bytes, 11);
+        assert!(bridge.db.list_dead_place_writes().unwrap().is_empty(), "its op is queued");
+        let outcome = land(&bridge, "w1", 2);
+        assert!(outcome.place_held_the_write);
+        assert_eq!(bridge.db.place_write(FILE).unwrap(), None, "the landing took the record");
+        let contract = bridge.db.get_file_contract_state(FILE).unwrap().unwrap();
+        assert_eq!(contract.local_base_version, 2, "the place is the version that landed");
+        assert_eq!(
+            contract.local_hash.as_deref(),
+            Some(crate::engine_bridge::sha256_hex(b"queued text").as_str())
+        );
+    }
+
+    /// A sealed Office save is fetched as the plain document (a zip at the place), its landing knows the copy,
+    /// and the record holds the plain hash, never the sealed bytes.
+    #[tokio::test]
+    async fn a_waiting_sealed_office_save_is_fetched_as_the_plain_zip_it_is() {
+        let plain = zip_of(b"word/document.xml", b"<w:document/>");
+        assert!(plain.starts_with(b"PK\x03\x04"));
+
+        let (dir, bridge) = bridge();
+        let sealed = beebeeb_core::local_seal::seal_recovery_snapshot(
+            &beebeeb_core::kdf::MasterKey::from_bytes(KEY),
+            FILE,
+            &beebeeb_core::local_seal::SnapshotMeta {
+                base_version: 1,
+                saved_at: 1_700_000_000,
+                kind: 1,
+            },
+            &plain,
+        )
+        .unwrap();
+        assert_ne!(sealed, plain);
+        let staged = dir.path().join("staged-sealed");
+        std::fs::write(&staged, &sealed).unwrap();
+        bridge
+            .db
+            .track_staged_payload(&staged.to_string_lossy(), None, false)
+            .unwrap();
+        bridge
+            .db
+            .set_staged_payload_hash(&staged.to_string_lossy(), &crate::engine_bridge::sha256_hex(&sealed))
+            .unwrap();
+        seed_save(
+            &bridge,
+            "w1",
+            &staged.to_string_lossy(),
+            Some(serde_json::json!({"staged_seal": "office-v1"})),
+        );
+        let dest = dir.path().join("place").join("notes.docx");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        assert_eq!(
+            bridge.serve_hydrate(FILE, &dest, &[dir.path()], None).await.unwrap(),
+            HydrateSource::Queue
+        );
+        let at_place = std::fs::read(&dest).unwrap();
+        assert_eq!(at_place, plain, "the place holds the plain document, not the sealed copy");
+        assert!(at_place.starts_with(b"PK\x03\x04"), "a zip that opens");
+        assert!(at_place.windows(4).any(|w| w == b"PK\x01\x02"));
+        assert!(at_place.windows(4).any(|w| w == b"PK\x05\x06"));
+        let write = bridge.db.place_write(FILE).unwrap().unwrap();
+        assert_eq!(
+            write.hash,
+            crate::engine_bridge::sha256_hex(&plain),
+            "the plain document's hash"
+        );
+        assert_eq!(write.size_bytes, plain.len() as i64);
+        let outcome = land(&bridge, "w1", 2);
+        assert!(outcome.place_held_the_write);
+        let contract = bridge.db.get_file_contract_state(FILE).unwrap().unwrap();
+        assert_eq!(contract.local_base_version, 2);
+        assert_eq!(
+            contract.local_hash.as_deref(),
+            Some(crate::engine_bridge::sha256_hex(&plain).as_str())
+        );
+    }
+
+    /// A sealed copy that does not open (a wrong hash) goes back as an error and nothing is written to the
+    /// place: the system asks again, and the sealed bytes never arrive there.
+    #[tokio::test]
+    async fn a_sealed_copy_that_does_not_open_leaves_the_place_untouched() {
+        let (dir, bridge) = bridge();
+        let sealed = b"not a recovery snapshot".to_vec();
+        let staged = dir.path().join("staged-bad");
+        std::fs::write(&staged, &sealed).unwrap();
+        bridge
+            .db
+            .set_staged_payload_hash(&staged.to_string_lossy(), &crate::engine_bridge::sha256_hex(&sealed))
+            .unwrap();
+        seed_save(
+            &bridge,
+            "w1",
+            &staged.to_string_lossy(),
+            Some(serde_json::json!({"staged_seal": "office-v1"})),
+        );
+        let dest = dir.path().join("place").join("notes.docx");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let result = bridge.serve_hydrate(FILE, &dest, &[dir.path()], None).await;
+        assert!(result.is_err());
+        assert!(!dest.exists(), "never the sealed bytes");
+        assert_eq!(bridge.db.place_write(FILE).unwrap(), None, "no record before bytes are there");
+    }
+
+    /// A second save between the fetch and the landing leaves the row behind, as now: the place's record names
+    /// the later write, so the earlier landing does not take it as the place's bytes.
+    #[tokio::test]
+    async fn a_second_save_between_the_fetch_and_the_landing_leaves_the_row_behind() {
+        let (dir, bridge) = bridge();
+        let staged = dir.path().join("staged-text");
+        std::fs::write(&staged, b"first save").unwrap();
+        seed_save(&bridge, "w1", &staged.to_string_lossy(), None);
+        let dest = dir.path().join("place").join("notes.txt");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        bridge.serve_hydrate(FILE, &dest, &[dir.path()], None).await.unwrap();
+        // A later save replaced the place's record before w1's landing.
+        assert!(
+            bridge
+                .db
+                .record_place_write_fetched(&PlaceWrite {
+                    file_id: FILE.into(),
+                    write_id: "w2".into(),
+                    hash: crate::engine_bridge::sha256_hex(b"second save"),
+                    payload_path: staged.to_string_lossy().into_owned(),
+                    size_bytes: 11,
+                    modified_at: 1_700_000_050,
+                })
+                .unwrap()
+        );
+        let outcome = land(&bridge, "w1", 2);
+        assert!(!outcome.place_held_the_write);
+        let contract = bridge.db.get_file_contract_state(FILE).unwrap().unwrap();
+        assert_eq!(contract.local_base_version, 1, "the place stays at its own version: behind");
+        assert_eq!(
+            bridge.db.place_write(FILE).unwrap().unwrap().write_id,
+            "w2",
+            "the later save's record stays"
+        );
     }
 }

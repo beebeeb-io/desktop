@@ -25,7 +25,7 @@ Modules 68–106, sorted by path.
 | `reauth.rs` | Ruling R8 (spec 2026-10-06 §3): a sign-in on a Mac that already holds an account is either the same account signing in again (only the sessi | — |
 | `reconcile_measure_tests.rs` | Tasks 1888 + 2226, plan Task 1 Step 7: the reconcile pass on a copy of a real queue, timed per transaction, to set [`super::RECONCILE_UNITS_ | — |
 | `resnapshot_stage.rs` | mac-257: stage a re-snapshot that a quit cuts, so RC45 check 250 can be watched on a real launch. | — |
-| `runner.rs` | Long-running engine task: owns the lock file + state DB + API client, runs a periodic sync tick, emits status events to the WebView via Taur | AuthHealth (6), device_name, hostname_or_unknown, window_in_front, AbortOutcome (2), AttemptSignals (3), EngineRunner, ResumeTicket (4), SendPhaseLink (2), Wake (4), nudge_wait, phase_step_due, … (+7 more) |
+| `runner.rs` | Long-running engine task: owns the lock file + state DB + API client, runs a periodic sync tick, emits status events to the WebView via Taur | AuthHealth (6), device_name, hostname_or_unknown, window_in_front, AbortOutcome (2), AttemptSignals (3), EngineRunner, ResumeTicket (5), SendPhaseLink (2), Wake (4), nudge_wait, phase_step_due, … (+7 more) |
 | `session.rs` | The signed-in session as the engine holds it: the token and the vault key, wiped when dropped. | — |
 | `session_commands.rs` | Windows command admission, independent of whether a sync root/runner exists. | — |
 | `session_tests.rs` | The engine's signed-in `Session` (the token and the vault key) wipes itself when dropped and prints neither. | — |
@@ -35,7 +35,7 @@ Modules 68–106, sorted by path.
 | `source_pin.rs` | Test-only helper for the tests that read this crate's own source text. | — |
 | `staged_payload.rs` | Durable ownership of plaintext copies, including work cancelled before an upload session exists. | — |
 | `staged_payload/unfinished.rs` | Which staged copies nothing names can go ([`settle`]). | — |
-| `state_db.rs` | SQLite-backed per-file sync state. | RecordedIdentity (3), RowSeen (2), TOUCHED_CAP, Touched (2), KeptRow (3), KeptSummary (2), LocalFile (6), SubtreeDelete (2), UnsentCopy (3), UnsentFile (2), UnsentKeeping (4), PutBack (3), … (+154 more) |
+| `state_db.rs` | SQLite-backed per-file sync state. | RecordedIdentity (3), RowSeen (2), TOUCHED_CAP, Touched (2), KeptRow (3), KeptSummary (2), LocalFile (6), SubtreeDelete (2), UnsentCopy (3), UnsentFile (2), UnsentKeeping (4), PutBack (3), … (+155 more) |
 | `state_paths.rs` | Where `state.db`, the lock and the device identity live, and the one-way move out of the legacy `.beebeeb` dir. | — |
 | `status_views.rs` | What the status surfaces list from the state database and the transfer board: the recent files, the overview's rows, the transfers a locked | — |
 | `stored_path.rs` | Task 2413, path checks: what a server row's name and stored path may be, and the one map from a stored path onto the sync folder. | — |

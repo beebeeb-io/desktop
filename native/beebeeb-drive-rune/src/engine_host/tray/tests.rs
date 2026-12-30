@@ -84,14 +84,18 @@ fn error(code: &'static str) -> HostMessage {
     report(status)
 }
 
-/// The engine's `paused` while it holds sync on a metered connection (`power::PausedFor::Metered`).
-fn metered() -> HostMessage {
+/// The engine's `paused` while it holds sync itself (`power::PausedFor`).
+fn held(hold: beebeeb_engine::power::PausedFor) -> HostMessage {
     let mut status = plain_status("paused", None, None);
     status.reason = Some(Reason {
-        code: beebeeb_engine::power::PausedFor::Metered.code(),
+        code: hold.code(),
         detail: None,
     });
     report(status)
+}
+
+fn metered() -> HostMessage {
+    held(beebeeb_engine::power::PausedFor::Metered)
 }
 
 fn pause(state: PauseState) -> HostMessage {
@@ -152,6 +156,13 @@ fn each_report_of_the_engine_moves_the_view_the_flyout_and_the_b_read() {
         ),
         // 090b: the engine's own hold on a metered connection (the flyout offers Sync anyway).
         (metered(), "paused", Report::Metered, EngineState::Checking),
+        // And while the system saves its battery.
+        (
+            held(beebeeb_engine::power::PausedFor::BatterySaver),
+            "paused",
+            Report::Saver,
+            EngineState::Waiting,
+        ),
         (pause(PauseState::Idle), "", Report::Unknown, EngineState::Checking),
         (plain("offline"), "offline", Report::Offline, EngineState::Offline),
         (error("timeout"), "error", Report::ServerError, EngineState::Offline),

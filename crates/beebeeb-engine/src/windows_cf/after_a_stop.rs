@@ -1,8 +1,13 @@
 //! Windows keeps the bytes a program wrote in memory for some seconds, while the file's size, time and name are on the
 //! disk earlier; so after a stop of the computer the end of such a file can read as zeros. At a start the files that
-//! were written last get their whole content, in two steps:
+//! were written last get their whole content, in three steps:
 //! - [`at_start`], before the watcher or an upload looks at the sync folder: a file whose save still waits to be sent
 //!   gets its end back from the staged copy of that save, which was flushed and hashed before the queue named it;
+//! - [`looked_at_sent_while_open`], still in [`at_start`] and before the watcher: a file whose own upload landed while
+//!   a program had it open could not be marked in sync then (and is an ordinary file when that program saves by
+//!   replacing it), and is in no other group. When it still has the size and time it was staged with and zeros at its
+//!   end, while the account has exactly that version, it goes the way of [`look_again`]: emptied when it is not the
+//!   agreed content, so the next read fetches it whole;
 //! - [`look_again`], beside the engine: a file that came here last and is in sync goes through the zero tail repair
 //!   (`repair_zero_tail`), which empties it when it is not the agreed content, so the next read fetches it whole.
 //!
@@ -18,9 +23,11 @@ use std::path::Path;
 
 use windows::Win32::Foundation::HANDLE;
 
-use super::repair_zero_tail::{ZeroTail, repair_tail, tail_is_zero};
+use super::repair_zero_tail::{ZeroTail, repair_sent, repair_tail, tail_is_zero};
 use super::{placeholders, poison};
-use crate::state_db::{CameLast, StateDb};
+use crate::state_db::{
+    CameLast, FileStatus, ItemKind, SentWhileOpen, StateDb, ZeroTailCandidate,
+};
 
 /// How long before the newest one something counts as come last: far longer than Windows keeps written bytes in memory.
 const LAST_SECONDS: i64 = 120;
@@ -30,6 +37,9 @@ const TRY_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(20
 
 /// How much one step of a comparison reads.
 const STEP: usize = 1024 * 1024;
+
+/// A line of `sent_while_open` older than this (seconds) goes at the start and is not looked at.
+const A_DAY_SECONDS: i64 = 24 * 60 * 60;
 
 const SHARING_VIOLATION: i32 = 32;
 
@@ -44,8 +54,9 @@ enum End {
     Later(&'static str),
 }
 
-/// Before anything looks at the sync folder: the files that wait to be sent get their end back, and the files that
-/// came last are listed for [`look_again`] (read now: what lands from here on is newer). Blocking.
+/// Before anything looks at the sync folder: the files that wait to be sent get their end back, the files that were
+/// sent while a program had them open are looked at, and the files that came last are listed for [`look_again`]
+/// (read now: what lands from here on is newer). Blocking.
 pub fn at_start(db: &StateDb, sync_root: &Path) -> CameLast {
     match db.staged_last(LAST_SECONDS) {
         Ok(waiting) => {
@@ -87,6 +98,7 @@ pub fn at_start(db: &StateDb, sync_root: &Path) -> CameLast {
             "after a stop: the last uploads could not be listed"
         ),
     }
+    looked_at_sent_while_open(db, sync_root);
     db.came_here_last(LAST_SECONDS).unwrap_or_else(|error| {
         tracing::warn!(
             reason = crate::engine_bridge::error_category(&error),
@@ -149,6 +161,168 @@ pub fn look_again(sync_root: &Path, came: &CameLast) {
             "after a stop: what was looked at could not be noted"
         );
     }
+}
+
+/// After a stop, before the watcher: the files whose own upload landed while a program had them open. Lines older
+/// than a day go first. A file with another size or time than its line is the person's newer work: the line goes and
+/// the file stays as it is. A file still with the line's size and time and zeros at its end, while the account has
+/// exactly the version of the line, goes the way of [`look_again`] and is emptied when it is not the agreed content.
+fn looked_at_sent_while_open(db: &StateDb, sync_root: &Path) {
+    let now = now_secs();
+    if let Err(error) = db.forget_sent_while_open_before(now - A_DAY_SECONDS) {
+        tracing::warn!(
+            reason = crate::engine_bridge::error_category(&error),
+            "after a stop: the files sent while open could not be listed"
+        );
+        return;
+    }
+    let lines = match db.sent_while_open() {
+        Ok(lines) => lines,
+        Err(error) => {
+            tracing::warn!(
+                reason = crate::engine_bridge::error_category(&error),
+                "after a stop: the files sent while open could not be listed"
+            );
+            return;
+        }
+    };
+    let (mut looked_at, mut emptied, mut later) = (0usize, 0usize, 0usize);
+    for line in &lines {
+        looked_at += 1;
+        let mut outcome = look_at_sent_while_open(db, sync_root, line);
+        for _again in 0..2 {
+            if outcome != ZeroTail::Later("in_use") {
+                break;
+            }
+            std::thread::sleep(TRY_AGAIN_AFTER);
+            outcome = look_at_sent_while_open(db, sync_root, line);
+        }
+        match outcome {
+            ZeroTail::Emptied { .. } => emptied += 1,
+            ZeroTail::Fine(_) => {}
+            ZeroTail::Later(_) => later += 1,
+        }
+    }
+    if emptied + later > 0 {
+        tracing::info!(
+            looked_at,
+            emptied,
+            later,
+            "after a stop: the files sent while open were looked at"
+        );
+    }
+}
+
+/// One line of `sent_while_open`: its file goes the way of [`look_again`] when it still has the line's size and time,
+/// zeros at its end, and the account has exactly the version of the line. Every other line goes and the file is left
+/// as it is. A line left `Later` stays for the next start.
+fn look_at_sent_while_open(db: &StateDb, sync_root: &Path, line: &SentWhileOpen) -> ZeroTail {
+    // This process's own fetch of the file is refused, so no read below is ever one.
+    let _scope = crate::no_fetch_scope::enter(&[line.file_id.as_str()]);
+    let contract = match db.get_file_contract_state(&line.file_id) {
+        Ok(Some(contract)) => contract,
+        Ok(None) => {
+            forget_line(db, &line.file_id);
+            return ZeroTail::Fine("missing");
+        }
+        Err(_) => return ZeroTail::Later("row"),
+    };
+    let row = match db.get_file(&line.file_id) {
+        Ok(Some(row)) if row.status == FileStatus::Local && row.item_kind == ItemKind::File => row,
+        Ok(_) => {
+            forget_line(db, &line.file_id);
+            return ZeroTail::Fine("missing");
+        }
+        Err(_) => return ZeroTail::Later("row"),
+    };
+    // The account has exactly the line's version, and agreed content for it: a file is never emptied by another
+    // version's record.
+    let (Some(local_hash), true) = (
+        contract.local_hash.clone(),
+        contract.current_version == line.version && contract.local_base_version == line.version,
+    ) else {
+        forget_line(db, &line.file_id);
+        return ZeroTail::Fine("other_version");
+    };
+    // A newer save staged (an upload of the file waits in the queue): the file may hold that newer work, not the line.
+    match db.sync_folder_upload_queued(&line.file_id) {
+        Ok(true) => {
+            forget_line(db, &line.file_id);
+            return ZeroTail::Fine("newer_save");
+        }
+        Ok(false) => {}
+        Err(_) => return ZeroTail::Later("row"),
+    }
+    let Some(place) = crate::engine_bridge::entry_place(db, sync_root, &line.file_id, &row.path) else {
+        forget_line(db, &line.file_id);
+        return ZeroTail::Fine("missing");
+    };
+    if !crate::engine_bridge::is_items_own(db, &place, &line.file_id) {
+        forget_line(db, &line.file_id);
+        return ZeroTail::Fine("not_ours");
+    }
+    if super::refuse_alias(&place).is_err() {
+        return ZeroTail::Later("alias");
+    }
+    // Any difference in size or time: the file is the person's newer work. The line goes and nothing else happens.
+    if poison::content_key(&place) != Some((line.modified_ticks, line.size_bytes)) {
+        forget_line(db, &line.file_id);
+        return ZeroTail::Fine("other_time");
+    }
+    if !placeholders::fully_on_disk(&place) {
+        forget_line(db, &line.file_id);
+        return ZeroTail::Fine("not_wholly_on_disk");
+    }
+    // The cheap look: only a file whose end reads as zeros is the one a stop cut short.
+    let tail_zeros = match std::fs::File::open(&place) {
+        Ok(mut file) => match tail_is_zero(&mut file, true) {
+            Some(value) => value,
+            None => return ZeroTail::Later("read"),
+        },
+        Err(error) => {
+            if error.raw_os_error() == Some(SHARING_VIOLATION) {
+                return ZeroTail::Later("in_use");
+            }
+            if error.kind() == std::io::ErrorKind::NotFound {
+                forget_line(db, &line.file_id);
+                return ZeroTail::Fine("missing");
+            }
+            return ZeroTail::Later("read");
+        }
+    };
+    if !tail_zeros {
+        forget_line(db, &line.file_id);
+        return ZeroTail::Fine("has_its_end");
+    }
+    let candidate = ZeroTailCandidate {
+        file_id: line.file_id.clone(),
+        path: row.path.clone(),
+        size_bytes: line.size_bytes,
+        local_hash,
+    };
+    // Its size and time are compared again there, under the handle it is emptied through. A file that is not emptied is
+    // left as it is.
+    let outcome = repair_sent(db, &candidate, &place, (line.modified_ticks, line.size_bytes));
+    if !matches!(outcome, ZeroTail::Later(_)) {
+        forget_line(db, &line.file_id);
+    }
+    outcome
+}
+
+/// One line goes: the file was looked at, is the person's newer work, or is no longer there.
+fn forget_line(db: &StateDb, file_id: &str) {
+    if let Err(error) = db.forget_sent_while_open(file_id) {
+        tracing::debug!(
+            reason = crate::engine_bridge::error_category(&error),
+            "after a stop: a line of a file sent while open could not be removed"
+        );
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// The file at `place` gets its end back from `staged`, the copy of the save it holds, whose bytes had `hash`. Only when

@@ -33,9 +33,9 @@ use crate::account::SessionGeneration;
 use crate::api_client::ApiClient;
 use crate::engine_bridge::{
     BehindAnotherWrite, CopyPlace, EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget, home_name,
-    keep_both_name, place_of_a_copy, went_home,
+    keep_both_name, place_of_a_copy, remember_went, went_home, went_home_by,
 };
-use crate::state_db::{FileContractState, FileEntry, FileStatus, PinState, StateDb};
+use crate::state_db::{FileContractState, FileEntry, FileStatus, PinState, StagedSaveSource, StateDb};
 use crate::write_token::ChainAfter;
 
 /// How long a save waits for the upload to land before it says "stored here, sent later".
@@ -599,6 +599,12 @@ pub enum EditRefused {
     /// write used up its tries; or a held edit of task 2524): it is not sent until it is settled in Sync history.
     /// Nothing is stored; the edit stays with the viewer.
     EarlierChangeHeld,
+    /// The name is already taken in the folder.
+    NameTaken,
+    /// There is no room left for the new file.
+    NoRoom,
+    /// The new file is too large to make.
+    TooLarge,
 }
 
 /// What a save came to.
@@ -657,6 +663,45 @@ fn changeable(db: &StateDb, file_id: &str) -> rusqlite::Result<Option<(FileContr
         return Ok(None);
     };
     Ok((row.status != FileStatus::Trashing).then_some((contract, row)))
+}
+
+/// How a save goes on in the own file its words went to before.
+enum GoesOn {
+    /// What went there is the newest of that file: the save goes after it while it waits, else on the version it became.
+    After {
+        base: i64,
+        waiting: Option<StagedSaveSource>,
+    },
+    /// Something else is in it by now, or what went there will not be sent by itself (`held_back`): nothing is written
+    /// over it.
+    Beside { held_back: Option<StagedSaveSource> },
+}
+
+/// How a save goes on in the file `file_id`, into which the write `write` put its earlier words, and the name of that
+/// file. `None`: the file is gone, in the Trash, or not the account's own to change.
+fn goes_on_in(db: &StateDb, file_id: &str, write: Option<&str>) -> rusqlite::Result<Option<(String, GoesOn)>> {
+    let Some((contract, row)) = changeable(db, file_id)? else {
+        return Ok(None);
+    };
+    if contract.is_shared() || !contract.can_write() {
+        return Ok(None);
+    }
+    // The queue first: a landing between the two reads is then found by the save itself.
+    let waiting = db.staged_save_source(file_id)?;
+    let newest = db.held_write(file_id)?.filter(|held| write == Some(held.write_id.as_str()));
+    let goes_on = match (newest, waiting) {
+        (Some(held), Some(save)) if held.write_id == save.write_id && !save.parked => GoesOn::After {
+            base: save.base,
+            waiting: Some(save),
+        },
+        (Some(held), Some(save)) if held.write_id == save.write_id => GoesOn::Beside { held_back: Some(save) },
+        (Some(held), None) if held.version == Some(contract.current_version) => GoesOn::After {
+            base: contract.current_version,
+            waiting: None,
+        },
+        _ => GoesOn::Beside { held_back: None },
+    };
+    Ok(Some((leaf_of(&row.path).to_string(), goes_on)))
 }
 
 impl<C: CredentialStores> Engine<C> {
@@ -1486,6 +1531,7 @@ impl<C: CredentialStores> Engine<C> {
                         done: self.acct.auth_resume_done.clone(),
                         pass_wanted: self.acct.reconcile_pass_wanted.clone(),
                         pass_served: self.acct.reconcile_pass_served.clone(),
+                        session: Some(self.acct.sign_in()),
                     },
                 )
             })
@@ -1606,7 +1652,7 @@ impl<C: CredentialStores> Engine<C> {
             if db.get_file(file_id)?.is_some() {
                 return Ok(None);
             }
-            let became = match went_home(file_id) {
+            let became = match went_home(self.acct.sign_in(), file_id) {
                 Some(id) => Some(id),
                 None => db.resolve_alias(file_id)?,
             };
@@ -1623,29 +1669,36 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// `text` as a new file at the account's own top level, called `name` when that is free there, else by the name every
-    /// copy takes: the save of a file that is not here any more, or that the account can not change any more.
+    /// copy takes: the save of a file that is not here any more, or that the account can not change any more. `from`:
+    /// the file the words come from; when they went to an own file before since this sign-in and that one is still here,
+    /// the text is that file's next version instead. Something else is in it by now: a new file beside it.
     pub fn save_text_at_the_top_for(
         &self,
         session: SessionGeneration,
+        from: &str,
         name: &str,
         text: &str,
         device: &str,
         hhmm: &str,
     ) -> Result<NewCopy, EditRefused> {
         let content_type = beebeeb_core::media::guess_mime_type(name).map(str::to_string);
-        self.save_bytes_at_the_top_for(session, name, content_type, text.as_bytes(), device, hhmm)
+        self.save_bytes_at_the_top_for(session, from, name, content_type, text.as_bytes(), device, hhmm, false)
     }
 
     /// [`Self::save_text_at_the_top_for`] for any bytes: `bytes` as a new file at the account's own top level, called
-    /// `name` when that is free there.
+    /// `name` when that is free there, or the next version of the own file that took the words of `from` before.
+    /// `local_first`: as for [`Self::save_bytes_local_first_for`] (the Office save).
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn save_bytes_at_the_top_for(
         &self,
         session: SessionGeneration,
+        from: &str,
         name: &str,
         content_type: Option<String>,
         bytes: &[u8],
         device: &str,
         hhmm: &str,
+        local_first: bool,
     ) -> Result<NewCopy, EditRefused> {
         let credentials = self.edit_credentials(session)?;
         // A save: it waits for the engine's own writes, as every save in the app does.
@@ -1653,13 +1706,67 @@ impl<C: CredentialStores> Engine<C> {
         if state.session() != session {
             return Err(EditRefused::NotSignedIn);
         }
+        // The own file that took the words of `from` before, if it is still here and the account's own to change.
+        let sign_in = self.acct.sign_in();
+        let went = match went_home_by(sign_in, from) {
+            Some((id, write)) => state
+                .with(|db| goes_on_in(db, &id, write.as_deref()))
+                .map_err(|_| EditRefused::NotSignedIn)?
+                .map_err(|_| EditRefused::Unavailable)?
+                .map(|(name, goes_on)| (id, name, goes_on)),
+            None => None,
+        };
+        if let Some((id, name, goes_on)) = went {
+            // An opening of its own, that holds nothing but what went there: what a window made of that file is not in
+            // these words.
+            let opening = self.viewer_opening(session, &id);
+            let saved = match goes_on {
+                GoesOn::After { base, waiting } => {
+                    if let Some(save) = &waiting {
+                        self.continue_unsent_save(session, &id, opening, save);
+                    }
+                    self.save_bytes_inner(session, &id, bytes, base, opening, None, local_first)
+                }
+                GoesOn::Beside { held_back } => {
+                    // Held back because that file moved on: the copy replaces it, its words are these ones' earlier ones.
+                    if let Some(save) = &held_back {
+                        self.continue_unsent_save(session, &id, opening, save);
+                    }
+                    Err(EditRefused::EarlierChangeNotSent)
+                }
+            };
+            match saved {
+                Ok(SaveEnd::Conflict { .. })
+                | Err(EditRefused::EarlierChangeNotSent | EditRefused::EarlierChangeHeld) => {
+                    match self.save_bytes_copy_for(session, &id, bytes, device, hhmm, opening) {
+                        Ok(copy) => {
+                            note_went(&state, sign_in, from, &copy.id);
+                            return Ok(copy);
+                        }
+                        Err(EditRefused::Gone | EditRefused::ReadOnly) => {}
+                        Err(refused) => return Err(refused),
+                    }
+                }
+                Ok(end) => {
+                    let write = self.acct.viewer_saves.saves_of(&id, opening).pop().and_then(|save| save.token);
+                    let write = write.as_deref().and_then(crate::write_token::parse_token);
+                    remember_went(sign_in, from, &id, write.map(|token| token.write_id));
+                    let only_here = matches!(end, SaveEnd::OnlyHere { .. });
+                    return Ok(NewCopy { id, name, only_here, elsewhere: false });
+                }
+                Err(EditRefused::Gone | EditRefused::ReadOnly) => {}
+                Err(refused) => return Err(refused),
+            }
+        }
         let taken = state
             .with(|db| db.names_at_the_top())
             .map_err(|_| EditRefused::NotSignedIn)?
             .map_err(|_| EditRefused::Unavailable)?;
         let name = home_name(leaf_of(name), device, hhmm, &taken);
         let target = new_file(None, name.clone(), name, content_type);
-        self.queue_new_file(&state, credentials, target, bytes, None, true)
+        let copy = self.queue_new_file(&state, credentials, target, bytes, None, true)?;
+        note_went(&state, sign_in, from, &copy.id);
+        Ok(copy)
     }
 
     /// The token and the key of the session `session` is, copied while it still is.
@@ -1674,6 +1781,12 @@ impl<C: CredentialStores> Engine<C> {
         .flatten()
         .ok_or(EditRefused::NotSignedIn)
     }
+}
+
+/// The words of `from` are in the new file `to` now, by the write that made it.
+fn note_went(state: &super::owned_state::OwnedState<'_>, sign_in: SessionGeneration, from: &str, to: &str) {
+    let made = state.with(|db| db.held_write(to).ok().flatten()).ok().flatten();
+    remember_went(sign_in, from, to, made.map(|held| held.write_id));
 }
 
 /// The last part of a path.

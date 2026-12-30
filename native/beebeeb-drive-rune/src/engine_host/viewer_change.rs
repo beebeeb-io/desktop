@@ -420,7 +420,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         let text = Zeroizing::new(text.to_string());
         let beside = self.changes.beside_of_a_new_save();
         if self.spawn(file_id, stamp, move |engine| {
-            let in_files = || save_in_files(engine, session, &name, &text, shows, &beside);
+            let in_files = || save_in_files(engine, session, &id, &name, &text, shows, &beside);
             // Nothing is written over a received file: its save is a new file next to it, answered once the window can
             // open that one.
             if engine.received(session, &id) {
@@ -437,6 +437,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             match engine.save_text(session, &id, &text, i64::from(base), epoch) {
                 // Nothing can be written over it any more: the words are a new file, and the window goes on in that one.
                 Err(EditRefused::Gone | EditRefused::ReadOnly) => in_files(),
+                // The save failed while the engine already moved the change of this ended share to an own file: go on in
+                // that file (the window keeps its words and says "Not saved" only when that fails too).
+                Err(EditRefused::Failed)
+                    if engine.not_here(session, &id).is_some_and(|gone| gone.copy.is_some()) =>
+                {
+                    in_files()
+                }
                 saved => settle_save(saved, &id, &name, &text, shows),
             }
         }) {
@@ -481,12 +488,17 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             Keep::Mine => match engine.edit_facts(session, &id, epoch) {
                 Some(now) => match engine.save_text(session, &id, &text, now.version, epoch) {
                     Err(EditRefused::Gone | EditRefused::ReadOnly) => {
-                        save_in_files(engine, session, &name, &text, shows, &beside)
+                        save_in_files(engine, session, &id, &name, &text, shows, &beside)
+                    }
+                    Err(EditRefused::Failed)
+                        if engine.not_here(session, &id).is_some_and(|gone| gone.copy.is_some()) =>
+                    {
+                        save_in_files(engine, session, &id, &name, &text, shows, &beside)
                     }
                     saved => settle_save(saved, &id, &name, &text, shows),
                 },
                 None if engine.not_here(session, &id).is_some() => {
-                    save_in_files(engine, session, &name, &text, shows, &beside)
+                    save_in_files(engine, session, &id, &name, &text, shows, &beside)
                 }
                 None => (Settled::Failed, None),
             },
@@ -543,7 +555,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     }
                     (saved, None)
                 }
-                Err(EditRefused::Gone) => save_in_files(engine, session, &name, &text, shows, &beside),
+                Err(EditRefused::Gone) => save_in_files(engine, session, &id, &name, &text, shows, &beside),
                 Err(_) => (Settled::Failed, None),
             },
         });
@@ -861,18 +873,20 @@ fn new_file(copy: NewCopy, text: &str, shows: Shows, at: String) -> Settled {
     }
 }
 
-/// The text of a file that is not here, or not the account's to change, any more: a new file in Files called `name`, which
-/// the window goes to. A failure stores nothing, and the edit stays open.
+/// The text of a file that is not here, or not the account's to change, any more: a new file in Files called `name`, or the
+/// next version of the own top-level file this session's saves already took the words of `from` into. The window goes
+/// there. A failure stores nothing, and the edit stays open.
 fn save_in_files<E: ViewerEngine>(
     engine: &E,
     session: SessionGeneration,
+    from: &str,
     name: &str,
     text: &str,
     shows: Shows,
     beside: &BesideSlot,
 ) -> (Settled, Option<i64>) {
     let at = hhmm();
-    let settled = match engine.save_at_the_top(session, name, AtTheTop::Text(text), &this_pc(), &at) {
+    let settled = match engine.save_at_the_top(session, from, name, AtTheTop::Text(text), &this_pc(), &at) {
         Ok(copy) => new_file(copy, text, shows, at),
         Err(_) => Settled::Failed,
     };

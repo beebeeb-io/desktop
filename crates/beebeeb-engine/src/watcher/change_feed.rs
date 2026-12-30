@@ -235,6 +235,18 @@ pub(super) fn in_recycle_bin(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `path` is in `$Extend\$Deleted`, by its name: only a program with administrator rights gets to see it, and on
+/// a disk that has another number for it than [`usn::DELETED_BUT_OPEN`] that name is what says it.
+#[cfg(target_os = "windows")]
+fn in_place_of_deleted(path: &Path) -> bool {
+    let mut names = path.components().filter_map(|part| match part {
+        std::path::Component::Normal(name) => Some(name),
+        _ => None,
+    });
+    names.next().is_some_and(|name| name.eq_ignore_ascii_case("$Extend"))
+        && names.next().is_some_and(|name| name.eq_ignore_ascii_case("$Deleted"))
+}
+
 #[cfg(target_os = "windows")]
 mod usn {
     use super::*;
@@ -270,6 +282,8 @@ mod usn {
         | USN_REASON_RENAME_OLD_NAME
         | USN_REASON_RENAME_NEW_NAME
         | 0x0001_0000;
+    /// `$Extend\$Deleted` (record 29, sequence 1): where NTFS keeps a deleted folder that a program still has open.
+    pub(super) const DELETED_BUT_OPEN: u64 = 0x0001_0000_0000_001d;
     /// 0.9.4: folder changes kept until they are taken; above this they are lost.
     const MAX_FOLDER_CHANGES: usize = 100_000;
     /// Reads per take before the feed gives up and asks for a full walk (64 KB each).
@@ -480,8 +494,9 @@ mod usn {
         /// 0.9.4: keep what a record says of the folder `folder`: gone, or somewhere else than it was. Where a rename
         /// took it is read from its new parent, and when that cannot be opened from the folder itself. When neither
         /// can, it moved: it is not where it was, and a later delete is none at that place. Unless that delete comes
-        /// at once: NTFS puts a deleted folder that a program still has open in such a place of its own first.
-        fn note_folder(&mut self, folder: u64, parent: u64, reason: u32) {
+        /// at once, or the new parent is [`DELETED_BUT_OPEN`]: nothing comes back from there, so the folder is gone
+        /// before the program lets go of it. The delete that is recorded then says the same once more.
+        pub(super) fn note_folder(&mut self, folder: u64, parent: u64, reason: u32) {
             if self.folders.lost {
                 return;
             }
@@ -500,14 +515,17 @@ mod usn {
                 }
                 self.last_rename = Some((folder, parent));
                 self.unplaced.remove(&folder);
-                if self.parent_path(parent).is_some() {
+                if parent == DELETED_BUT_OPEN {
+                    // Before anything is opened: a program with administrator rights can open that place.
+                    FolderChange::Gone
+                } else if self.parent_path(parent).is_some() {
                     FolderChange::Moved
                 } else {
                     let own = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
                     let to = resolve(&self.root_dir, parent, FILE_FLAG_BACKUP_SEMANTICS)
                         .or_else(|| resolve(&self.root_dir, folder, own));
                     match to {
-                        Some(to) if in_recycle_bin(&to) => FolderChange::Gone,
+                        Some(to) if in_recycle_bin(&to) || in_place_of_deleted(&to) => FolderChange::Gone,
                         Some(_) => FolderChange::Moved,
                         None => {
                             self.unplaced.insert(folder, self.folders.changes.len());
@@ -1138,6 +1156,83 @@ mod tests {
             std::fs::write(root.join(".beebeeb/own"), b"own").unwrap();
             feed.gather();
             assert!(!feed.named(), "way {way}: the engine's own file");
+        }
+        assert!(opened > 0, "no way of reading the journal opened");
+    }
+
+    /// A folder that NTFS keeps for a program that still has it open is gone at the first read, and what is recorded when
+    /// the program lets go says nothing else. Any other place that cannot be opened is a move.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn only_the_place_of_deleted_folders_makes_a_rename_a_delete() {
+        const RENAMED: u32 = 0x0000_2000;
+        const DELETED: u32 = 0x0000_0200;
+        const CLOSED: u32 = 0x8000_0000;
+        // No folder has these ids.
+        const FOLDER: u64 = 0x7ffe_7fff_ffff_fff0;
+        const OTHER: u64 = 0x7ffe_7fff_ffff_fff1;
+        const NOWHERE: u64 = 0x7ffe_7fff_ffff_fff2;
+        let temp = tempfile::tempdir().unwrap();
+        let mut feed = usn::UsnFeed::open(temp.path()).expect("the journal opens");
+
+        feed.note_folder(FOLDER, usn::DELETED_BUT_OPEN, RENAMED);
+        let first = feed.take_folders();
+        assert_eq!(first.changes, [(FOLDER, FolderChange::Gone)]);
+        assert!(!first.lost);
+        feed.note_folder(FOLDER, usn::DELETED_BUT_OPEN, RENAMED | CLOSED);
+        assert!(feed.take_folders().changes.is_empty(), "the same rename again is nothing new");
+        feed.note_folder(FOLDER, usn::DELETED_BUT_OPEN, DELETED | CLOSED);
+        assert_eq!(
+            feed.take_folders().changes,
+            [(FOLDER, FolderChange::Gone)],
+            "the delete itself says the same of a folder that is not known any more"
+        );
+
+        feed.note_folder(OTHER, NOWHERE, RENAMED);
+        assert_eq!(feed.take_folders().changes, [(OTHER, FolderChange::Moved)]);
+    }
+
+    /// On a real NTFS folder: one that is deleted while it is open is gone before the handle is closed, through every way
+    /// of reading the journal, and closing the handle makes nothing else of it.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_folder_deleted_while_it_is_open_is_gone_before_it_is_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let mut opened = 0;
+        for way in 0..3 {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("sync-root");
+            let folder = root.join("open");
+            std::fs::create_dir_all(&folder).unwrap();
+            let Ok(mut feed) = usn::UsnFeed::open_by(&root, Some(way)) else {
+                continue;
+            };
+            opened += 1;
+            let (id, _) = crate::windows_cf::placeholders::folder_at(&folder).expect("the folder has an id");
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(&folder)
+                .unwrap();
+            let _ = feed.take();
+            let _ = feed.take_folders();
+            // The feed names the folders of the whole volume.
+            let told = |feed: &mut usn::UsnFeed| -> Vec<FolderChange> {
+                assert_ne!(feed.take(), Changes::Unknown, "way {way}: the journal is read without a gap");
+                let folders = feed.take_folders();
+                assert!(!folders.lost, "way {way}: no folder change is lost");
+                folders.changes.into_iter().filter(|(of, _)| *of == id).map(|(_, change)| change).collect()
+            };
+
+            std::fs::remove_dir(&folder).unwrap();
+            assert_eq!(told(&mut feed), [FolderChange::Gone], "way {way}: gone while it is open");
+            drop(held);
+            assert!(
+                told(&mut feed).iter().all(|change| *change == FolderChange::Gone),
+                "way {way}: still gone when it is closed"
+            );
         }
         assert!(opened > 0, "no way of reading the journal opened");
     }

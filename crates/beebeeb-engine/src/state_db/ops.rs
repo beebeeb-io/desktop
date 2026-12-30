@@ -3,6 +3,9 @@
 use super::local_moves::MoveOut;
 use super::*;
 
+/// The staged copy a held write serves: `(op_id, write_id, payload_path, parked, sealed)`.
+pub type FetchSource = (String, String, String, bool, bool);
+
 impl StateDb {
     pub fn enqueue_operation(&self, op: &PendingOperation) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -40,6 +43,11 @@ impl StateDb {
             })
         })?;
         rows.collect()
+    }
+    /// Whether anything is queued at all (due, waiting, paused or parked). Reads one row.
+    pub fn anything_queued(&self) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM operation_queue)", [], |row| row.get(0))
     }
     /// Whether anything is queued (due, waiting, paused or parked) for the item `id`, for an item in the folder `id`, or
     /// into that folder. The folder is matched by path, as the removals match it.
@@ -866,10 +874,10 @@ impl StateDb {
             "INSERT INTO upload_resume (
                 op_id, payload_path, payload_size, payload_mtime_ns, upload_session_id,
                 server_file_id, object_version_id, chunk_size_bytes, chunk_count,
-                acked_chunks, metadata_applied, is_create, self_minted, updated_at
+                acked_chunks, metadata_applied, is_create, self_minted, direct, updated_at
              )
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, strftime('%s','now')
-             WHERE EXISTS (SELECT 1 FROM operation_queue WHERE op_id = ?1 AND claim_id = ?14)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, strftime('%s','now')
+             WHERE EXISTS (SELECT 1 FROM operation_queue WHERE op_id = ?1 AND claim_id = ?15)
              ON CONFLICT(op_id) DO UPDATE SET
                 payload_path = excluded.payload_path,
                 payload_size = excluded.payload_size,
@@ -883,6 +891,7 @@ impl StateDb {
                 metadata_applied = excluded.metadata_applied,
                 is_create = excluded.is_create,
                 self_minted = excluded.self_minted,
+                direct = excluded.direct,
                 completion_name_encrypted = NULL,
                 updated_at = excluded.updated_at",
             params![
@@ -899,6 +908,7 @@ impl StateDb {
                 resume.metadata_applied,
                 resume.is_create,
                 resume.self_minted,
+                resume.direct,
                 claim.as_str(),
             ],
         )?;
@@ -964,17 +974,35 @@ impl StateDb {
     /// §7.4 and S1.8: the held write's staged copy, when that write is still queued, and
     /// whether that write has parked (attempts used up). One read: the held write and its op
     /// are looked up together.
+    ///
+    /// `(op_id, write_id, payload_path, parked, sealed)` — the op's id, its write id, and whether the staged
+    /// copy is a sealed Office save (opened in memory on its way to the place, never written sealed).
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub fn queue_fetch_source(&self, file_id: &str) -> Result<Option<(String, bool)>> {
+    pub fn queue_fetch_source(&self, file_id: &str) -> Result<Option<FetchSource>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.query_row(
-            "SELECT q.payload_path, q.attempts >= q.max_attempts FROM files f
-             JOIN operation_queue q ON q.write_id = f.held_write_id
-             WHERE f.file_id = ?1 AND q.payload_path IS NOT NULL",
-            params![file_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
+        let found = conn
+            .query_row(
+                "SELECT q.op_id, q.write_id, q.payload_path, q.attempts >= q.max_attempts, q.metadata_json FROM files f
+                 JOIN operation_queue q ON q.write_id = f.held_write_id
+                 WHERE f.file_id = ?1 AND q.payload_path IS NOT NULL",
+                params![file_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(found.map(|(op_id, write_id, path, parked, metadata)| {
+            let sealed = metadata
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .is_some_and(|metadata| crate::engine_bridge::is_sealed_office(&metadata));
+            (op_id, write_id, path, parked, sealed)
+        }))
     }
     /// The save of `file_id` that is staged on this computer and waiting for its upload, as an open of the file
     /// reads it (`app::viewer_api`): the held write's op while that op is queued, with the staged copy it carries.
@@ -1029,8 +1057,8 @@ impl StateDb {
             "INSERT INTO upload_resume (
                 op_id, payload_path, payload_size, payload_mtime_ns, upload_session_id,
                 server_file_id, object_version_id, chunk_size_bytes, chunk_count,
-                acked_chunks, metadata_applied, is_create, self_minted, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, strftime('%s','now'))
+                acked_chunks, metadata_applied, is_create, self_minted, direct, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, strftime('%s','now'))
              ON CONFLICT(op_id) DO UPDATE SET
                 payload_path = excluded.payload_path,
                 payload_size = excluded.payload_size,
@@ -1044,6 +1072,7 @@ impl StateDb {
                 metadata_applied = excluded.metadata_applied,
                 is_create = excluded.is_create,
                 self_minted = excluded.self_minted,
+                direct = excluded.direct,
                 completion_name_encrypted = NULL,
                 updated_at = excluded.updated_at",
             params![
@@ -1060,6 +1089,7 @@ impl StateDb {
                 resume.metadata_applied,
                 resume.is_create,
                 resume.self_minted,
+                resume.direct,
             ],
         )?;
         Ok(())
@@ -1070,7 +1100,7 @@ impl StateDb {
             "SELECT op_id, payload_path, payload_size, payload_mtime_ns, upload_session_id,
                     server_file_id, object_version_id, chunk_size_bytes, chunk_count,
                     acked_chunks, metadata_applied, is_create, self_minted, completed_version,
-                    completed_object_version_id, completed_mime_type
+                    completed_object_version_id, completed_mime_type, direct
              FROM upload_resume WHERE op_id = ?1",
             params![op_id],
             |row| {
@@ -1091,6 +1121,7 @@ impl StateDb {
                     completed_version: row.get(13)?,
                     completed_object_version_id: row.get(14)?,
                     completed_mime_type: row.get(15)?,
+                    direct: row.get(16)?,
                 })
             },
         )

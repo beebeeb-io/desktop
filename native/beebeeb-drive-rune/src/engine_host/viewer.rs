@@ -428,10 +428,12 @@ pub trait ViewerEngine: Send + Sync + 'static {
     fn not_here(&self, _session: SessionGeneration, _file_id: &str) -> Option<NotHere> {
         None
     }
-    /// [`Engine::save_text_at_the_top_for`] or [`Engine::save_office_at_the_top_for`]. A worker's.
+    /// [`Engine::save_text_at_the_top_for`] or [`Engine::save_office_at_the_top_for`]. `from`: the file the words come
+    /// from. A worker's.
     fn save_at_the_top(
         &self,
         _session: SessionGeneration,
+        _from: &str,
         _name: &str,
         _bytes: AtTheTop<'_>,
         _device: &str,
@@ -898,14 +900,15 @@ impl<C: CredentialStores + 'static> ViewerEngine for LiveViewerEngine<C> {
     fn save_at_the_top(
         &self,
         session: SessionGeneration,
+        from: &str,
         name: &str,
         bytes: AtTheTop<'_>,
         device: &str,
         hhmm: &str,
     ) -> Result<NewCopy, EditRefused> {
         match bytes {
-            AtTheTop::Text(text) => self.engine.save_text_at_the_top_for(session, name, text, device, hhmm),
-            AtTheTop::Office(bytes) => self.engine.save_office_at_the_top_for(session, name, bytes, device, hhmm),
+            AtTheTop::Text(text) => self.engine.save_text_at_the_top_for(session, from, name, text, device, hhmm),
+            AtTheTop::Office(bytes) => self.engine.save_office_at_the_top_for(session, from, name, bytes, device, hhmm),
         }
     }
 

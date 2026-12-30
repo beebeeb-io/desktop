@@ -6,6 +6,8 @@ Modules 69–104, sorted by path.
 
 | Module | Purpose | Public API |
 |---|---|---|
+| `owned_state.rs` | The local state as a shell reaches it (task 2488): through a handle that is bound to the signed-in account. | — |
+| `owned_state_tests.rs` | The account-bound handle on the local state (task 2488), at the engine: who is handed the state, who is not and why, and that a handle does | — |
 | `parked_exit_api.rs` | Task 2530: a way out of a parked upload, chosen on This PC's Sync history › Problems row, for the session a person pressed under and no othe | — |
 | `parked_exit_api_tests.rs` | Task 2530: a way out of a parked upload at the engine handle, for the session of the press: Keep the other keeps this PC's bytes in "Changes | — |
 | `passkeys_api.rs` | The account's passkeys, for a host without a UI toolkit (the native Passkeys pane and the sign-in screen's "Use a passkey"): list them, add | — |
@@ -40,5 +42,3 @@ Modules 69–104, sorted by path.
 | `shared_names.rs` | The names of the approved incoming folders the sync side has not read: asked apart from the lists of Shared ([`Engine::shared_folder_names_f | — |
 | `shares_api.rs` | What the account shares and what is shared with it, for a host without a UI toolkit (the native Shared window): the invitations waiting for | — |
 | `shares_api_more_tests.rs` | `Engine::share_change`'s answer to a 403 (ported from the Tauri shell's `share_v2/reads_tests.rs::a_403_on_set_access_is_not_a_signed_out_se | — |
-| `shares_api_tests.rs` | `Engine::shares_overview` and `Engine::share_change` on a real handle against the engine's fake account on loopback, with the share routes a | — |
-| `signin_api.rs` | A sign-in step a host's screens need beside the password, the code and the twelve words (`super`): leaving a sign-in that is half done. | — |

@@ -951,6 +951,7 @@ impl crate::config::ConfigFs for KeptRecordFs {
 }
 
 /// A refused answer's reason for a log line: a fixed word, never a name or a path.
+// words for the log
 fn refusal_kind(why: &DiscardRefused) -> &'static str {
     match why {
         DiscardRefused::Unsupported => "not on this os",
@@ -1531,6 +1532,7 @@ pub enum SwitchRefused {
 
 impl SwitchRefused {
     /// The refusal's name for a log line, in words the log writes as they are.
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::NotOnThisPc => "not on this pc",

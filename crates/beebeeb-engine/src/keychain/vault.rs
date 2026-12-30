@@ -168,6 +168,11 @@ pub trait AuthSecretStore: Send + Sync {
     fn delete_account_key(&self, _user_id: &str) -> AuthResult<()> {
         Ok(())
     }
+    /// The server user ids of the accounts that have a kept key here, from the names of the store's items alone: no
+    /// secret is asked for. In no order.
+    fn accounts_with_a_key(&self) -> AuthResult<Vec<String>> {
+        Err(ACCOUNT_KEYS_UNSUPPORTED)
+    }
 }
 
 const ACCOUNT_KEYS_UNSUPPORTED: AuthStoreError = AuthStoreError::Unsupported("account key slots are not kept by this store");
@@ -378,6 +383,24 @@ impl<S: AuthSecretStore> AuthVault<S> {
             Err(error) => Err(error),
         };
         kept.and(working)
+    }
+
+    /// The accounts with a kept key here, without the owner of the stored session and without the owner of the working
+    /// key. An error when an owner cannot be read, or when nobody knows whose the session is: never a list that could
+    /// hold the account in use. A working key without a tag names no account to leave out. Reads no key.
+    pub fn other_kept_keys(&self) -> AuthResult<Vec<String>> {
+        let session = self.session_owner()?.ok_or(AuthStoreError::NotFound)?;
+        let working = self.vault_key_owner()?;
+        let mut others = self.store.accounts_with_a_key()?;
+        others.retain(|id| {
+            !same_account(id, &session) && !working.as_deref().is_some_and(|working| same_account(id, working))
+        });
+        Ok(others)
+    }
+
+    /// Remove `user_id`'s kept key and nothing else: the working key and its tag stay, whosever they are.
+    pub fn forget_kept_key(&self, user_id: &str) -> AuthResult<()> {
+        self.store.delete_account_key(user_id)
     }
 
     /// Is a vault key present? Delegates to the store's `holds_wrapped_master_key`

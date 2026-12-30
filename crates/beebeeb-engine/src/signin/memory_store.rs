@@ -159,6 +159,11 @@ impl AuthSecretStore for MemoryStore {
         }
         self.delete("vault-key")
     }
+    fn accounts_with_a_key(&self) -> AuthResult<Vec<String>> {
+        let items = self.all.0.lock().expect("memory credentials");
+        let slots = items.keys().filter(|(_, leaf)| *leaf == "vault-key").map(|(slot, _)| slot.as_str());
+        Ok(slots.filter_map(crate::keychain::account_of_key_slot).map(str::to_string).collect())
+    }
     fn save_account_email(&self, email: &str) -> AuthResult<()> {
         self.save("account-email", email.as_bytes())
     }

@@ -5,12 +5,15 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2_foundation::NSError;
+use objc2_app_kit::NSApplicationDidBecomeActiveNotification;
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSError};
 
 use super::PlatformError;
 
@@ -80,10 +83,10 @@ pub(crate) fn legacy_agent_in(launch_agents: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// Nothing of Beebeeb is in the login items, and no LaunchAgent of 0.8.x is there. `NotFound` is what macOS answers
-/// before an app registered itself for the first time.
-pub(crate) fn left_off_with(status: Status, legacy: bool) -> bool {
-    !legacy && matches!(status, Status::NotRegistered | Status::NotFound)
+/// Nothing of Beebeeb is in the login items. `NotFound` is what macOS answers before an app registered itself for the
+/// first time; a file of 0.8.x is not counted here, since it is only adopted into the login items by the person.
+pub(crate) fn left_off_with(status: Status) -> bool {
+    matches!(status, Status::NotRegistered | Status::NotFound)
 }
 
 struct MainAppService;
@@ -122,7 +125,7 @@ pub fn autostart_enabled() -> Result<bool, PlatformError> {
 }
 
 pub fn autostart_left_off() -> Result<bool, PlatformError> {
-    Ok(left_off_with(MainAppService.status(), legacy_agent_here()))
+    Ok(left_off_with(MainAppService.status()))
 }
 
 pub fn set_autostart(enabled: bool) -> Result<(), PlatformError> {
@@ -142,6 +145,13 @@ fn change(left: &AtomicBool, on: bool) -> Option<bool> {
     (left.swap(on, Ordering::SeqCst) != on).then_some(on)
 }
 
+/// Follows `on` with `tell`, only when it changes the answer AppKit was last given.
+fn follow(left: &AtomicBool, on: bool, tell: impl FnOnce(bool)) {
+    if let Some(on) = change(left, on) {
+        tell(on);
+    }
+}
+
 /// `on`: whether the login item really starts the app, asked while no other answer is being followed.
 fn reopening_follows(on: impl FnOnce() -> bool) {
     let _one = FOLLOWING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -152,25 +162,75 @@ fn reopening_follows(on: impl FnOnce() -> bool) {
     unsafe {
         let app: Option<Retained<AnyObject>> = msg_send![class, sharedApplication];
         let Some(app) = app else { return };
-        match change(&LEFT_TO_THE_LOGIN_ITEM, on) {
-            Some(true) => {
+        follow(&LEFT_TO_THE_LOGIN_ITEM, on, |on| {
+            if on {
                 let _: () = msg_send![&*app, disableRelaunchOnLogin];
-            }
-            Some(false) => {
+            } else {
                 let _: () = msg_send![&*app, enableRelaunchOnLogin];
             }
-            None => {}
-        }
+        });
     }
+}
+
+/// The shortest time between two reads of the login item for reopening.
+const AT_MOST_EVERY: Duration = Duration::from_secs(10);
+/// When the login item is read for reopening (`leave_reopening_to_the_login_item`): the last time, or the next when a
+/// read waits for its turn.
+static LAST_READ: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long a read asked for at `now` waits, so that one goes at most every [`AT_MOST_EVERY`]. `None`: one waits
+/// already, and what it reads answers this one too.
+fn wait_from(last: Option<Instant>, now: Instant) -> Option<Duration> {
+    match last {
+        None => Some(Duration::ZERO),
+        Some(at) if at > now => None,
+        Some(at) => Some((at + AT_MOST_EVERY).saturating_duration_since(now)),
+    }
+}
+
+fn take_turn(now: Instant) -> Option<Duration> {
+    let mut last = LAST_READ.lock().unwrap_or_else(PoisonError::into_inner);
+    let wait = wait_from(*last, now)?;
+    *last = Some(now + wait);
+    Some(wait)
 }
 
 /// While the login item is on, macOS leaves the reopening after a login to it. One that waits for approval starts
 /// nothing: then the system's own reopening stays. The status can take a moment, so it is read on a thread of its own.
+/// Asked at most once in ten seconds: at start, when the app comes to the front and when the Settings page with the
+/// switch opens. One that comes sooner is read when the ten seconds are over.
 pub fn leave_reopening_to_the_login_item() {
+    let Some(wait) = take_turn(Instant::now()) else { return };
     // Without the thread nothing is asked: the system reopens as it does by itself.
     let _ = std::thread::Builder::new()
         .name("beebeeb-login-item".into())
-        .spawn(|| reopening_follows(|| MainAppService.status() == Status::Enabled));
+        .spawn(move || {
+            std::thread::sleep(wait);
+            reopening_follows(|| MainAppService.status() == Status::Enabled);
+        });
+}
+
+/// Set once: the app listens for coming to the front.
+static WATCHING: OnceLock<()> = OnceLock::new();
+
+/// Listens for the app coming to the front, from now until it ends: each time, the login item is read again (at most
+/// once in ten seconds). A second call adds no second observer.
+pub fn watch_relaunch() {
+    if WATCHING.set(()).is_err() {
+        return;
+    }
+    let center = NSNotificationCenter::defaultCenter();
+    let block = RcBlock::new(|_: std::ptr::NonNull<NSNotification>| leave_reopening_to_the_login_item());
+    // SAFETY: one constant name of AppKit. The block holds nothing, so it may run on any thread. What it returns is
+    // the observer: kept as long as the app lives.
+    unsafe {
+        std::mem::forget(center.addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationDidBecomeActiveNotification),
+            None,
+            None,
+            &block,
+        ));
+    }
 }
 
 /// A 0.8.x LaunchAgent for this program is in this person's own folder.

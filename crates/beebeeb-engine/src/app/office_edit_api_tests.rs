@@ -13,7 +13,7 @@ use crate::host::ChannelHost;
 use crate::identity::TEST;
 use crate::session::Session;
 use crate::signin::memory_store::MemoryCredentials;
-use crate::state_db::{FileEntry, FileStatus, ItemKind, StateDb, PERMISSION_READ, PERMISSION_WRITE};
+use crate::state_db::{FileEntry, FileStatus, ItemKind, Namespace, StateDb, PERMISSION_READ, PERMISSION_WRITE};
 
 type TestEngine = Engine<MemoryCredentials>;
 
@@ -248,7 +248,7 @@ fn office_edit_create_refuses_a_name_that_exists_and_queues_a_new_one() {
     for name in ["Invented doc.docx", "invented DOC.docx", "Invented folder"] {
         assert_eq!(
             engine.create_office_for(session, None, name, &package()).err(),
-            Some(EditRefused::Failed),
+            Some(EditRefused::NameTaken),
             "{name}"
         );
     }
@@ -267,7 +267,7 @@ fn office_edit_create_refuses_a_name_that_exists_and_queues_a_new_one() {
         engine
             .create_office_for(session, None, "invented NEW.docx", &package())
             .err(),
-        Some(EditRefused::Failed)
+        Some(EditRefused::NameTaken)
     );
     // In a folder, the same name is free; a file is no folder.
     assert!(engine
@@ -310,4 +310,79 @@ fn office_edit_the_staged_copy_is_the_document_itself_for_every_reader_but_the_u
     let staged = std::fs::read(op.payload_path.as_deref().unwrap()).unwrap();
     assert!(contains(&staged, MARKER.as_bytes()));
     assert_eq!(&staged[..], &bytes[..]);
+}
+
+const SHARE_ROOT: &str = "b0000000-0000-4000-8000-000000000611";
+const PROVISIONAL: &str = "b0000000-0000-4000-8000-000000000612";
+
+fn shared_folder(db: &StateDb, id: &str, path: &str, writable: bool) {
+    let entry = FileEntry {
+        file_id: id.into(),
+        path: path.into(),
+        status: FileStatus::Local,
+        size_bytes: 0,
+        modified_at: 1_794_000_000,
+        content_hash: None,
+        remote_updated_at: 1_794_000_000,
+        parent_id: None,
+        item_kind: ItemKind::Folder,
+    };
+    db.upsert_file_with_contract(&entry, |contract| {
+        contract.item_kind = ItemKind::Folder;
+        contract.namespace = Namespace::SharedWithMe;
+        contract.shared_root_id = Some(id.into());
+        contract.share_id = Some("invite-1".into());
+        contract.permission_bits = if writable { PERMISSION_READ | PERMISSION_WRITE } else { PERMISSION_READ };
+    })
+    .unwrap();
+}
+
+fn provisional_folder(db: &StateDb, id: &str, parent: &str, path: &str) {
+    let entry = FileEntry {
+        file_id: id.into(),
+        path: path.into(),
+        status: FileStatus::Local,
+        size_bytes: 0,
+        modified_at: 1_794_000_000,
+        content_hash: None,
+        remote_updated_at: 0,
+        parent_id: Some(parent.into()),
+        item_kind: ItemKind::Folder,
+    };
+    db.upsert_file_with_contract(&entry, |contract| {
+        contract.item_kind = ItemKind::Folder;
+        contract.parent_id = Some(parent.into());
+        // As queue_finder_create_from makes it: no permission bits of its own and still in my_files.
+        contract.permission_bits = 0;
+        contract.current_version = 0;
+    })
+    .unwrap();
+}
+
+#[test]
+fn office_edit_a_new_document_is_queued_in_a_provisional_folder_of_a_share() {
+    let (engine, _d, _r, db) = setup();
+    shared_folder(&db, SHARE_ROOT, "Invented share", true);
+    provisional_folder(&db, PROVISIONAL, SHARE_ROOT, "Invented share/Just made");
+    let session = engine.acct.session_generation();
+    let id = engine
+        .create_office_for(session, Some(PROVISIONAL), "Plan.docx", &package())
+        .expect("a new document in a folder made in a share is queued");
+    assert_eq!(db.list_operations_for_file(&id).unwrap().len(), 1, "its create waits here");
+    let contract = db.get_file_contract_state(&id).unwrap().unwrap();
+    assert_eq!(contract.parent_id.as_deref(), Some(PROVISIONAL));
+    // The provisional folder itself still has no bits of its own; it is allowed because of the share above it.
+    assert_eq!(db.get_file_contract_state(PROVISIONAL).unwrap().unwrap().permission_bits, 0);
+}
+
+#[test]
+fn office_edit_a_read_only_shared_folder_refuses_a_new_document() {
+    let (engine, _d, _r, db) = setup();
+    shared_folder(&db, SHARE_ROOT, "Invented read-only share", false);
+    let session = engine.acct.session_generation();
+    assert_eq!(
+        engine.create_office_for(session, Some(SHARE_ROOT), "Plan.docx", &package()).err(),
+        Some(EditRefused::ReadOnly)
+    );
+    assert!(db.list_operations_for_file(SHARE_ROOT).unwrap().is_empty());
 }

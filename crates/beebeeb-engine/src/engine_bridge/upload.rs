@@ -2,6 +2,41 @@
 
 use super::*;
 
+/// The ops that gave direct transfer up earlier in this run: their new sessions go over the API. In memory
+/// only: after a restart an op may be tried with direct transfer again.
+fn gave_up_direct() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static GAVE_UP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    GAVE_UP.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn note_direct_gave_up(op_id: &str) {
+    gave_up_direct()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(op_id.to_string());
+}
+
+fn direct_gave_up(op_id: &str) -> bool {
+    gave_up_direct()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(op_id)
+}
+
+/// A direct session gave up part-way through its file (`DirectUploadFailed::GaveUp`). The lanes never retry
+/// it: the session is abandoned and the same attempt opens a new one that goes over the API.
+#[derive(Debug)]
+struct DirectGaveUp;
+
+impl std::fmt::Display for DirectGaveUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this upload cannot go straight to storage")
+    }
+}
+
+impl std::error::Error for DirectGaveUp {}
+
 impl EngineBridge {
     /// Upload one op's staged bytes. `claim` is the runner's claim of the op; every
     /// queue write the upload makes is guarded by it (spec §8.7 S4). `None` is Keep
@@ -229,6 +264,9 @@ impl EngineBridge {
         // a fresh session: a new writer has a new version id, and its frames never join an older
         // stream's, v1 (a session a build before v2 opened) or v2 (`upload_v2::resume_step`). The exception is a large
         // upload whose plan is on disk: core's writer goes on with the same version (`upload_goes_on`).
+        // One attempt may open two sessions if a direct session gives up: the first is abandoned
+        // before the second opens, so a file never has two sessions at the same time.
+        'session: loop {
         super::upload_goes_on::forget_ended(self.identity, &self.db);
         let mut session: Option<UploadResume> = None;
         let mut going_on: Option<super::upload_goes_on::GoesOn> = None;
@@ -287,8 +325,12 @@ impl EngineBridge {
                         session = Some(previous);
                     }
                     upload_v2::ResumeStep::Restart => {
+                        // A session keeps its way: the parts of a direct one that are still missing go straight to
+                        // storage, unless this op gave that way up.
+                        let is_given_up = previous.direct && direct_gave_up(&op.op_id);
                         if same_payload
                             && shared.is_none()
+                            && !is_given_up
                             && let Some(plan) = self.goes_on(&previous, &metadata, payload_path).await?
                         {
                             tracing::info!(
@@ -399,9 +441,17 @@ impl EngineBridge {
                         Err(error) => return Err(error),
                     }
                 }
+                // A file of 64 MiB and more asks for direct transfer (straight to storage) at its init, when
+                // the server offers it, it is not of a share, and this op did not give it up earlier in this run.
+                // The server's answer decides the session's way, stored with the session: it never changes its way.
+                let direct = super::meta::upload_asks_direct(
+                    plaintext_size,
+                    shared.is_some(),
+                    direct_gave_up(&op.op_id),
+                ) && self.api.direct_upload_offer().await.is_some();
                 let upload = self
                     .api
-                    .init_upload_for(&init_request, upload_v2::sealed_for(shared))
+                    .init_upload_for(&init_request, upload_v2::sealed_for(shared), direct)
                     .await?;
                 if upload.chunk_size_bytes <= 0 || upload.chunk_count <= 0 {
                     return Err(anyhow::anyhow!("upload init returned invalid chunk plan").into());
@@ -421,6 +471,7 @@ impl EngineBridge {
                     let members = self.for_members(op.parent_id.as_deref(), place.as_deref());
                     self.owe_member_keys(&members, &proposed_id, crate::owner_keys::publish::Added::Made);
                 }
+                let direct = direct && upload.is_direct();
                 let session = UploadResume {
                     op_id: op.op_id.clone(),
                     payload_path: payload_path_str.clone(),
@@ -437,6 +488,7 @@ impl EngineBridge {
                     is_create,
                     // Every session this code opens sends an id it chose itself.
                     self_minted: true,
+                    direct,
                     completed_version: None,
                     completed_object_version_id: None,
                     completed_mime_type: None,
@@ -483,6 +535,20 @@ impl EngineBridge {
             Ok(completed) => Ok(completed),
             Err(error) => {
                 let error = land_error_to_anyhow(error);
+                // A direct session gave up part-way. The op notes that it goes over the API, the session is
+                // abandoned (its plan on disk is forgotten with it), and the same attempt opens a new session from
+                // the first part. It counts as no failed try. A replacement's session is ended at the server too: a
+                // file has one upload in flight.
+                if engine_cause::<DirectGaveUp>(&error).is_some() {
+                    tracing::info!(
+                        op_id = %op.op_id,
+                        file_id = %session.server_file_id,
+                        "upload: direct transfer gave up — abandoning the session and sending the file over the API"
+                    );
+                    note_direct_gave_up(&op.op_id);
+                    self.abandon_own_session(&session).await?;
+                    continue 'session;
+                }
                 // A new item in somebody else's folder whose session the server ended: the key write is refused without
                 // an HTTP status. A version that did commit still lands.
                 let key_refused = shared.is_some_and(|item| item.new_item.is_some())
@@ -511,7 +577,7 @@ impl EngineBridge {
                 }
             }
         };
-        match body {
+        return match body {
             Ok(completed) => {
                 // §8.6.1: the version this upload produced, from the server's reply. An
                 // idempotent repeat answers `already_completed` with neither field; its version
@@ -640,6 +706,7 @@ impl EngineBridge {
                 }
                 Err(error.into())
             }
+        };
         }
     }
 
@@ -810,13 +877,19 @@ impl EngineBridge {
         {
             let write_keyed = claim.and_then(|c| c.write.as_ref()).is_some();
             let place_holds_it = landed.place_held_the_write || !write_keyed;
+            // The time and size of a copy made from the file in the sync folder are the file's. Read here: the copy
+            // goes below.
+            let sent = payload_path
+                .as_deref()
+                .filter(|_| !write_keyed)
+                .and_then(|copy| crate::windows_cf::poison::content_key(Path::new(copy)));
             let (db, root, file_id) = (
                 self.db.clone(),
                 sync_root.to_path_buf(),
                 server_file_id.as_str().to_string(),
             );
             tokio::task::spawn_blocking(move || {
-                crate::windows_cf::own_save::after_landing(&db, &root, &file_id, place_holds_it)
+                crate::windows_cf::own_save::after_landing(&db, &root, &file_id, place_holds_it, sent)
             });
         }
         self.record_transfer_done(
@@ -919,6 +992,7 @@ impl EngineBridge {
         // SF-0001 (L13): never seal a name or send a chunk under an id this device
         // did not choose, even when the session was read back from disk.
         ensure_session_item_id(session, local_file_id)?;
+        let started = std::time::Instant::now();
         // Everything below is sealed with this material, so every call says so.
         let whose = upload_v2::sealed_for(shared);
         let server_file_id = session.server_file_id.clone();
@@ -1002,7 +1076,7 @@ impl EngineBridge {
             self.stored_completion_name(op, metadata, session, &name_key, shared).await?
         } else {
             // A v2 writer never continues a stream it did not start: this session is a fresh one, or core's plan of it
-            // is here and the writer goes on with the same version.
+            // is here and the writer goes on with the same version. That holds for both ways a session is sent.
             let resuming = going_on.is_some();
             if acked != 0 && !resuming {
                 return Err(anyhow::anyhow!("an upload never continues a persisted session").into());
@@ -1100,6 +1174,10 @@ impl EngineBridge {
             };
             let upload_session_id = session.upload_session_id.as_str();
             let op_id = op.op_id.as_str();
+            // How often a direct part ran out of time, by its number. Its lane sends it again beside fewer others; a
+            // part that used as many links as one part gets sends the file over the API.
+            let late_parts = std::sync::Mutex::new(std::collections::BTreeMap::<u64, u32>::new());
+            let late_parts = &late_parts;
             // Up to four chunks in flight (`chunk_lanes`); each acknowledgement is persisted, in order, before
             // the next chunk is sealed.
             super::chunk_lanes::send_rest_in_lanes(
@@ -1157,16 +1235,49 @@ impl EngineBridge {
                 |chunk_index, frame| async move {
                     // One count for every upload together; the chunks before this one are acknowledged and on disk.
                     super::chunk_lanes::pace_upload(frame.len(), upload_kbps_limit).await;
-                    self.api
-                        .upload_session_chunk_told(
-                            upload_session_id,
-                            chunk_index as u32,
-                            frame,
-                            whose,
-                            Some(way.clone()),
-                        )
-                        .await?;
-                    Ok(Duration::ZERO)
+                    if session.direct {
+                        match self
+                            .api
+                            .upload_part_direct(
+                                upload_session_id,
+                                chunk_index as u32,
+                                frame,
+                                whose,
+                                Some(way.clone()),
+                            )
+                            .await
+                        {
+                            Ok(_) => Ok(Duration::ZERO),
+                            Err(crate::api_client::DirectUploadFailed::GaveUp) => {
+                                Err(anyhow::Error::new(DirectGaveUp))
+                            }
+                            Err(crate::api_client::DirectUploadFailed::Failed(error)) => {
+                                let is_spent = crate::api_client::line_stalled(&error) && {
+                                    let mut late =
+                                        late_parts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let times = late.entry(chunk_index).or_default();
+                                    *times += 1;
+                                    *times >= beebeeb_core::direct_transfer::MAX_GRANTS_PER_CHUNK
+                                };
+                                if is_spent {
+                                    self.api.note_direct_upload_gave_up();
+                                    return Err(anyhow::Error::new(DirectGaveUp));
+                                }
+                                Err(error)
+                            }
+                        }
+                    } else {
+                        self.api
+                            .upload_session_chunk_told(
+                                upload_session_id,
+                                chunk_index as u32,
+                                frame,
+                                whose,
+                                Some(way.clone()),
+                            )
+                            .await?;
+                        Ok(Duration::ZERO)
+                    }
                 },
                 |acked| {
                     self.db.set_upload_resume_acked(op_id, acked.committed as i64)?;
@@ -1207,6 +1318,16 @@ impl EngineBridge {
             .complete_upload_session_for(&session.upload_session_id, completion_name.as_deref(), whose)
             .await
             .map_err(EngineError::from)?;
+        if session.direct {
+            // One line per direct file at its end, none per part.
+            tracing::info!(
+                op_id = %op.op_id,
+                parts = chunk_count,
+                megabytes = payload_total as f64 / (1024.0 * 1024.0),
+                seconds = started.elapsed().as_secs_f64(),
+                "upload: direct file finished"
+            );
+        }
         if let Some(dir) = super::upload_goes_on::folder(self.identity, &op.op_id) {
             super::upload_goes_on::forget(&dir);
         }

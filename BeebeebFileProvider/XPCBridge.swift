@@ -511,10 +511,13 @@ final class XPCBridge {
         throw BeebeebIPCError.invalidResponse("The file changed while it was downloaded.")
     }
 
-    /// The version of an item's contents, without the hash that is added to it (`{version}:{hash}`) once they are known.
+    /// The version of an item's contents, without the hash that is added to it (`{version}:{hash}`) once they are known. A
+    /// save made on this Mac is named by its own write (`{version}:w{write}`) and stays whole: the version before it and the
+    /// save after it have the same number, and other contents.
     static func contentsVersion(_ item: BeebeebProviderItem) -> String? {
         guard let version = item.contentVersion ?? item.versionIdentifier else { return nil }
         let number = version.prefix { $0 != ":" }
+        if version.dropFirst(number.count).hasPrefix(":w") { return version }
         return Int64(number) == nil ? version : String(number)
     }
 

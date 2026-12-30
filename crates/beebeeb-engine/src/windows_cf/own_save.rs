@@ -422,7 +422,7 @@ pub fn follow(db: &StateDb, sync_root: &Path, file_id: &str, op_id: &str, write_
         Bound::Taken { fetch: true } | Bound::Landed { fetch: true } => fetch(db, &place, file_id),
         // Already landed (a small file on a fast line): the place follows the landing's own way, now.
         Bound::Later("not_queued") if matches!(db.landed_write_version(write_id), Ok(Some(_))) => {
-            after_landing(db, sync_root, file_id, false)
+            after_landing(db, sync_root, file_id, false, None)
         }
         _ => {}
     }
@@ -544,8 +544,10 @@ pub(super) fn verify(db: &StateDb, file_id: &str, path: &Path) -> Verified {
 /// held the save, or the upload was sent from the place): they are marked in sync now, and a plain file a program
 /// left by replacing the file becomes the row's placeholder again (`stamp_if_agreed`); the stamp pass would do both
 /// at a later tick. Otherwise (a save made in the app whose place could not be taken) the stale-copy refresh runs
-/// for this one file now. Blocking: off the async workers.
-pub fn after_landing(db: &StateDb, sync_root: &Path, file_id: &str, place_holds_it: bool) {
+/// for this one file now. `sent`: the modified time and size of the copy that was sent, when it was made from the file
+/// at the place; a file that cannot be marked now, as a program has it open, is noted with them for the next start
+/// (`after_a_stop`). Blocking: off the async workers.
+pub fn after_landing(db: &StateDb, sync_root: &Path, file_id: &str, place_holds_it: bool, sent: Option<(i64, i64)>) {
     let Ok(Some(row)) = db.get_file(file_id) else {
         return;
     };
@@ -574,11 +576,17 @@ pub fn after_landing(db: &StateDb, sync_root: &Path, file_id: &str, place_holds_
         ) {
             return;
         }
-        match super::placeholders::stamp_if_agreed(db, file_id, &place) {
+        let stamped = super::placeholders::stamp_if_agreed(db, file_id, &place);
+        let marked =
+            matches!(stamped, Ok(true)) || super::placeholders::placeholder_in_sync(&place) == Some(true);
+        if !marked && let Some(sent) = sent {
+            super::upload_finalization::note_sent_with(db, file_id, sent);
+        }
+        match stamped {
             Ok(true) => {}
             // Not marked: it may hold a save made while this upload waited or was sent. No change names the file again,
             // so it is judged now, as after a close.
-            Ok(false) if super::placeholders::placeholder_in_sync(&place) != Some(true) => {
+            Ok(false) if !marked => {
                 if let Some(events) = super::notify_sender() {
                     let _ = events.send(crate::watcher::NotifyEvent::CloseCompletion(place));
                 }

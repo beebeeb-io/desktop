@@ -24,7 +24,8 @@
 mod walk;
 
 pub use walk::{
-    FolderDigests, Known, MAX_RESTARTS, PAGE_LIMIT, RequestCount, WalkError, changed_folders, digest_now, read_folder,
+    FolderDigests, Known, MAX_RESTARTS, PAGE_LIMIT, RequestCount, WalkError, changed_folders, digest_now,
+    few_changed_folders, read_folder,
 };
 
 #[cfg(test)]

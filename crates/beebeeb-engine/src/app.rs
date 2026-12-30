@@ -85,6 +85,8 @@ pub(crate) mod explorer_api;
 pub mod files_facts_api;
 pub mod kept_api;
 mod kept_key_proof;
+// The accounts, other than the one signed in, whose key this computer still keeps.
+pub mod kept_keys_api;
 // The two-level lock, bound to core's rules (`beebeeb_api::flows::lock`).
 pub mod lock_api;
 pub mod lock_password_api;
@@ -201,6 +203,7 @@ pub enum SyncStartRefused {
 
 impl SyncStartRefused {
     /// The refusal's name, for a log line: the kind only, never a path or a sentence with a name in it.
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::FolderOfAnotherProvider => "folder_of_another_provider",
@@ -1121,6 +1124,7 @@ impl<C: CredentialStores> Engine<C> {
                     done: self.acct.auth_resume_done.clone(),
                     pass_wanted: self.acct.reconcile_pass_wanted.clone(),
                     pass_served: self.acct.reconcile_pass_served.clone(),
+                    session: Some(self.acct.sign_in()),
                 },
             ));
             Ok(SyncStart::Started)
@@ -1339,6 +1343,12 @@ impl<C: CredentialStores> Engine<C> {
             self.wipe_thumb_cache_at_session_end(); // The previous account's thumbnails do not outlive its session.
             self.wipe_preview_store_at_session_end();
             crate::purge_macos_hydrate_cache(self.identity, "sign-out"); // Opened files on their way to Finder.
+            // Saves on their way from Finder, left by a stopped extension. Never the real folder in a test.
+            #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+            crate::ipc_socket::purge_all_upload_staging_at(
+                &crate::ipc_socket::macos_upload_staging_dir(self.identity),
+                "sign-out",
+            );
             let mut vault = self.vault();
             let token = vault
                 .session_token()

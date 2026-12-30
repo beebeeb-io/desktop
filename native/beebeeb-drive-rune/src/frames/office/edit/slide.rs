@@ -13,6 +13,9 @@
 // Slide points: the helper speaks in slide points from the slide's top-left (0-based slide numbers); the stage draws
 // the slide at `DeckView::page_pt` points on `stage_size` layout points, so one is the other times a fixed factor.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+
 use beebeeb_office_protocol::office::{EditOp, HitMode, Mark, Motion, PageRect};
 use rune::{Color, Drag, El, Key, KeyEvent, Phase, Tx, el};
 
@@ -71,16 +74,115 @@ pub fn live(s: &State) -> Option<Live> {
     })
 }
 
+/// A slide change sent to the editor and not answered yet: what the deck had before it and what it does to the
+/// count (`+1` a new or duplicated slide, `-1` a deleted one, `0` a move).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sent {
+    pub(crate) count: u32,
+    pub(crate) current: u32,
+    pub(crate) delta: i32,
+}
+
+/// A slide change the editor refused, until the poll puts the deck back ([`settle`]).
+struct Refused {
+    sent: Sent,
+    /// How many slides the deck has without it.
+    count: u32,
+}
+
+thread_local! {
+    /// The slide change being handed to the editor: the engine's view reads it in the same call.
+    static SENDING: RefCell<Option<Sent>> = const { RefCell::new(None) };
+    /// Slide changes the editor refused, oldest first, until the poll takes them back ([`settle`]).
+    static REFUSED: RefCell<VecDeque<Refused>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// What one of the four slide changes does to the deck's count; `None`: not one of them.
+pub(crate) fn slide_delta(op: &EditOp) -> Option<i32> {
+    match op {
+        EditOp::NewSlide { .. } | EditOp::DuplicateSlide(_) => Some(1),
+        EditOp::DeleteSlide(_) => Some(-1),
+        EditOp::MoveSlide { .. } => Some(0),
+        _ => None,
+    }
+}
+
+/// Whether `op` changes the slides of the deck.
+pub(crate) fn is_slide_change(op: &EditOp) -> bool {
+    slide_delta(op).is_some()
+}
+
+/// What the deck had before the slide change being sent now, once and away.
+pub(crate) fn sending() -> Option<Sent> {
+    SENDING.with(|sending| sending.borrow_mut().take())
+}
+
+/// The helper's answer had a slide count: it wins over the one a refusal still waiting for the poll came with.
+pub(crate) fn helper_count(count: u32) {
+    REFUSED.with(|refused| {
+        if let Some(last) = refused.borrow_mut().back_mut() {
+            last.count = count;
+        }
+    });
+}
+
+/// A slide change was refused: put back what the deck had ([`settle`]). `count`: how many slides the deck has, by the
+/// editor's own count and the changes it did not answer yet; never worked out from what the window counted, which an
+/// answer in between may have set back already.
+pub(crate) fn refused(sent: Sent, count: u32) {
+    REFUSED.with(|refused| refused.borrow_mut().push_back(Refused { sent, count }));
+}
+
+/// Tests of the engine's view: the slide change it is handed next, and the counts its refusals came with.
+#[cfg(test)]
+pub(crate) fn sending_for_test(sent: Sent) {
+    SENDING.with(|sending| *sending.borrow_mut() = Some(sent));
+}
+
+#[cfg(test)]
+pub(crate) fn refused_counts() -> Vec<u32> {
+    REFUSED.with(|refused| refused.borrow().iter().map(|r| r.count).collect())
+}
+
+/// The document is closed: nothing of its refusals stays here.
+pub(crate) fn clear_refused() {
+    REFUSED.with(|refused| refused.borrow_mut().clear());
+    SENDING.with(|sending| *sending.borrow_mut() = None);
+}
+
+/// Put back the slides a refused change had moved on: the count the newest refusal came with, and the slide the person
+/// was on before the oldest. `true`: something changed.
+pub(crate) fn settle(ui: &mut viewers::Ui) -> bool {
+    let refused: Vec<Refused> = REFUSED.with(|refused| refused.borrow_mut().drain(..).collect());
+    let (Some(oldest), Some(newest)) = (refused.first(), refused.last()) else {
+        return false;
+    };
+    let Body::Deck(deck) = &mut ui.file.body else {
+        return false;
+    };
+    deck.set_count(newest.count);
+    deck.go(oldest.sent.current);
+    true
+}
+
 /// Hand one edit to the open file's editor. `false`: there is none or it did not take it.
 pub fn send(s: &mut State, op: EditOp) -> bool {
+    let delta = slide_delta(&op);
+    let before = delta.and_then(|_| live(s));
     let Some(ui) = viewers::ui(s) else { return false };
     let (source, id) = ui.edit_source();
     let id = id.to_string();
-    let slides_change = matches!(
-        op,
-        EditOp::NewSlide { .. } | EditOp::DuplicateSlide(_) | EditOp::DeleteSlide(_) | EditOp::MoveSlide { .. }
-    );
+    let slides_change = delta.is_some();
+    if let (Some(delta), Some(l)) = (delta, before) {
+        let sent = Sent {
+            count: l.count,
+            current: l.current,
+            delta,
+        };
+        SENDING.with(|sending| *sending.borrow_mut() = Some(sent));
+    }
     let taken = source.edit(&id, op);
+    SENDING.with(|sending| *sending.borrow_mut() = None);
     if !taken {
         super::recovery::answer_first(ui);
     } else if slides_change {

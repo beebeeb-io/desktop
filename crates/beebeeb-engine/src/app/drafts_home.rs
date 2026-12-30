@@ -37,7 +37,8 @@ fn name_without_one(plain: &[u8]) -> &'static str {
 }
 
 impl<C: CredentialStores> Engine<C> {
-    /// WRITES, a worker's: each draft of `ids` whose file is not here any more becomes a new own file.
+    /// WRITES, a worker's: each draft of `ids` whose file is not here any more becomes a new own file, or the next version
+    /// of the own file a save of it made since this sign-in, while nothing else was saved in that one.
     pub fn drafts_go_home(
         &self,
         session: SessionGeneration,
@@ -61,10 +62,10 @@ impl<C: CredentialStores> Engine<C> {
             let of = split_name(&plain).0;
             let name = of.as_ref().map_or_else(|| name_without_one(&plain), |of| of.name);
             let copy = match text_of(&plain) {
-                Some(text) => self.save_text_at_the_top_for(session, name, text, device, hhmm),
+                Some(text) => self.save_text_at_the_top_for(session, id, name, text, device, hhmm),
                 None => {
                     let package = Zeroizing::new(split_content_id(&plain).1.to_vec());
-                    self.save_office_at_the_top_for(session, name, &package, device, hhmm)
+                    self.save_office_at_the_top_for(session, id, name, &package, device, hhmm)
                 }
             };
             let Ok(copy) = copy else {

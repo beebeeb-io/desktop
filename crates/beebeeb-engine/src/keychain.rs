@@ -237,6 +237,11 @@ impl AuthSecretStore for MacOsKeychainStore {
     fn delete_lock_flag(&self, flag: LockFlag) -> AuthResult<()> {
         macos_keychain::delete(self.service, &flag_path(self.account_prefix.as_ref(), flag))
     }
+
+    fn accounts_with_a_key(&self) -> AuthResult<Vec<String>> {
+        let names = macos_keychain::item_names(self.service)?;
+        Ok(accounts_of_key_items(names.iter().map(String::as_str)))
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -485,6 +490,11 @@ impl AuthSecretStore for WindowsCredentialStore {
 
     fn delete_lock_flag(&self, flag: LockFlag) -> AuthResult<()> {
         windows_credentials::delete(self.service, &flag_path(self.account_prefix.as_ref(), flag))
+    }
+
+    fn accounts_with_a_key(&self) -> AuthResult<Vec<String>> {
+        let names = windows_credentials::item_names(self.service)?;
+        Ok(accounts_of_key_items(names.iter().map(String::as_str)))
     }
 }
 
@@ -737,6 +747,12 @@ impl AuthSecretStore for TestKeychainStore {
         TEST_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         Ok(())
     }
+
+    fn accounts_with_a_key(&self) -> AuthResult<Vec<String>> {
+        let items = TEST_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner());
+        let start = item_name(self.service, "");
+        Ok(accounts_of_key_items(items.keys().filter_map(|name| name.strip_prefix(start.as_str()))))
+    }
 }
 
 // ── Per-OS store selection ────────────────────────────────────────────────────
@@ -827,7 +843,8 @@ mod windows_credentials {
 
     use super::{AuthResult, AuthStoreError};
     use windows::Win32::Security::Credentials::{
-        CRED_PERSIST_ENTERPRISE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
+        CRED_ENUMERATE_FLAGS, CRED_PERSIST_ENTERPRISE, CRED_TYPE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW,
+        CredEnumerateW, CredFree, CredReadW, CredWriteW,
     };
     use windows::core::{HRESULT, PCWSTR, PWSTR};
 
@@ -947,12 +964,20 @@ mod windows_credentials {
         Ok(())
     }
 
-    /// RC2-7: enumerate `<service>/*` (CredEnumerateW's filter), keep only what [`super::forget_sign_in_is_own`]
-    /// accepts and delete each with its own type. No name leaves this function.
-    pub fn forget_all(service: &str) -> super::ForgetSignInReport {
-        use windows::Win32::Security::Credentials::{CRED_ENUMERATE_FLAGS, CRED_TYPE, CredEnumerateW};
+    /// The names of the generic credentials of `service`, each without the service in front. Their secrets are not
+    /// looked at.
+    pub fn item_names(service: &str) -> AuthResult<Vec<String>> {
+        let own = own_targets(service).map_err(|code| status_error("CredEnumerateW", code.0))?;
+        Ok(own
+            .iter()
+            .filter(|(_, kind)| *kind == CRED_TYPE_GENERIC)
+            .filter_map(|(name, _)| name.get(service.len() + 1..).map(str::to_string))
+            .collect())
+    }
 
-        let mut report = super::ForgetSignInReport::default();
+    /// Enumerate `<service>/*` (CredEnumerateW's filter) and keep only what [`super::forget_sign_in_is_own`] accepts:
+    /// each target name with its type. None there is an empty list.
+    fn own_targets(service: &str) -> Result<Vec<(String, CRED_TYPE)>, HRESULT> {
         let filter: Vec<u16> = format!("{service}/*").encode_utf16().chain(std::iter::once(0)).collect();
         let mut count: u32 = 0;
         let mut list: *mut *mut CREDENTIALW = std::ptr::null_mut();
@@ -964,13 +989,10 @@ mod windows_credentials {
                 // SAFETY: allocated by CredEnumerateW; freed once.
                 unsafe { CredFree(list as *const core::ffi::c_void) };
             }
-            if e.code() != HRESULT_ERROR_NOT_FOUND {
-                report.failures += 1;
-            }
-            return report;
+            return if e.code() == HRESULT_ERROR_NOT_FOUND { Ok(Vec::new()) } else { Err(e.code()) };
         }
         // Copy the names out (with their types) before freeing the list.
-        let mut own: Vec<(Vec<u16>, CRED_TYPE)> = Vec::new();
+        let mut own = Vec::new();
         if !list.is_null() {
             for index in 0..count as usize {
                 // SAFETY: `list` holds `count` valid CREDENTIALW pointers until CredFree.
@@ -983,14 +1005,26 @@ mod windows_credentials {
                     continue;
                 };
                 if super::forget_sign_in_is_own(service, &name) {
-                    own.push((name.encode_utf16().chain(std::iter::once(0)).collect(), cred.Type));
+                    own.push((name, cred.Type));
                 }
             }
             // SAFETY: allocated by CredEnumerateW; freed exactly once, after the last read above.
             unsafe { CredFree(list as *const core::ffi::c_void) };
         }
+        Ok(own)
+    }
+
+    /// RC2-7: delete every credential of `service` ([`own_targets`]), each with its own type. No name leaves this
+    /// function.
+    pub fn forget_all(service: &str) -> super::ForgetSignInReport {
+        let mut report = super::ForgetSignInReport::default();
+        let Ok(own) = own_targets(service) else {
+            report.failures += 1;
+            return report;
+        };
         report.found = own.len();
-        for (target, kind) in &own {
+        for (name, kind) in &own {
+            let target: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
             // SAFETY: `target` is NUL-terminated and outlives the call.
             match unsafe { CredDeleteW(PCWSTR(target.as_ptr()), *kind, 0) } {
                 Ok(()) => report.deleted += 1,
@@ -1135,9 +1169,145 @@ mod macos_keychain {
         fn SecKeychainItemFreeContent(attr_list: *mut c_void, data: *mut c_void) -> OSStatus;
     }
 
+    type CFTypeRef = *const c_void;
+
+    /// `CFDictionaryKeyCallBacks` and `CFDictionaryValueCallBacks`: only their addresses are passed on.
+    #[repr(C)]
+    struct CallBacks {
+        _opaque: [u8; 0],
+    }
+
+    const UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: CFTypeRef;
+        static kSecClassGenericPassword: CFTypeRef;
+        static kSecAttrService: CFTypeRef;
+        static kSecAttrAccount: CFTypeRef;
+        static kSecReturnAttributes: CFTypeRef;
+        static kSecMatchLimit: CFTypeRef;
+        static kSecMatchLimitAll: CFTypeRef;
+        static kSecUseAuthenticationUI: CFTypeRef;
+        static kSecUseAuthenticationUISkip: CFTypeRef;
+        fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
+        static kCFBooleanTrue: CFTypeRef;
+        static kCFTypeDictionaryKeyCallBacks: CallBacks;
+        static kCFTypeDictionaryValueCallBacks: CallBacks;
         fn CFRelease(cf: *const c_void);
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFArrayGetCount(array: CFTypeRef) -> isize;
+        fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFDictionaryCreate(
+            alloc: CFTypeRef,
+            keys: *const CFTypeRef,
+            values: *const CFTypeRef,
+            count: isize,
+            key_callbacks: *const CallBacks,
+            value_callbacks: *const CallBacks,
+        ) -> CFTypeRef;
+        fn CFDictionaryGetValue(dictionary: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFStringGetTypeID() -> usize;
+        fn CFStringCreateWithBytes(
+            alloc: CFTypeRef,
+            bytes: *const u8,
+            len: isize,
+            encoding: u32,
+            external: u8,
+        ) -> CFTypeRef;
+        fn CFStringGetLength(string: CFTypeRef) -> isize;
+        fn CFStringGetMaximumSizeForEncoding(len: isize, encoding: u32) -> isize;
+        fn CFStringGetCString(string: CFTypeRef, buffer: *mut i8, size: isize, encoding: u32) -> u8;
+    }
+
+    /// A Core Foundation object this module owns, released once.
+    struct Owned(CFTypeRef);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: a non-null object this value alone owns.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    /// The account names of the items of `service`, from their attributes alone: the query asks for no data, so no
+    /// secret is read, and an item that would need the person to confirm is skipped, so nothing is asked on the
+    /// screen. In the same keychain as every other call here (no access group, no data protection keychain).
+    pub fn item_names(service: &str) -> AuthResult<Vec<String>> {
+        // SAFETY: the bytes outlive the call, which copies them.
+        let service = Owned(unsafe {
+            CFStringCreateWithBytes(ptr::null(), service.as_ptr(), service.len() as isize, UTF8, 0)
+        });
+        if service.0.is_null() {
+            return Err(AuthStoreError::Backend("Keychain list query could not be made".to_string()));
+        }
+        // SAFETY: the framework's own constants; both arrays outlive the call, and the dictionary retains what is in
+        // them.
+        let query = Owned(unsafe {
+            let keys = [kSecClass, kSecAttrService, kSecReturnAttributes, kSecMatchLimit, kSecUseAuthenticationUI];
+            let values =
+                [kSecClassGenericPassword, service.0, kCFBooleanTrue, kSecMatchLimitAll, kSecUseAuthenticationUISkip];
+            CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                keys.len() as isize,
+                ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
+                ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
+            )
+        });
+        if query.0.is_null() {
+            return Err(AuthStoreError::Backend("Keychain list query could not be made".to_string()));
+        }
+        let mut found: CFTypeRef = ptr::null();
+        // SAFETY: `query` is a dictionary; `found` receives one object we own.
+        let status = unsafe { SecItemCopyMatching(query.0, &mut found) };
+        let found = Owned(found);
+        if status == ERR_SEC_ITEM_NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        status_ok("list generic passwords", status)?;
+        // SAFETY: the type is asked only of an object that is there.
+        if found.0.is_null() || unsafe { CFGetTypeID(found.0) != CFArrayGetTypeID() } {
+            return Err(AuthStoreError::Backend("Keychain list was not a list".to_string()));
+        }
+        let mut names = Vec::new();
+        // SAFETY: `found` is an array and lives to the end of this function; what is in it is only borrowed, and each
+        // object's type is asked before it is read as one.
+        unsafe {
+            for index in 0..CFArrayGetCount(found.0) {
+                let item = CFArrayGetValueAtIndex(found.0, index);
+                if item.is_null() || CFGetTypeID(item) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                names.extend(text_of(CFDictionaryGetValue(item, kSecAttrAccount)));
+            }
+        }
+        Ok(names)
+    }
+
+    /// The text of a borrowed `CFString`; `None` for nothing, or for another kind of object.
+    fn text_of(string: CFTypeRef) -> Option<String> {
+        // SAFETY: the type is asked first; the buffer has the size the call is told, its closing NUL included.
+        unsafe {
+            if string.is_null() || CFGetTypeID(string) != CFStringGetTypeID() {
+                return None;
+            }
+            let size = CFStringGetMaximumSizeForEncoding(CFStringGetLength(string), UTF8) + 1;
+            let mut buffer = vec![0u8; usize::try_from(size).ok()?];
+            if CFStringGetCString(string, buffer.as_mut_ptr().cast(), size, UTF8) == 0 {
+                return None;
+            }
+            std::ffi::CStr::from_bytes_until_nul(&buffer).ok()?.to_str().ok().map(str::to_string)
+        }
     }
 
     pub fn save(service: &str, account: &str, secret: &[u8]) -> AuthResult<()> {
@@ -1283,6 +1453,10 @@ pub use vault::{holds_account_email, holds_session_token, holds_vault_key};
 mod accounts;
 use accounts::*;
 pub use accounts::{legacy_platform_keychain_store, platform_keychain_store_for};
+/// The name of an account's key slot is made in `app::credential_stores` and read back here.
+pub(crate) use accounts::{ACCOUNT_KEY_SLOT_START, is_slot_id};
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use accounts::account_of_key_slot;
 
 #[path = "../src/keychain/legacy.rs"]
 mod legacy;

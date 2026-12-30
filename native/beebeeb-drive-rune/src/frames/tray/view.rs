@@ -102,7 +102,7 @@ fn status_icon(status: &Status) -> &'static Icon {
     match status {
         Status::Checking | Status::UpToDate { .. } => &icons::CHECK,
         Status::Syncing { .. } => &icons::SYNC,
-        Status::Paused { .. } | Status::WaitingMetered => &icons::PAUSE,
+        Status::Paused { .. } | Status::WaitingMetered | Status::WaitingPower => &icons::PAUSE,
         Status::NeedsDecision { .. }
         | Status::NeedsChoice { .. }
         | Status::Stopped { .. }

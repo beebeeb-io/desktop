@@ -42,6 +42,18 @@ fn questions() -> Vec<(&'static str, String, Option<&'static str>)> {
         ("the row by path, every column", FILE_ROW_BY_PATH_SQL.into(), None),
         (NEWEST, files::newest_file_rows_sql(), None),
         ("the lot of the photo days", photo_days::PHOTO_DAYS_LOT_SQL.into(), None),
+        ("what is not kept in its kept folder", cache::settle_rows_sql(1, true), None),
+        ("what is not kept in its kept folder, a full lot", cache::settle_rows_sql(500, true), None),
+        ("what is kept through a folder that is not", cache::settle_rows_sql(1, false), None),
+        ("what is kept through a folder that is not, a full lot", cache::settle_rows_sql(500, false), None),
+        ("what is not kept in one kept folder", cache::settle_below_sql(1, true), None),
+        ("what is not kept in a lot of kept folders", cache::settle_below_sql(500, true), None),
+        ("what is still kept in a folder", cache::settle_below_sql(1, false), None),
+        ("what is still kept in a lot of folders", cache::settle_below_sql(500, false), None),
+        ("a page of what a mark keeps", cache::kept_by_a_mark_page_sql(), None),
+        ("a page of what a folder keeps", cache::kept_by_a_folder_page_sql(), None),
+        ("what the log is to say of a row", cache::untold_of_sql(1), None),
+        ("what the log is to say of a full lot", cache::untold_of_sql(500), None),
     ]
 }
 

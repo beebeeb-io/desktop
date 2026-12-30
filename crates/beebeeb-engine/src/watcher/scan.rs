@@ -501,6 +501,9 @@ pub struct ScanMemo {
     pub(super) walk_told: Option<(&'static str, Instant)>,
     /// dc-166: files the last pass queued nothing for and must ask again (a change feed would not name them).
     pub(super) retry: std::collections::HashSet<PathBuf>,
+    /// The places ([`suppression::key`]) of deleted files where the last pass found a file it could not read, so whether
+    /// that is the item put back is not known. Each is in `retry` too, so every pass asks it again.
+    pub(super) unjudged: std::collections::HashSet<PathBuf>,
     /// dc-166: the last pass left work only a full walk finds (the per-pass upload cap, a folder not scaffolded yet).
     pub(super) owe_full: bool,
     /// 0.9.4: a full walk began before the account's list was in: one more is owed once it is, not every tick until then.
@@ -665,7 +668,7 @@ pub(super) async fn scan_loop(
                 bridge.trash_hold.scan_ended(scan_began);
                 // A scan that stopped at its cap for new uploads has not looked at everything.
                 if !kept.owe_full && !kept.owe_listed {
-                    bridge.trash_hold.look_ended(scan_began);
+                    bridge.trash_hold.look_ended(scan_began, kept.unjudged.clone());
                 }
                 memo = kept;
                 // RC5-1: what was waiting has been looked at (and queued) now; only what came in since still waits.
@@ -928,12 +931,14 @@ fn backup_keys_changed(bridge: &EngineBridge, memo: &ScanMemo) -> bool {
 /// scaffolded and walked, a file handed to `on_file`; a path gone, outside the root or engine-internal
 /// is passed over (deletes ride the Cloud Files callbacks). RC2-1: the sync root itself named means
 /// "something in its top level" (a journal record with no name whose file is gone): its top-level files
-/// are handed over from one listing, and no folder is walked for it.
+/// are handed over from one listing, and no folder is walked for it. `on_unread`: something is at
+/// the path, and what it is could not be read now.
 pub(super) fn visit_paths(
     sync_root: &std::path::Path,
     paths: &std::collections::BTreeSet<PathBuf>,
     on_dir: &mut dyn FnMut(&std::path::Path, &DiskStamp),
     on_file: &mut dyn FnMut(&std::path::Path, &DiskStamp),
+    on_unread: &mut dyn FnMut(&std::path::Path),
 ) {
     let mut walked: Option<&std::path::Path> = None;
     let mut top_level_listed = false;
@@ -962,8 +967,14 @@ pub(super) fn visit_paths(
         {
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            continue;
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                if is_there_unread(&error) {
+                    on_unread(path);
+                }
+                continue;
+            }
         };
         let ft = meta.file_type();
         if ft.is_symlink() {

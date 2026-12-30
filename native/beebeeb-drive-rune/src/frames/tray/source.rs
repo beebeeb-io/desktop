@@ -40,6 +40,8 @@ pub enum Status {
     Paused { waiting: u32 },
     /// DW-1222: this PC is on a metered connection and syncing on those is off.
     WaitingMetered,
+    /// The system saves its battery, and sync waits until it does not.
+    WaitingPower,
     /// DW-1205.
     NeedsDecision { files: u32 },
     /// As `NeedsDecision`, for refused saves: their choices are in Sync history, so the button goes there.
@@ -168,7 +170,7 @@ impl Status {
             Status::Syncing { files: 0, .. } => "Syncing".into(),
             Status::Syncing { files, .. } => format!("Syncing {} {}", count(*files), plural(*files, "file", "files")),
             Status::Paused { .. } => "Sync is paused".into(),
-            Status::WaitingMetered => "Sync is waiting".into(),
+            Status::WaitingMetered | Status::WaitingPower => "Sync is waiting".into(),
             Status::NeedsDecision { files } | Status::NeedsChoice { files } => format!(
                 "{} {} a decision",
                 count(*files),
@@ -218,6 +220,7 @@ impl Status {
                 os = beebeeb_engine::device_word!()
             ),
             Status::WaitingMetered => concat!(beebeeb_engine::device_word_cap!(), " is on a metered connection").into(),
+            Status::WaitingPower => beebeeb_engine::power::PausedFor::BatterySaver.words().into(),
             Status::NeedsDecision { .. } | Status::NeedsChoice { .. } => "Changed in two places".into(),
             Status::Offline => concat!("Files on ", beebeeb_engine::device_word!(), " are unchanged").into(),
             // Stopped by an error on this PC with no file given up: nothing to count.
@@ -288,7 +291,7 @@ impl Status {
             | Status::NotSyncing => return None,
             Status::Syncing { .. } => (Action::Pause, false),
             Status::Paused { .. } => (Action::Resume, true),
-            Status::WaitingMetered => (Action::SyncAnyway, false),
+            Status::WaitingMetered | Status::WaitingPower => (Action::SyncAnyway, false),
             Status::NeedsDecision { .. } => (Action::Review, true),
             Status::NotShared(_) => (Action::ReviewShares, true),
             Status::Offline => (Action::TryAgain, false),
@@ -315,7 +318,7 @@ impl Status {
             Status::UpToDate { .. } => "up to date",
             Status::Syncing { .. } => "syncing",
             Status::Paused { .. } => "paused",
-            Status::WaitingMetered => "waiting",
+            Status::WaitingMetered | Status::WaitingPower => "waiting",
             Status::NeedsDecision { .. } | Status::NeedsChoice { .. } => "needs a decision",
             Status::Offline => "offline",
             Status::Stopped { files: 0 } => "stopped",

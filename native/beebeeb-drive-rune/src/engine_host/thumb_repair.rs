@@ -14,11 +14,13 @@
 //! Must not: log an id, a name or a byte; keep a downloaded byte past its file (the engine's buffer is wiped).
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::photo_previews_api::MissingThumb;
+use beebeeb_engine::app::photos_api::{ThumbCut, ThumbRefused};
+use beebeeb_engine::app::viewer_api::OpenFileError;
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::photo_previews::thumbs_upload::NotNow;
 use beebeeb_engine::power::PausedFor;
@@ -30,6 +32,19 @@ use super::thumbs::{Generate, MadeUpload, ThumbMaker, generate_for, make_from_by
 /// How many files are downloaded and made at once.
 pub const AT_ONCE: usize = 2;
 
+/// How many files in a row that give nothing while the engine says Beebeeb cannot be reached end the run.
+pub const UNANSWERED_TO_STOP: u32 = 3;
+
+/// What one download of a file came to.
+pub enum Downloaded {
+    /// The file's bytes in memory (decrypted; wiped when dropped).
+    Bytes(zeroize::Zeroizing<Vec<u8>>),
+    /// Nothing came, and the engine says there is no connection or no answer.
+    NoAnswer,
+    /// Nothing came for another reason: too large, stopped, another session, refused.
+    Nothing,
+}
+
 /// The engine as the repair asks it.
 pub trait RepairEngine: ThumbMaker {
     /// The session in memory now.
@@ -40,14 +55,12 @@ pub trait RepairEngine: ThumbMaker {
     fn hold(&self, session: SessionGeneration) -> Option<MadeUpload>;
     /// [`Engine::files_missing_thumbnails_for`].
     fn missing(&self, session: SessionGeneration) -> Option<Vec<MissingThumb>>;
-    /// The file's bytes in memory for `session` (the engine's download, decrypted; wiped when dropped). `None`: not
-    /// read (offline, too large, another session, stopped).
-    fn download(
-        &self,
-        session: SessionGeneration,
-        file_id: &str,
-        stop: &AtomicBool,
-    ) -> Option<zeroize::Zeroizing<Vec<u8>>>;
+    /// Whether the server says it has no thumbnail of the file. `None`: there is no connection or no answer.
+    fn asked(&self, session: SessionGeneration, file_id: &str) -> Option<bool> {
+        Some(self.server_has_none(session, file_id))
+    }
+    /// The file's bytes in memory for `session` (the engine's download, decrypted; wiped when dropped).
+    fn download(&self, session: SessionGeneration, file_id: &str, stop: &AtomicBool) -> Downloaded;
 }
 
 impl<C: CredentialStores + 'static> RepairEngine for Engine<C> {
@@ -67,16 +80,21 @@ impl<C: CredentialStores + 'static> RepairEngine for Engine<C> {
         self.files_missing_thumbnails_for(session).ok()
     }
 
-    fn download(
-        &self,
-        session: SessionGeneration,
-        file_id: &str,
-        stop: &AtomicBool,
-    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
-        let opened = self
-            .open_file_in_memory(file_id, MAX_IMAGE_FILE, &|_, _| {}, stop)
-            .ok()?;
-        (opened.session == session).then_some(opened.bytes)
+    fn asked(&self, session: SessionGeneration, file_id: &str) -> Option<bool> {
+        match self.thumbnail_pixels_for(session, file_id, ThumbCut::Whole) {
+            Err(ThumbRefused::Offline) => None,
+            Err(refused) => Some(super::thumbs::server_has_none(refused)),
+            Ok(_) => Some(false),
+        }
+    }
+
+    fn download(&self, session: SessionGeneration, file_id: &str, stop: &AtomicBool) -> Downloaded {
+        match self.open_file_in_memory(file_id, MAX_IMAGE_FILE, &|_, _| {}, stop) {
+            Ok(opened) if opened.session == session => Downloaded::Bytes(opened.bytes),
+            Ok(_) => Downloaded::Nothing,
+            Err(OpenFileError::Offline) => Downloaded::NoAnswer,
+            Err(_) => Downloaded::Nothing,
+        }
     }
 }
 
@@ -119,7 +137,9 @@ pub fn held_words(why: MadeUpload) -> &'static str {
     match why {
         MadeUpload::NotNow(NotNow::SettingOff) => "Photo previews are off. Turn them on to make thumbnails.",
         MadeUpload::NotNow(NotNow::Hold(PausedFor::Metered)) => concat!("Waiting: ", beebeeb_engine::device_word!(), " is on a metered network."),
-        MadeUpload::NotNow(NotNow::Hold(PausedFor::BatterySaver)) => "Waiting: battery saver is on.",
+        MadeUpload::NotNow(NotNow::Hold(PausedFor::BatterySaver)) => {
+            beebeeb_engine::power::battery_hold_words(beebeeb_engine::power::BatteryHold::Thumbnails)
+        }
         MadeUpload::Paused => "Sync is paused. Resume it to make thumbnails.",
         MadeUpload::SessionMoved => "Beebeeb is locked or signed out.",
         MadeUpload::Offline => "Beebeeb can't be reached right now.",
@@ -259,9 +279,21 @@ fn run(engine: &Arc<dyn RepairEngine>, shared: &Arc<Shared>, generate: Generate)
     let queue = Mutex::new(queue);
     let handled: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
     let held: Mutex<Option<MadeUpload>> = Mutex::new(None);
+    let unanswered = AtomicU32::new(0);
     std::thread::scope(|scope| {
         for _ in 0..AT_ONCE {
-            scope.spawn(|| work(engine, shared, generate, session, &queue, &handled, &held));
+            scope.spawn(|| {
+                work(
+                    engine,
+                    shared,
+                    generate,
+                    session,
+                    &queue,
+                    &handled,
+                    &held,
+                    &unanswered,
+                )
+            });
         }
     });
     let held = *held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -276,6 +308,7 @@ fn run(engine: &Arc<dyn RepairEngine>, shared: &Arc<Shared>, generate: Generate)
 }
 
 /// One worker: the next file not handled yet, until the list is empty, Stop, or a hold.
+#[allow(clippy::too_many_arguments)]
 fn work(
     engine: &Arc<dyn RepairEngine>,
     shared: &Shared,
@@ -284,6 +317,7 @@ fn work(
     queue: &Mutex<VecDeque<MissingThumb>>,
     handled: &Mutex<HashSet<String>>,
     held: &Mutex<Option<MadeUpload>>,
+    unanswered: &AtomicU32,
 ) {
     loop {
         if shared.stop.load(Ordering::SeqCst) || held.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
@@ -304,19 +338,45 @@ fn work(
             held.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(why);
             return;
         }
-        let made = one(&**engine, session, &file, generate, &shared.stop);
-        match made {
-            Some(MadeUpload::Sent) => shared.set(|status| status.made += 1),
-            Some(
-                why @ (MadeUpload::NotNow(_) | MadeUpload::Paused | MadeUpload::SessionMoved | MadeUpload::Offline),
-            ) => {
-                held.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(why);
+        match one(&**engine, session, &file, generate, &shared.stop) {
+            One::Downloaded(made) => {
+                unanswered.store(0, Ordering::SeqCst);
+                match made {
+                    Some(MadeUpload::Sent) => shared.set(|status| status.made += 1),
+                    Some(
+                        why @ (MadeUpload::NotNow(_)
+                        | MadeUpload::Paused
+                        | MadeUpload::SessionMoved
+                        | MadeUpload::Offline),
+                    ) => {
+                        held.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(why);
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
+            One::NoAnswer => {
+                let seen = unanswered.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                if seen >= UNANSWERED_TO_STOP {
+                    held.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get_or_insert(MadeUpload::Offline);
+                }
+            }
+            One::Missed => {}
         }
         shared.set(|status| status.done = status.done.saturating_add(1));
         engine.wake();
     }
+}
+
+/// What one file came to.
+enum One {
+    /// The download gave the file's bytes; what making and sending it came to.
+    Downloaded(Option<MadeUpload>),
+    /// The question or the download gave nothing while the engine says there is no connection or no answer.
+    NoAnswer,
+    /// Nothing was attempted or the download gave nothing for another reason.
+    Missed,
 }
 
 /// One file: asked of the server when its flag is not known, downloaded, made and sent.
@@ -326,12 +386,22 @@ fn one(
     file: &MissingThumb,
     generate: Generate,
     stop: &AtomicBool,
-) -> Option<MadeUpload> {
-    let mime = beebeeb_engine::drive_v2::model::mime_for_name(&file.name)?;
-    if !file.server_said_none && !engine.server_has_none(session, &file.file_id) {
-        return None;
+) -> One {
+    let Some(mime) = beebeeb_engine::drive_v2::model::mime_for_name(&file.name) else {
+        return One::Missed;
+    };
+    if !file.server_said_none {
+        match engine.asked(session, &file.file_id) {
+            Some(true) => {}
+            Some(false) => return One::Missed,
+            None => return One::NoAnswer,
+        }
     }
-    let bytes = engine.download(session, &file.file_id, stop)?;
+    let bytes = match engine.download(session, &file.file_id, stop) {
+        Downloaded::Bytes(bytes) => bytes,
+        Downloaded::NoAnswer => return One::NoAnswer,
+        Downloaded::Nothing => return One::Missed,
+    };
     // The flag was asked above: the engine's send takes the server's answer as said.
     struct Said<'a>(&'a dyn RepairEngine);
     impl ThumbMaker for Said<'_> {
@@ -345,7 +415,14 @@ fn one(
             self.0.send(session, id, thumbs, true)
         }
     }
-    make_from_bytes(&Said(engine), session, &file.file_id, mime, &bytes, generate)
+    One::Downloaded(make_from_bytes(
+        &Said(engine),
+        session,
+        &file.file_id,
+        mime,
+        &bytes,
+        generate,
+    ))
 }
 
 #[cfg(test)]

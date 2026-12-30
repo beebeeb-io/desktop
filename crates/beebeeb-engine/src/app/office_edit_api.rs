@@ -169,10 +169,12 @@ impl<C: CredentialStores> Engine<C> {
         self.save_bytes_copy_for(session, file_id, bytes, device, hhmm, opening)
     }
 
-    /// See the module's doc. `name`, `device` and `hhmm`: as for [`Self::save_text_at_the_top_for`].
+    /// See the module's doc. `from`: the file the words come from; `name`, `device` and `hhmm`: as for
+    /// [`Self::save_text_at_the_top_for`].
     pub fn save_office_at_the_top_for(
         &self,
         session: SessionGeneration,
+        from: &str,
         name: &str,
         bytes: &Zeroizing<Vec<u8>>,
         device: &str,
@@ -180,7 +182,7 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Result<NewCopy, EditRefused> {
         check_package(bytes).map_err(|_| EditRefused::Failed)?;
         let content_type = content_type_of(name).map(str::to_string);
-        self.save_bytes_at_the_top_for(session, name, content_type, bytes, device, hhmm)
+        self.save_bytes_at_the_top_for(session, from, name, content_type, bytes, device, hhmm, true)
     }
 
     /// See the module's doc: a new document called `name` in the folder `folder` (`None`: the top). Its id.
@@ -191,7 +193,24 @@ impl<C: CredentialStores> Engine<C> {
         name: &str,
         bytes: &Zeroizing<Vec<u8>>,
     ) -> Result<String, EditRefused> {
-        check_package(bytes).map_err(|_| EditRefused::Failed)?;
+        let result = self.create_office_for_here(session, folder, name, bytes);
+        if let Err(kind) = &result {
+            tracing::warn!(kind = ?kind, "new document: refused");
+        }
+        result
+    }
+
+    fn create_office_for_here(
+        &self,
+        session: SessionGeneration,
+        folder: Option<&str>,
+        name: &str,
+        bytes: &Zeroizing<Vec<u8>>,
+    ) -> Result<String, EditRefused> {
+        check_package(bytes).map_err(|why| match why {
+            PackageRefused::TooLarge => EditRefused::TooLarge,
+            PackageRefused::NotAZip | PackageRefused::MissingPart => EditRefused::Failed,
+        })?;
         if !valid_name(name) {
             return Err(EditRefused::Failed);
         }
@@ -221,13 +240,15 @@ impl<C: CredentialStores> Engine<C> {
             if contract.item_kind != ItemKind::Folder {
                 return Err(EditRefused::Unavailable);
             }
-            if !contract.can_write() {
+            // As upload: a provisional folder made here in a shared folder has no permission bits of its own
+            // (`namespace` is still my_files), so only a folder that is itself from a share is read-only.
+            if contract.is_shared() && !contract.can_write() {
                 return Err(EditRefused::ReadOnly);
             }
         }
         // A name that exists is never replaced: the person picks another.
         if taken.contains(&name.to_lowercase()) {
-            return Err(EditRefused::Failed);
+            return Err(EditRefused::NameTaken);
         }
         let target = FinderWriteTarget {
             file_id: None,
@@ -252,7 +273,7 @@ impl<C: CredentialStores> Engine<C> {
                     .map(|write| write.outcome)
             })
             .map_err(|_| EditRefused::NotSignedIn)?
-            .map_err(|_| EditRefused::Failed)?;
+            .map_err(|err| new_document_queue_refused(&err))?;
         match outcome {
             FinderWriteOutcome::Queued { file_id: Some(id), .. } => {
                 // w29: sent now, not at the runner's next tick (the Windows test machine run 11: a New document took 11-26 s to open).
@@ -281,6 +302,35 @@ impl<C: CredentialStores> Engine<C> {
         // mac-254: answered once durable on this PC; the upload lands in the background.
         self.save_bytes_local_first_for(session, file_id, bytes, base, opening)
     }
+}
+
+/// Why the queue refused a new document, by the error it carries (never a name or a byte).
+fn new_document_queue_refused(err: &anyhow::Error) -> EditRefused {
+    for cause in err.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::StorageFull
+        {
+            return EditRefused::NoRoom;
+        }
+        let text = cause.to_string().to_ascii_lowercase();
+        if text.contains("read-only") || text.contains("read only") {
+            return EditRefused::ReadOnly;
+        }
+        if text.contains("quota")
+            || text.contains("no room")
+            || text.contains("not enough space")
+            || text.contains("storagefull")
+        {
+            return EditRefused::NoRoom;
+        }
+        if text.contains("too large") || text.contains("too big") {
+            return EditRefused::TooLarge;
+        }
+        if text.contains("name taken") || text.contains("already exists") || text.contains("name already") {
+            return EditRefused::NameTaken;
+        }
+    }
+    EditRefused::Failed
 }
 
 /// The kind core records for a package (1 docx, 2 xlsx, 3 pptx), by the part names in its directory (the end).

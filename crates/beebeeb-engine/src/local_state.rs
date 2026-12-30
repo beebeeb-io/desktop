@@ -33,9 +33,69 @@ pub(crate) fn state_db_for_config_unbound(
         .map_err(|e| format!("open state.db: {e}"))
 }
 
-/// Whether `state.db` in `state_dir` still has the form an older version gave it. Reads only.
+/// Whether `state.db` in `state_dir` still has the form an older version gave it. Reads only, once a move aside that
+/// stopped halfway is put back: a look at the database without its `-wal` leaves an empty one in that place.
 pub fn state_db_has_an_older_form(state_dir: &std::path::Path) -> bool {
+    crate::moved_aside::put_back_sides(state_dir);
     crate::state_db::StateDb::has_an_older_form(&crate::state_paths::state_db_path_from_state_dir(state_dir))
+}
+
+/// The one word a damage note holds when the whole read of the list found it damaged.
+pub const DAMAGE_NOTE_DAMAGED: &str = "damaged";
+
+/// Whether `state.db` in `state_dir` is to be read whole before the engine opens it: the damage note is there and
+/// empty. Reads only the note.
+pub fn state_db_is_to_be_read_whole(state_dir: &std::path::Path) -> bool {
+    matches!(std::fs::read(state_dir.join(DAMAGE_NOTE_FILENAME)), Ok(bytes) if bytes.is_empty())
+}
+
+/// What a whole read of `state.db` found ([`read_state_db_whole`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateDbWholeRead {
+    /// Every page could be read: the damage note is gone.
+    Sound,
+    /// A page could not be read: the damage note holds [`DAMAGE_NOTE_DAMAGED`], and the next start puts the list
+    /// aside without reading it again.
+    Damaged,
+    /// The list could not be opened or read for another reason: the damage note stays as it is.
+    Failed,
+}
+
+/// Opens `state.db` in `state_dir` and reads every page of it. Seconds on a large account with a slow disk, so a
+/// host calls it on a worker with a window open, before the engine opens the list.
+pub fn read_state_db_whole(state_dir: &std::path::Path) -> StateDbWholeRead {
+    let path = crate::state_paths::state_db_path_from_state_dir(state_dir);
+    let note = state_dir.join(DAMAGE_NOTE_FILENAME);
+    // As at a start: a move aside that stopped halfway goes back first, so the list is read with its newest changes.
+    crate::moved_aside::put_back_sides(state_dir);
+    if matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        // The list the note was about is not there, and none is made here.
+        let _ = std::fs::remove_file(&note);
+        return StateDbWholeRead::Sound;
+    }
+    let opened = crate::state_db::StateDb::open(&path).and_then(|db| {
+        db.has_account_data()?;
+        db.owner()?;
+        db.read_every_page()
+    });
+    match opened {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&note);
+            StateDbWholeRead::Sound
+        }
+        Err(error) if is_corrupt_state_db_error(&error) => {
+            if crate::flushed::replace(&note, DAMAGE_NOTE_DAMAGED.as_bytes()).is_err() {
+                tracing::warn!("the local list has a page that cannot be read; the note could not be written");
+            } else {
+                tracing::warn!("the local list has a page that cannot be read; the next start puts it aside");
+            }
+            StateDbWholeRead::Damaged
+        }
+        Err(_) => {
+            tracing::warn!("the local list could not be read whole; the note stays");
+            StateDbWholeRead::Failed
+        }
+    }
 }
 
 /// Give `state.db` in `state_dir` today's form and close it again. Minutes on a large library with a slow disk, so a
@@ -94,40 +154,56 @@ pub fn note_damage(db: &crate::state_db::StateDb, error: &(dyn std::error::Error
 /// looked at) and reported as [`StateDbCheck::MovedAside`]. Any other failure to open (busy, read-only, a
 /// permission error) is an `Err` and the file stays where it is: it fails closed, it never starts over on a
 /// database that may be healthy. When the one moved aside goes: `app::moved_aside_settle`.
-/// After a run that met a damaged page it reads the whole database first.
+/// After a run that met a damaged page it reads the whole database first. A note that says the whole read found it
+/// damaged is the answer already: it is moved aside without another read.
 pub fn move_corrupt_state_db_aside(state_dir: &std::path::Path) -> Result<StateDbCheck, String> {
     let path = crate::state_paths::state_db_path_from_state_dir(state_dir);
     crate::moved_aside::put_back_sides(state_dir);
+    let note = state_dir.join(DAMAGE_NOTE_FILENAME);
     match std::fs::metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(StateDbCheck::Sound),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // The next list is a new one, and a note left here is not about it.
+            let _ = std::fs::remove_file(&note);
+            return Ok(StateDbCheck::Sound);
+        }
         Err(error) => return Err(format!("check state.db: {error}")),
         Ok(meta) if !meta.is_file() => return Err("state.db is not a file".to_string()),
         Ok(_) => {}
     }
-    let note = state_dir.join(DAMAGE_NOTE_FILENAME);
-    let opened = crate::state_db::StateDb::open(&path).and_then(|db| {
-        db.has_account_data()?;
-        // Every start reads this before the first tick, and refuses without it: no tick would come to note the page.
-        db.owner()?;
-        if note.is_file() { db.read_every_page() } else { Ok(()) }
-    });
-    let error = match opened {
-        Ok(()) => {
-            // One that stays only costs the next start another whole read.
-            let _ = std::fs::remove_file(&note);
-            return Ok(StateDbCheck::Sound);
+    // The word is about the list that is here now, so it is taken back before that list moves: a note that outlives the
+    // move only asks for a read of the new one. While the word cannot be taken back, the list is read whole instead.
+    let known_damaged = std::fs::read(&note).is_ok_and(|text| text == DAMAGE_NOTE_DAMAGED.as_bytes())
+        && crate::flushed::replace(&note, b"").is_ok();
+    if !known_damaged {
+        let read_whole = note.is_file();
+        let opened = crate::state_db::StateDb::open(&path).and_then(|db| {
+            db.has_account_data()?;
+            // Every start reads this before the first tick, and refuses without it: no tick would come to note the page.
+            db.owner()?;
+            if read_whole { db.read_every_page() } else { Ok(()) }
+        });
+        let error = match opened {
+            Ok(()) => {
+                // One that stays only costs the next start another whole read.
+                let _ = std::fs::remove_file(&note);
+                return Ok(StateDbCheck::Sound);
+            }
+            Err(error) => error,
+        };
+        if !is_corrupt_state_db_error(&error) {
+            return Err(format!("open state.db: {error}"));
         }
-        Err(error) => error,
-    };
-    if !is_corrupt_state_db_error(&error) {
-        return Err(format!("open state.db: {error}"));
     }
     let aside = crate::moved_aside::unused_path(state_dir, crate::moved_aside::Why::Corrupt)?;
     // RC2-4: the fresh `state.db` lists the files again with no content agreed with the server. The marker this leaves
     // asks the engine to check the files on disk against the server's content once the first pull is in
     // (`EngineBridge::check_after_rebuild`). A marker that cannot be written leaves them held, as before: never lost.
-    crate::moved_aside::move_state_db(state_dir, &aside)?;
-    let _ = std::fs::remove_file(&note);
+    if let Err(error) = crate::moved_aside::move_state_db(state_dir, &aside) {
+        if known_damaged {
+            let _ = crate::flushed::replace(&note, DAMAGE_NOTE_DAMAGED.as_bytes());
+        }
+        return Err(error);
+    }
     tracing::warn!("state.db was corrupt; moved aside, the next sign-in starts fresh");
     Ok(StateDbCheck::MovedAside(aside))
 }
@@ -155,7 +231,7 @@ impl RebuiltCheck {
 
     /// A rebuild owes the check: a fresh marker (a second rebuild starts it again, empty).
     pub fn owe(state_dir: &std::path::Path) -> std::io::Result<()> {
-        std::fs::write(Self::path(state_dir), b"")
+        crate::flushed::replace(&Self::path(state_dir), b"")
     }
 
     /// The check owed in `state_dir`, or `None` when none is.
@@ -188,10 +264,7 @@ impl RebuiltCheck {
             text.push_str(id);
             text.push('\n');
         }
-        let path = Self::path(state_dir);
-        let tmp = state_dir.join(format!("{REBUILT_CHECK_FILENAME}.tmp"));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(tmp, path)
+        crate::flushed::replace(&Self::path(state_dir), text.as_bytes())
     }
 
     /// Every file is checked: no check is owed any more.

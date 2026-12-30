@@ -516,6 +516,7 @@ fn an_item_whose_upload_had_begun_stays_held() {
             metadata_applied: false,
             is_create: true,
             self_minted: false,
+            direct: false,
             completed_version: None,
             completed_object_version_id: None,
             completed_mime_type: None,

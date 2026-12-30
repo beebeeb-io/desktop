@@ -1,14 +1,72 @@
-//! Where the person is in an open Office file, to go back to when the same file comes on screen again (a lock, a restart
+//! Where the person is in an open file, to go back to when the same file comes on screen again (a lock, a restart
 //! of the helper, Settings in front). Numbers only, in the window's memory: nothing of the file's content, nothing on the
 //! disk, nothing in a log. A sign-out and a close by the person drop it.
 
+use std::cell::Cell as Kept;
+
 use beebeeb_office_protocol::office::{EditOp, HitMode, PageRect};
 
-use super::Ui;
 use super::source::Body;
+use super::{Editor, Ui};
 use crate::frames::office::docs::{FIT_MAX, ZOOM_MIN};
 use crate::frames::office::edit::{EditUi, sheet, slide, word};
 use crate::frames::office::sheets::{Cell, SheetView};
+
+/// The height of one line of a text, in the reader and in the editor (`text.rs`, `editor_minimap.rs`).
+pub(super) const TEXT_LINE_H: f32 = 21.0;
+
+thread_local! {
+    /// The line at the top of the reader's text as it was last scrolled (`note_read_scroll`), on this thread.
+    static READ_LINE: Kept<usize> = const { Kept::new(0) };
+}
+
+/// The text reader's scroll offset was reported: the line at its top is kept.
+pub(super) fn note_read_scroll(at: rune::ScrollPos) {
+    let line = (at.offset[1] / TEXT_LINE_H).round().max(0.0) as usize;
+    READ_LINE.with(|cell| cell.set(line));
+}
+
+/// The line at the top of the reader last noted.
+fn read_first_line() -> usize {
+    READ_LINE.with(Kept::get)
+}
+
+/// A new file or a new version: its reader starts at the top.
+pub(super) fn forget_read_scroll() {
+    READ_LINE.with(|cell| cell.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn set_read_scroll_for_test(line: usize) {
+    READ_LINE.with(|cell| cell.set(line));
+}
+
+/// The line at the top of the editor as last scrolled (`editor_minimap`).
+pub(super) fn editor_first_line() -> usize {
+    (super::editor_minimap::current_scroll() / TEXT_LINE_H)
+        .round()
+        .max(0.0) as usize
+}
+
+#[cfg(test)]
+pub(super) fn set_editor_scroll_for_test(line: usize) {
+    super::editor_minimap::set_scroll_for_test(line as f32 * TEXT_LINE_H);
+}
+
+/// The line at the top of the text or note on screen, in its reader or (`editing`) in its editor; `None`: no text.
+pub(super) fn text_first_line(body: &Body, editing: bool) -> Option<usize> {
+    let text = matches!(body, Body::Text(_) | Body::Markdown(_));
+    text.then(|| if editing { editor_first_line() } else { read_first_line() })
+}
+
+/// The place in a text or note, to put back once it is on screen: numbers only, lines and columns from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TextAt {
+    pub editing: bool,
+    pub caret_line: usize,
+    pub caret_column: usize,
+    pub first_line: usize,
+}
 
 /// The person's place in one open document.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +88,16 @@ pub(crate) enum Place {
         top_left: Cell,
     },
     Deck { current: u32, zoom: u16 },
+    /// A text or note, in the reader or in the editor. `editing`: the editor was open. `caret_line` and `caret_column`
+    /// (characters from the line's start) count only then. `first_line`: the line at the top, counted in rows of
+    /// [`TEXT_LINE_H`] down the scroller: a long line that wraps, and a rendered note, take more of them than the text
+    /// has lines.
+    Text {
+        editing: bool,
+        caret_line: usize,
+        caret_column: usize,
+        first_line: usize,
+    },
 }
 
 /// What the editor's helper is still to be told of the place on screen.
@@ -43,7 +111,10 @@ pub enum Back {
 
 /// A document the person can be somewhere in is on screen.
 pub(super) fn is_live(body: &Body) -> bool {
-    matches!(body, Body::Doc(_) | Body::Sheet(_) | Body::Deck(_))
+    matches!(
+        body,
+        Body::Doc(_) | Body::Sheet(_) | Body::Deck(_) | Body::Text(_) | Body::Markdown(_)
+    )
 }
 
 /// The caret's page and a point of that page on its line: its left edge, the middle of its height.
@@ -57,6 +128,37 @@ fn inside(view: &SheetView, cell: Cell) -> Cell {
         row: cell.row.min(view.extent.0.saturating_sub(1)),
         col: cell.col.min(view.extent.1.saturating_sub(1)),
     }
+}
+
+/// Where the person is in a text or note on screen; `editor`: the text editor, when it is open. Lines and columns from
+/// 0; a word of the text is never in it.
+pub(super) fn text_place(body: &Body, editor: Option<&Editor>) -> Option<Place> {
+    if !matches!(body, Body::Text(_) | Body::Markdown(_)) {
+        return None;
+    }
+    let Some(editor) = editor else {
+        return Some(Place::Text {
+            editing: false,
+            caret_line: 0,
+            caret_column: 0,
+            first_line: read_first_line(),
+        });
+    };
+    let text = &editor.edit.text;
+    let mut at = editor.edit.focus.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let caret_column = text[..at]
+        .rsplit('\n')
+        .next()
+        .map_or(0, |line| line.chars().count());
+    Some(Place::Text {
+        editing: true,
+        caret_line: editor.caret_line(),
+        caret_column,
+        first_line: editor_first_line(),
+    })
 }
 
 impl Place {
@@ -129,7 +231,27 @@ impl Place {
                 deck.go(*current);
                 true
             }
+            // Lines and the caret of a text are put back once its reader or editor is on screen (`text_draft.rs`).
+            (Place::Text { .. }, Body::Text(_) | Body::Markdown(_)) => true,
             _ => false,
+        }
+    }
+
+    /// The place in a text or note, as the window puts it back; `None`: not a text's place.
+    pub(super) fn text_at(&self) -> Option<TextAt> {
+        match self {
+            Place::Text {
+                editing,
+                caret_line,
+                caret_column,
+                first_line,
+            } => Some(TextAt {
+                editing: *editing,
+                caret_line: *caret_line,
+                caret_column: *caret_column,
+                first_line: *first_line,
+            }),
+            _ => None,
         }
     }
 }
@@ -188,9 +310,15 @@ impl Ui {
         }
     }
 
+    /// Where the person is in the document on screen: an Office document, or a text or note.
+    pub(super) fn place_here(&self) -> Option<Place> {
+        Place::of(&self.file.body, self.office.edit.as_ref())
+            .or_else(|| text_place(&self.file.body, self.editor.as_ref()))
+    }
+
     /// Where the person is in the document on screen, or was in the one that is away.
     pub(super) fn place_now(&mut self) -> Option<Place> {
-        Place::of(&self.file.body, self.office.edit.as_ref()).or_else(|| self.place.take())
+        self.place_here().or_else(|| self.place.take())
     }
 
     /// The document is on screen again: it goes to where the person was. `again`: it was away (a lock, a restart).
@@ -214,12 +342,19 @@ impl Ui {
             }
             return;
         }
+        // A text's reader or editor is put at its lines once it is on screen (`text_draft.rs`), the editor possibly
+        // opening on its draft first.
+        if let Some(at) = place.text_at() {
+            self.text_restore = Some(at);
+            self.stand = false;
+            return;
+        }
         self.stand = true;
         if again {
             self.office.back = match place {
                 Place::Sheet { .. } => Some(Back::Cells),
                 Place::Doc { caret, .. } => caret.map(|(page, x, y)| Back::Caret(page, x, y)),
-                Place::Deck { .. } => None,
+                Place::Deck { .. } | Place::Text { .. } => None,
             };
             if self.source.can_edit(&self.file.id) {
                 self.focus = Some(self.surface_key());

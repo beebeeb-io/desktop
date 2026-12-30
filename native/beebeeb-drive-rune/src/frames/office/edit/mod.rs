@@ -213,6 +213,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     ui.office.edit = Some(edit);
     changed |= sheet::give_back(ui, tx);
+    changed |= slide::settle(ui);
     place::tell(ui);
     if save {
         ui.office_save_kept();

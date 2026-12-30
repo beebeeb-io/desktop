@@ -8,9 +8,9 @@ use std::rc::Rc;
 use beebeeb_office_protocol::office::{CellRange, EditKind, EditOp, HitMode, PageRect, RectPt};
 use rune::{Env, Runtime};
 
-use super::place::{Back, Place};
-use super::source::{Body, Details, EditAnswer, OpenError, OpenFile, ViewerSource};
-use super::{Ui, close, end_session, office_over, open_from, poll, sync, wire};
+use super::place::{self, Back, Place};
+use super::source::{Body, Details, EditAnswer, OpenError, OpenFile, TextDoc, ViewerSource, plain_lines};
+use super::{EDITOR_KEY, Ui, close, end_session, office_over, open_from, poll, sync, wire};
 use crate::frames::office::docs::live_tests::doc_of;
 use crate::frames::office::edit::EditUi;
 use crate::frames::office::sheets::{Cell, SheetView, sheets_fixture};
@@ -385,5 +385,198 @@ fn the_place_is_for_its_own_file_only() {
     rt.update(|s, _| {
         is_at_the_beginning(ui(s));
         assert!(s.viewer.place.is_none());
+    });
+}
+
+/// `lines` as a plain text file holds them, one paragraph per line.
+fn text_body(lines: &[&str]) -> Body {
+    Body::Text(TextDoc {
+        lines: plain_lines(&lines.join("\n")),
+        truncated: None,
+    })
+}
+
+/// `count` lines, "line 0" to "line {count - 1}".
+fn numbered(count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("line {i}")).collect()
+}
+
+fn as_lines(lines: &[String]) -> Vec<&str> {
+    lines.iter().map(String::as_str).collect()
+}
+
+/// The character column of the editor's caret on its line.
+fn caret_col(editor: &super::Editor) -> usize {
+    let text = &editor.edit.text;
+    let at = editor.edit.focus.min(text.len());
+    text[..at].rsplit('\n').next().map_or(0, |line| line.chars().count())
+}
+
+/// A window whose route's file comes from the script, open on the text `lines`.
+fn text_routed(lines: &[&str]) -> (Runtime<State>, Rc<RefCell<Script>>) {
+    let script = script();
+    let mut state = init();
+    let for_source = script.clone();
+    wire(&mut state, Box::new(move || Box::new(Stage(for_source.clone()))));
+    let mut rt = runtime(state);
+    rt.update(|s, _| {
+        host::dispatch(s, Event::OpenItem(FILE.to_string()));
+    });
+    read_text(&mut rt, &script, lines);
+    (rt, script)
+}
+
+fn read_text(rt: &mut Runtime<State>, script: &Rc<RefCell<Script>>, lines: &[&str]) {
+    script.borrow_mut().bodies = VecDeque::from([text_body(lines)]);
+    rt.update(|s, tx| {
+        assert!(poll(s, tx), "opened");
+        assert!(poll(s, tx), "read");
+    });
+}
+
+#[test]
+fn a_text_comes_back_in_its_editor_at_its_caret_and_its_line() {
+    let owned = numbered(20);
+    let (mut rt, _) = window(text_body(&as_lines(&owned)));
+    rt.update(|s, _| {
+        let ui = ui(s);
+        ui.edit();
+        let editor = ui.editor.as_mut().expect("the editor");
+        // Line 4 ("line 4"), character 2.
+        let byte = editor.edit.text.find("line 4").expect("line 4") + 2;
+        editor.edit.set_caret(byte);
+        place::set_editor_scroll_for_test(5);
+        let here = ui.place_here().expect("a place in the text");
+        assert_eq!(
+            here,
+            Place::Text {
+                editing: true,
+                caret_line: 4,
+                caret_column: 2,
+                first_line: 5,
+            }
+        );
+        assert!(!format!("{here:?}").contains("line 4"), "numbers only, no word of the text");
+        assert_eq!(ui.place_now(), Some(here.clone()));
+
+        // Away (the window closed, the editor with it) and back on the same text.
+        ui.editor = None;
+        ui.put_back(here, true);
+        assert!(ui.draft_poll(true), "the editor is back");
+        let editor = ui.editor.as_ref().expect("the editor");
+        assert_eq!(editor.caret_line(), 4);
+        assert_eq!(caret_col(editor), 2);
+        assert_eq!(ui.text_top, Some(5), "the line at the top");
+        assert_eq!(ui.focus, Some(EDITOR_KEY));
+        assert!(ui.text_restore.is_none());
+    });
+}
+
+#[test]
+fn a_text_reader_comes_back_at_its_line() {
+    let owned = numbered(30);
+    let (mut rt, _) = window(text_body(&as_lines(&owned)));
+    rt.update(|s, _| {
+        let ui = ui(s);
+        place::set_read_scroll_for_test(8);
+        let here = ui.place_here().expect("a place in the text");
+        assert_eq!(
+            here,
+            Place::Text {
+                editing: false,
+                caret_line: 0,
+                caret_column: 0,
+                first_line: 8,
+            }
+        );
+        ui.put_back(here, true);
+        assert!(ui.draft_poll(true));
+        assert!(ui.editor.is_none(), "the reader stays the reader");
+        assert_eq!(ui.text_top, Some(8));
+    });
+}
+
+#[test]
+fn a_text_that_is_shorter_now_comes_back_with_its_caret_in_the_last_line() {
+    let (mut rt, _) = window(text_body(&["one", "two", "three"]));
+    rt.update(|s, _| {
+        let ui = ui(s);
+        ui.put_back(
+            Place::Text {
+                editing: true,
+                caret_line: 40,
+                caret_column: 9,
+                first_line: 30,
+            },
+            true,
+        );
+        assert!(ui.draft_poll(true));
+        let editor = ui.editor.as_ref().expect("the editor");
+        // "one\ntwo\nthree\n": the last line (3) is the empty one after the final break, its column 0.
+        assert_eq!(editor.caret_line(), 3);
+        assert_eq!(caret_col(editor), 0);
+        // The rows of a wrapped line count too, so this is no line of the text: the scroller stops at its end.
+        assert_eq!(ui.text_top, Some(30));
+    });
+}
+
+#[test]
+fn a_lock_of_the_screen_keeps_the_line_of_a_reader_and_of_an_editor() {
+    let owned = numbered(30);
+    let (mut rt, _) = window(text_body(&as_lines(&owned)));
+    rt.update(|s, _| {
+        let ui = ui(s);
+        place::set_read_scroll_for_test(12);
+        place::set_editor_scroll_for_test(7);
+        ui.keep_for_later();
+        assert_eq!(ui.text_top, Some(12), "the reader's line");
+        assert!(!ui.caret_to_show);
+        ui.edit();
+        ui.keep_for_later();
+        assert_eq!(ui.text_top, Some(7), "the editor's line");
+        assert!(ui.caret_to_show);
+    });
+}
+
+#[test]
+fn a_lock_keeps_the_place_in_a_text_and_a_sign_out_drops_it() {
+    let owned = numbered(20);
+    let lines = as_lines(&owned);
+    let (mut rt, _script) = text_routed(&lines);
+    rt.update(|s, _| {
+        place::set_read_scroll_for_test(6);
+        let here = ui(s).place_here().expect("a place in the text");
+        assert_eq!(
+            here,
+            Place::Text {
+                editing: false,
+                caret_line: 0,
+                caret_column: 0,
+                first_line: 6,
+            }
+        );
+        host::dispatch(s, Event::Gate(GateState::Locked));
+        sync(s);
+        assert!(s.viewer.ui.is_none(), "no file is open under the lock");
+        assert_eq!(s.viewer.place, Some((FILE.to_string(), here)));
+        end_session(s, true);
+        assert!(s.viewer.place.is_none(), "it goes with the account");
+        host::dispatch(s, Event::Gate(GateState::Ready));
+    });
+    read_text(&mut rt, &_script, &lines);
+    rt.update(|s, _| {
+        let ui = ui(s);
+        assert!(ui.place.is_none());
+        assert_eq!(
+            ui.place_here(),
+            Some(Place::Text {
+                editing: false,
+                caret_line: 0,
+                caret_column: 0,
+                first_line: 0,
+            }),
+            "starts over at its beginning"
+        );
+        assert!(ui.editor.is_none());
     });
 }

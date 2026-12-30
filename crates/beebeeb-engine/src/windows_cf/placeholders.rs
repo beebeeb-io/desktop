@@ -296,7 +296,7 @@ pub(super) fn read_standard_info(handle: windows::Win32::Foundation::HANDLE) -> 
 /// `CfConvertToPlaceholder` on a plain file. In sync only when `in_sync`; otherwise NOT in sync: a placeholder's
 /// in-sync mark is cleared (one marked earlier would otherwise keep claiming the
 /// server holds bytes it may not), and a converted plain file is not marked.
-fn stamp_identity(
+pub(super) fn stamp_identity(
     handle: windows::Win32::Foundation::HANDLE,
     placeholder: bool,
     file_id: &str,

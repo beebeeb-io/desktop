@@ -162,7 +162,7 @@ mod missing_files;
 mod put_back;
 mod shared_folder;
 mod trash_hold;
-pub(crate) use trash_hold::TrashHold;
+pub(crate) use trash_hold::{TrashHold, is_there_unread};
 pub(crate) use trash_hold::HELD_SECS as TRASH_HELD_SECS;
 #[cfg(target_os = "windows")]
 pub(crate) use trash_hold::{HELD_BY_A_PRESS_SECS, QUIET as TRASH_WAITS};
@@ -215,6 +215,7 @@ pub(crate) fn run_scan(
     let shares_owed = !shares_are_in(bridge) && !bridge.db().places_known().unwrap_or(false);
     // Items with no entry at their place that were noted before this walk looks everywhere (R17).
     let without_entry = if only.is_none() { bridge.take_without_entry() } else { HashMap::new() };
+    memo.unjudged.clear();
     memo.classified = 0;
     memo.skipped = 0;
     let visited = std::cell::Cell::new(0usize);
@@ -448,7 +449,15 @@ pub(crate) fn run_scan(
         // the queue call returns): a later pass queues nothing while its upload is
         // queued, and sends a later change of it (task 1640).
         memo.classified += 1;
-        match (dispatch_local_create_verdict(bridge, sync_root, file_path, "scan"), row) {
+        let verdict = dispatch_local_create_verdict(bridge, sync_root, file_path, "scan");
+        // Whether it is the deleted item of this place, put back, is not known: that delete waits (`trash_hold`).
+        let unjudged = verdict == ScanDispatch::NotRead && trashing_at(bridge, sync_root, file_path);
+        if unjudged {
+            memo.unjudged.insert(suppression::key(file_path));
+        }
+        // For the rest it is a file that nothing was queued for.
+        let verdict = if verdict == ScanDispatch::NotRead { ScanDispatch::NotQueued } else { verdict };
+        match (verdict, row) {
             // Win-32: a file at the path of a row deleted here and waiting for the server's trash is settled only
             // while that row stands. Its end (the trash lands, the row is pruned) names no path in the change feed,
             // so the path is asked again every pass until then: a new file written there is sent once the row is
@@ -466,6 +475,7 @@ pub(crate) fn run_scan(
                 memo.settled.remove(&path_key(file_path));
                 // R3: an untracked placeholder is recorded (once, by the classifier); remember its listing.
                 if row.is_none()
+                    && !unjudged
                     && verdict == ScanDispatch::NotQueued
                     && crate::engine_bridge::relative_db_path(sync_root, file_path)
                         .is_some_and(|rel| bridge.db().has_unknown_orphan(&rel).unwrap_or(false))
@@ -486,13 +496,23 @@ pub(crate) fn run_scan(
             }
         }
     };
+    let mut unread_paths = Vec::<PathBuf>::new();
     let saw_everything = match only {
         None => walk_dir(sync_root, sync_root, 0, &mut on_dir, &mut on_file),
         Some(paths) => {
-            visit_paths(sync_root, paths, &mut on_dir, &mut on_file);
+            visit_paths(sync_root, paths, &mut on_dir, &mut on_file, &mut |path| {
+                unread_paths.push(path.to_path_buf());
+            });
             false
         }
     };
+    // Not even its size could be read: the same as a file that was not read, when it is at the place of a deleted one.
+    for path in unread_paths {
+        if trashing_at(bridge, sync_root, &path) {
+            memo.unjudged.insert(suppression::key(&path));
+            memo.retry.insert(path);
+        }
+    }
     memo.visited = visited.get();
     memo.folders_seen = folders_seen.get();
     memo.folders_opened = folders_opened.get();
@@ -667,6 +687,8 @@ pub enum ScanDispatch {
     Settled,
     /// Nothing queued; ask again next pass.
     NotQueued,
+    /// Nothing queued, because the file is there and could not be read now; ask again next pass.
+    NotRead,
 }
 
 /// Task 2229's stamp of the rows whose entry is at `rel` on disk; `None` without one.
@@ -731,7 +753,7 @@ pub fn dispatch_local_create_verdict(
 ) -> ScanDispatch {
     let mut verdict = bridge.classify_local_path_verdict(sync_root, path);
     // 0.9.3: a new file in a folder that only a trashed one has the name of: its folder first.
-    if matches!(verdict, LocalPathVerdict::Skip)
+    if matches!(verdict, LocalPathVerdict::Skip | LocalPathVerdict::NotRead)
         && bridge.make_folders_for_new_file(sync_root, path, &|dir| may_make_folder(bridge, sync_root, dir))
     {
         verdict = bridge.classify_local_path_verdict(sync_root, path);
@@ -740,6 +762,7 @@ pub fn dispatch_local_create_verdict(
         LocalPathVerdict::Write(target) => target,
         LocalPathVerdict::Settled => return ScanDispatch::Settled,
         LocalPathVerdict::Skip => return ScanDispatch::NotQueued,
+        LocalPathVerdict::NotRead => return ScanDispatch::NotRead,
     };
 
     // Capture size for the log before `target` is moved into the queue call.

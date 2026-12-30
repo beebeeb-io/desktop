@@ -164,6 +164,18 @@ enum Answer {
         made_for: Option<Stamp>,
         result: Result<Vec<Row>, AccountCallError>,
     },
+    /// The count of keys other accounts kept on this computer, for the session `made_for` (`None`: not known, or
+    /// the session moved on while it was read).
+    KeptKeys {
+        made_for: Option<Stamp>,
+        count: Option<usize>,
+    },
+    /// A removal of those keys for `sent_for`: `Ok` how many went, `Err` a key stayed (or nothing was removed).
+    KeptKeysRemoved {
+        sent_for: SessionGeneration,
+        made_for: Option<Stamp>,
+        result: Result<usize, ()>,
+    },
     /// A sign-out sent for the session `sent_for`. `about.ids`: the sessions it was for; after a failure, the
     /// ones that were not ended.
     SignedOut {
@@ -262,6 +274,16 @@ pub struct EngineAccountSource<C: CredentialStores> {
     account_approve: account_approve::ApproveCalls,
     /// `account_deletion.rs`: what it keeps between a press and its answer. Empty until it binds.
     account_deletion: account_deletion::DeletionCalls,
+    /// The count of keys other accounts kept on this computer, for the session it was read for.
+    kept_keys: Option<Held<usize>>,
+    /// A count of those keys is on its way.
+    kept_keys_reading: bool,
+    /// A removal of those keys is on its way.
+    kept_keys_removing: bool,
+    /// The last removal left a key behind: the row's place says so.
+    kept_keys_failed: bool,
+    /// The session the count was already asked for.
+    kept_keys_asked_for: Option<SessionGeneration>,
 }
 
 impl<C: CredentialStores + 'static> EngineAccountSource<C> {
@@ -304,6 +326,11 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             calls: twofactor::Calls::new(),
             account_approve: Default::default(),
             account_deletion: Default::default(),
+            kept_keys: None,
+            kept_keys_reading: false,
+            kept_keys_removing: false,
+            kept_keys_failed: false,
+            kept_keys_asked_for: None,
         }
     }
 
@@ -455,6 +482,76 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         self.dirty = true;
     }
 
+    /// Ask a worker for the count of keys other accounts kept on this computer, for the session on screen.
+    fn read_kept_keys(&mut self) {
+        if !self.open() || self.kept_keys_reading {
+            return;
+        }
+        let asked_as = stamp(&self.engine);
+        let started = spawn(
+            "account-kept-keys",
+            &self.engine,
+            &self.answers,
+            move |engine: &Engine<C>| {
+                let before = stamp(engine);
+                let count = engine.other_accounts_with_a_key();
+                Answer::KeptKeys {
+                    made_for: still(engine, before).filter(|_| count.is_some()),
+                    count,
+                }
+            },
+            move || Answer::KeptKeys {
+                made_for: Some(asked_as),
+                count: None,
+            },
+        );
+        if started {
+            self.kept_keys_reading = true;
+        } else {
+            log("account: could not start a thread for a read");
+        }
+        self.dirty = true;
+    }
+
+    /// Take the kept keys of the other accounts away for the session their count was read for, on a worker.
+    fn remove_kept_keys(&mut self) {
+        let counted_for = self
+            .kept_keys
+            .as_ref()
+            .filter(|held| self.is_now(held.session, &held.account))
+            .map(|held| held.session);
+        let Some(turn) = counted_for.filter(|_| !self.kept_keys_removing) else {
+            return;
+        };
+        let asked_as = stamp(&self.engine);
+        let started = spawn(
+            "account-kept-keys-remove",
+            &self.engine,
+            &self.answers,
+            self.work(move |engine| {
+                let before = stamp(engine);
+                let result = engine.forget_other_accounts_keys(turn);
+                Answer::KeptKeysRemoved {
+                    sent_for: turn,
+                    made_for: still(engine, before),
+                    result,
+                }
+            }),
+            move || Answer::KeptKeysRemoved {
+                sent_for: turn,
+                made_for: Some(asked_as),
+                result: Err(()),
+            },
+        );
+        if started {
+            self.kept_keys_removing = true;
+        } else {
+            log("account: could not start a thread for the removal");
+            self.kept_keys_failed = true;
+        }
+        self.dirty = true;
+    }
+
     /// Drop everything of the account, every mark of a change on its way, and every toast.
     fn forget(&mut self) {
         self.calls.drop_held();
@@ -466,6 +563,9 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         self.notices.clear();
         self.later.clear();
         self.drawn = Drawn::default();
+        self.kept_keys = None;
+        self.kept_keys_failed = false;
+        self.kept_keys_asked_for = None;
         self.dirty = true;
     }
 
@@ -604,6 +704,48 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                         }
                     }
                 }
+            }
+            Answer::KeptKeys { made_for, count } => {
+                self.kept_keys_reading = false;
+                if count.is_none() && self.kept_keys_failed {
+                    // A removal left a key and how many is not known now: the page goes on saying so.
+                    return;
+                }
+                // Not known, or an answer for another session: no row, and nothing of the earlier one is held.
+                let Some(count) = count.filter(|n| *n > 0) else {
+                    self.kept_keys = None;
+                    self.kept_keys_failed = false;
+                    return;
+                };
+                let Some((session, account)) = made_for.filter(|(s, a)| self.is_now(*s, a)) else {
+                    return;
+                };
+                self.kept_keys = Some(Held {
+                    session,
+                    account,
+                    value: count,
+                });
+            }
+            Answer::KeptKeysRemoved {
+                sent_for,
+                made_for,
+                result,
+            } => {
+                self.kept_keys_removing = false;
+                if sent_for != self.engine.session_turn()
+                    || !made_for.as_ref().is_some_and(|(s, a)| self.is_now(*s, a))
+                {
+                    return;
+                }
+                match result {
+                    Ok(_) => {
+                        self.kept_keys_failed = false;
+                        self.kept_keys = None;
+                    }
+                    Err(()) => self.kept_keys_failed = true,
+                }
+                // Counted again while the page shows, after a read from before the removal is in (`pump`).
+                self.kept_keys_asked_for = None;
             }
             Answer::SignedOut {
                 about,
@@ -812,6 +954,12 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         if !fresh || said_later {
             self.read(kind);
         }
+        if kind == Kind::Overview {
+            self.kept_keys_failed = false;
+            // With a read of before still out, `pump` asks once that one is in.
+            self.kept_keys_asked_for = (!self.kept_keys_reading).then(|| self.engine.session_turn());
+            self.read_kept_keys();
+        }
     }
 
     /// The two lists whichever pane shows (Settings' head draws the first), the other parts while their pane shows.
@@ -882,6 +1030,10 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         if stale(self.overview.as_ref().map(|h| (h.session, &h.account)))
             || stale(self.sessions.as_ref().map(|h| (h.session, &h.account)))
             || self
+                .kept_keys
+                .as_ref()
+                .is_some_and(|held| !self.is_now(held.session, &held.account))
+            || self
                 .changing
                 .iter()
                 .any(|(session, _)| *session != self.engine.session_turn())
@@ -914,6 +1066,16 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
             && self.reads_of(kind).asked_for != Some(turn)
         {
             self.read(kind);
+            changed = true;
+        }
+        // The count of keys other accounts kept: read once per session while the Account page shows.
+        if self.showing == Some(Kind::Overview)
+            && self.open()
+            && !self.kept_keys_reading
+            && self.kept_keys_asked_for != Some(turn)
+        {
+            self.read_kept_keys();
+            self.kept_keys_asked_for = Some(turn);
             changed = true;
         }
         // The same for the count of the Security page.
@@ -961,6 +1123,8 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
             changed,
             busy: self.overview_reads.reading.is_some()
                 || self.sessions_reads.reading.is_some()
+                || self.kept_keys_reading
+                || self.kept_keys_removing
                 || !self.changing.is_empty()
                 || log_busy
                 || status_busy
@@ -1173,6 +1337,16 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
 
     fn sign_out_result(&mut self) -> Option<SignOutAnswer> {
         self.actions.sign_out_result()
+    }
+
+    fn kept_keys(&self) -> Option<usize> {
+        self.current(&self.kept_keys).copied()
+    }
+    fn kept_keys_failed(&self) -> bool {
+        self.kept_keys_failed && self.kept_keys.is_some()
+    }
+    fn remove_kept_keys(&mut self) {
+        EngineAccountSource::remove_kept_keys(self);
     }
 
     /// Core's step-up for this session, waited for here (see `actions::Actions::step_up`).

@@ -411,6 +411,8 @@ struct EngineState {
     went: Option<(String, String)>,
     /// Every new file asked for at the account's own top level: its name and its bytes.
     at_the_top: Vec<(String, Vec<u8>)>,
+    /// The `from` file each save at the top named.
+    top_from: Vec<String>,
 }
 
 struct TestEngine {
@@ -453,6 +455,7 @@ impl TestEngine {
                 gone: false,
                 went: None,
                 at_the_top: Vec::new(),
+                top_from: Vec::new(),
             }),
         })
     }
@@ -716,6 +719,7 @@ impl ViewerEngine for TestEngine {
     fn save_at_the_top(
         &self,
         _session: SessionGeneration,
+        from: &str,
         name: &str,
         bytes: AtTheTop<'_>,
         _device: &str,
@@ -725,7 +729,9 @@ impl ViewerEngine for TestEngine {
             AtTheTop::Text(text) => text.as_bytes().to_vec(),
             AtTheTop::Office(bytes) => bytes.to_vec(),
         };
-        self.s().at_the_top.push((name.to_string(), bytes));
+        let mut s = self.s();
+        s.at_the_top.push((name.to_string(), bytes));
+        s.top_from.push(from.to_string());
         Ok(NewCopy {
             id: "top1".into(),
             name: name.into(),
@@ -1772,6 +1778,34 @@ fn an_edited_keeps_the_pictures_it_names_on_screen_until_the_new_ones_land() {
     view.poll();
     assert_eq!(view.held_pictures().0, 4);
     assert!(view.picture(page_key(2)).is_some());
+}
+
+/// A refused slide change comes with the editor's own count and the change that waits after it, whatever an answer in
+/// between made of the window's count.
+#[test]
+fn a_refused_slide_change_comes_with_the_decks_own_count() {
+    use crate::frames::office::edit::slide::{self, Sent};
+    let fake = Fake::default();
+    let mut view = editing_view(&fake, EditKind::Pptx, pages(3));
+    let new_slide = |view: &mut OfficeView, count: u32| {
+        slide::sending_for_test(Sent {
+            count,
+            current: count,
+            delta: 1,
+        });
+        assert!(view.edit(EditOp::NewSlide { layout: None }));
+        fake.id_of("edit")
+    };
+    assert!(view.edit(typed()));
+    let refused = new_slide(&mut view, 3);
+    new_slide(&mut view, 4);
+    fake.answer(HostEdit::Edited(Box::new(edited(1, Dirty::Rects(vec![page_rect(0)])))));
+    fake.answer(HostEdit::Failed {
+        id: refused,
+        too_large: false,
+    });
+    view.poll();
+    assert_eq!(slide::refused_counts(), [4], "three slides, and the one that waits");
 }
 
 #[test]

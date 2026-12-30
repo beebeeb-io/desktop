@@ -73,6 +73,12 @@ impl SessionGeneration {
     }
 }
 
+/// The number of a new sign-in ([`AccountRuntime::sign_in`]): one of this process each.
+fn next_sign_in() -> u64 {
+    static SIGN_INS: AtomicU64 = AtomicU64::new(0);
+    SIGN_INS.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 /// What moved an account's [`SessionGeneration`] last, so a transition that is refused can say why in words that fit
 ///.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +134,8 @@ pub struct AccountRuntime {
     pub engine_stop_unconfirmed: AtomicBool,
     /// See [`SessionGeneration`]. Moved on only by `lib.rs`, under the session-write lock.
     session_generation: AtomicU64,
+    /// See [`Self::sign_in`].
+    sign_in: AtomicU64,
     /// What moved it last (a [`SessionTransition`] as a `u8`).
     last_transition: AtomicU8,
     /// How many session-ending steps were ASKED (`Engine::session_ending_step`): counted before a step waits for the
@@ -179,6 +187,7 @@ impl AccountRuntime {
             auth_health: Arc::new(AuthHealth::new()),
             engine_stop_unconfirmed: AtomicBool::new(false),
             session_generation: AtomicU64::new(0),
+            sign_in: AtomicU64::new(next_sign_in()),
             last_transition: AtomicU8::new(0),
             session_steps_asked: AtomicU64::new(0),
             identify_flight: Mutex::new(IdentifyFlight::default()),
@@ -195,6 +204,13 @@ impl AccountRuntime {
     /// The account's current [`SessionGeneration`]. Capture it before starting work for the current session.
     pub fn session_generation(&self) -> SessionGeneration {
         SessionGeneration(self.session_generation.load(Ordering::SeqCst))
+    }
+
+    /// The sign-in the session of now belongs to: the same one through every lock and unlock, another one after a
+    /// sign-out, and never the one of another account of this process. What is remembered in memory for as long as a
+    /// person is signed in is kept under it; work of one session is not ([`Self::session_generation`]).
+    pub(crate) fn sign_in(&self) -> SessionGeneration {
+        SessionGeneration(self.sign_in.load(Ordering::SeqCst))
     }
 
     /// A session-ending step was asked (a sign-out, a vault lock, the close of a session the server ended, leaving a
@@ -255,6 +271,9 @@ impl AccountRuntime {
         // keeps it: the naming that marks a failed write moves the generation with a Write right after.
         if matches!(by, SessionTransition::Lock | SessionTransition::SignOut) {
             self.keychain_email_pending.store(false, Ordering::SeqCst);
+        }
+        if matches!(by, SessionTransition::SignOut) {
+            self.sign_in.store(next_sign_in(), Ordering::SeqCst);
         }
         // The viewer's saves are the session's: none of them is any later session's own.
         self.viewer_saves.clear();

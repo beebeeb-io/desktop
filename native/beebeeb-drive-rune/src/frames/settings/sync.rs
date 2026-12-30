@@ -199,6 +199,14 @@ fn card(status: &SyncStatus, finder_off: bool, progress: Option<SyncProgress>) -
                     line,
                     act: Act::Review,
                 }
+            } else if head == beebeeb_engine::power::PausedFor::BatterySaver.words() {
+                Card {
+                    icon: &ic::CLOCK,
+                    red: false,
+                    title: head.into(),
+                    line: tail,
+                    act: Act::SyncAnyway,
+                }
             } else if head == crate::ui::status_bar::SYNC_IS_OFF {
                 Card {
                     icon: &ic::WARN_CIRCLE,

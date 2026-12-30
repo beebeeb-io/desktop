@@ -47,6 +47,7 @@ pub enum AccountCallError {
 
 impl AccountCallError {
     /// The kind in a few words, for a log line or a host's own sentence.
+    // words for the log
     pub fn words(self) -> &'static str {
         match self {
             Self::NotSignedIn => "not signed in",

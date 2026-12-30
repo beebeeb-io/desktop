@@ -28,23 +28,25 @@ impl ApiClient {
 
     /// [`Self::init_upload_for`] of an item of this account.
     pub async fn init_upload(&self, body: &DesktopUploadInitRequest) -> anyhow::Result<DesktopUploadInitResponse> {
-        self.init_upload_for(body, SealedFor::ThisAccount).await
+        self.init_upload_for(body, SealedFor::ThisAccount, false).await
     }
 
     /// `POST /api/v1/uploads/init`. `whose`: with which key everything of this session is sealed; its later calls take
-    /// the same.
+    /// the same. `direct`: ask the server for a session that goes straight to storage (`object-upload-v1`).
     pub async fn init_upload_for(
         &self,
         body: &DesktopUploadInitRequest,
         whose: SealedFor,
+        direct: bool,
     ) -> anyhow::Result<DesktopUploadInitResponse> {
         // No idempotency key: sent once, after any running pause; a 429 is the error.
         let url = self.upload_init_url();
+        let capabilities = whose.init_capabilities(direct);
         let resp = self
             .send_paced(&self.client, || {
                 self.client
                     .post(&url)
-                    .header(CAPABILITIES_HEADER_NAME, whose.write_capabilities())
+                    .header(CAPABILITIES_HEADER_NAME, capabilities)
                     .json(body)
             })
             .await?;

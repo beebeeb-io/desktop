@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+/// Seconds at 2020-01-01 UTC: a clock before it still starts a new change list above every earlier list's numbers.
+const FIRST_ANCHOR_FLOOR_SECS: i64 = 1_577_836_800;
+
 /// What the schema of a database looked like right after this process brought it up to date: SQLite's own count of
 /// changes to it, and how much of it there is.
 type SchemaMark = (i64, i64, i64);
@@ -366,6 +369,8 @@ impl StateDb {
         // How far Finder read the change log (NULL: it never asked), and the newest line that was ever dropped from it.
         ensure_column(conn, "fp_sync_anchor", "read_to", "INTEGER")?;
         ensure_column(conn, "fp_sync_anchor", "dropped_to", "INTEGER NOT NULL DEFAULT 0")?;
+        // The number this list began at; a place below it is of an earlier list. 0 on a list from before this column.
+        ensure_column(conn, "fp_sync_anchor", "starts_at", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(conn, "operation_queue", "last_error_class", "TEXT")?;
         ensure_column(conn, "operation_queue", "paused_reason", "TEXT")?;
         // Task 0811: additive backup-origin tag. Existing rows migrate to NULL
@@ -555,6 +560,16 @@ impl StateDb {
                 source_path TEXT,
                 completed INTEGER NOT NULL DEFAULT 0
             );
+            -- 0.9.11: files whose own upload landed while a program had them open, so they were not marked in sync then
+            -- (`windows_cf::after_a_stop`): the version the account has, the size and modified time the file had when it
+            -- was staged (the file system's own steps), and when it was sent (seconds).
+            CREATE TABLE IF NOT EXISTS sent_while_open (
+                file_id TEXT PRIMARY KEY,
+                version INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                modified_ticks INTEGER NOT NULL,
+                sent_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS upload_resume (
                 op_id TEXT PRIMARY KEY,
                 payload_path TEXT NOT NULL,
@@ -581,6 +596,9 @@ impl StateDb {
         // Chunk format v2: the sealed name (with the upload's version commitment) that `complete` publishes,
         // stored before the first chunk is sent. NULL on every session an older build opened: those are v1.
         ensure_column(conn, "upload_resume", "completion_name_encrypted", "TEXT")?;
+        // 0.9.11: a session opened for direct uploads (straight to storage). A session never changes
+        // its way: the parts it still needs go the way it was opened.
+        ensure_column(conn, "upload_resume", "direct", "INTEGER NOT NULL DEFAULT 0")?;
         // Chunk format v2: the highest version counter this device wrote or authenticated for a file, so a
         // replacement's counter is above it (core's rule) whatever the local key record still says.
         conn.execute_batch(
@@ -845,6 +863,29 @@ impl StateDb {
              WHERE payload_path NOT IN (SELECT source_path FROM operation_queue WHERE source_path IS NOT NULL)",
             [],
         )?;
+        // A new list numbers its changes above every earlier one: a list with no anchor line, no change and no counter
+        // of its own starts at seconds × 1000 (a clock before 2020 counts as 2020). Every old place then lies below
+        // `dropped_to` and `starts_at`, so the working set and every folder say it expired instead of reading a list
+        // that never had those numbers.
+        // A list with changes, an anchor or a counter (also one emptied by a sign-out) keeps its numbers.
+        let numbers_nothing_yet: bool = conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM fp_sync_anchor) AND NOT EXISTS (SELECT 1 FROM fp_changes)
+                AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'fp_changes')",
+            [],
+            |row| row.get(0),
+        )?;
+        if numbers_nothing_yet {
+            let first_anchor = now_secs().max(FIRST_ANCHOR_FLOOR_SECS) * 1000;
+            conn.execute(
+                "INSERT INTO fp_sync_anchor (domain_id, last_anchor, dropped_to, read_to, starts_at)
+                 VALUES ('__default__', ?1, ?1, ?1, ?1)",
+                params![first_anchor],
+            )?;
+            conn.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('fp_changes', ?1)",
+                params![first_anchor],
+            )?;
+        }
         Ok(())
     }
 

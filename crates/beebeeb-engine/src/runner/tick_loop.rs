@@ -22,13 +22,19 @@ impl RunMode {
 }
 
 /// The tick's power/network hold (task dc-031). `None` while the person paused sync (that pause says it
-/// all). Also records the hold for the status pulse.
-pub(super) fn power_hold(identity: &'static crate::identity::EngineIdentity, user_paused: bool) -> Option<crate::power::PausedFor> {
+/// all). Also records the hold for the status pulse. Saving the battery never holds the account's first file list
+/// (`first_list_owed`): without it there is nothing to show, for as long as the mode is on.
+pub(super) fn power_hold(
+    identity: &'static crate::identity::EngineIdentity,
+    user_paused: bool,
+    first_list_owed: bool,
+) -> Option<crate::power::PausedFor> {
     let hold = if user_paused {
         None
     } else {
         let metered = crate::config::DesktopConfig::load_for(identity).ok().and_then(|c| c.metered);
         crate::power::hold_now(metered, &crate::power::SystemPower)
+            .filter(|hold| !(first_list_owed && *hold == crate::power::PausedFor::BatterySaver))
     };
     crate::power::set_current(hold);
     hold

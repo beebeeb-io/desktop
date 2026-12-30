@@ -257,6 +257,7 @@ fn test_every_operation_purge_drops_the_upload_resume_rows() {
         metadata_applied: true,
         is_create: true,
         self_minted: false,
+        direct: false,
         completed_version: None,
         completed_object_version_id: None,
         completed_mime_type: None,
@@ -1580,6 +1581,116 @@ fn at_most_a_hundred_thousand_unread_lines_wait() {
     assert_eq!(logged_lines(&db)[0], newest - 100_000);
     let err = finder_asks_from(&db, 1).unwrap_err();
     assert!(err.to_string().contains("(expired)"), "got {err}");
+}
+
+#[test]
+fn a_new_list_starts_at_its_first_number_and_answers_every_question() {
+    let db = StateDb::open(":memory:").unwrap();
+    let first = db.fp_last_anchor().unwrap().expect("a new list has a first number");
+    let first: i64 = String::from_utf8(first).unwrap().parse().unwrap();
+    assert!(first >= 1_577_836_800_000, "seconds × 1000, not below 2020: {first}");
+    assert_eq!(first % 1000, 0);
+    // A question without a place gets the whole (empty) list and goes on from the first number.
+    let (changes, anchor) = db.list_file_changes_paged(None, 100).unwrap().unwrap();
+    assert!(changes.is_empty());
+    assert_eq!(anchor, Some(first.to_string().into_bytes()));
+    let (changes, anchor) = db.list_working_set_changes(None, 100).unwrap().unwrap();
+    assert!(changes.is_empty());
+    assert_eq!(anchor, Some(first.to_string().into_bytes()));
+    assert!(!db.finder_has_unread_changes().unwrap(), "nothing waits on an empty new list");
+    assert_eq!(db.sweep_file_changes(i64::MAX).unwrap(), 0, "and nothing is swept");
+    // One from an earlier list is expired, for the working set and for a folder.
+    let err = db.list_working_set_changes(Some("5000".as_bytes()), 100).unwrap_err();
+    assert!(err.to_string().contains("(expired)"), "got {err}");
+    let err = db.list_file_changes_paged(Some("5000".as_bytes()), 100).unwrap_err();
+    assert!(err.to_string().contains("(expired)"), "got {err}");
+}
+
+#[test]
+fn a_place_of_five_thousand_against_a_new_list_with_six_thousand_changes_is_expired() {
+    let db = StateDb::open(":memory:").unwrap();
+    seed_child(&db, "f-1", "/a.txt", ItemKind::File);
+    for _ in 0..6000 {
+        db.record_file_change("f-1", FpChangeKind::Modified, None).unwrap();
+    }
+    let tip = db.fp_last_anchor().unwrap().unwrap();
+    let tip_number: i64 = String::from_utf8(tip.clone()).unwrap().parse().unwrap();
+    assert!(tip_number >= 1_577_836_800_000 + 6000, "the new list counted its changes above the first number");
+    // A question without a place gets the whole list and goes on from its end.
+    let (changes, anchor) = db.list_working_set_changes(None, 10_000).unwrap().unwrap();
+    assert!(changes.len() >= 6000, "got {} changes", changes.len());
+    assert_eq!(anchor, Some(tip));
+    // The place of an earlier list is expired, for the working set and for a folder.
+    let err = db.list_working_set_changes(Some("5000".as_bytes()), 100).unwrap_err();
+    assert!(err.to_string().contains("(expired)"), "got {err}");
+    let err = db.list_file_changes_paged(Some("5000".as_bytes()), 100).unwrap_err();
+    assert!(err.to_string().contains("(expired)"), "got {err}");
+}
+
+#[test]
+fn a_list_with_changes_from_before_keeps_its_numbers_over_an_opening() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = StateDb::open(&path).unwrap();
+    seed_child(&db, "f-1", "/a.txt", ItemKind::File);
+    db.record_file_change("f-1", FpChangeKind::Modified, None).unwrap();
+    let lines = logged_lines(&db);
+    let anchor = db.fp_last_anchor().unwrap().unwrap();
+    drop(db);
+    let db = StateDb::open(&path).unwrap();
+    assert_eq!(logged_lines(&db), lines, "the list keeps its numbers");
+    assert_eq!(db.fp_last_anchor().unwrap().unwrap(), anchor, "and its cursor");
+    assert_eq!(
+        db.list_file_changes_paged(None, 100)
+            .unwrap()
+            .unwrap()
+            .0
+            .iter()
+            .map(|change| change.seq)
+            .collect::<Vec<_>>(),
+        lines,
+        "a question without a place reads the old numbers"
+    );
+    // No anchor line: the list still has changes (and a counter), so no first number is planted and its numbers stay.
+    db.0.lock().unwrap().execute("DELETE FROM fp_sync_anchor", []).unwrap();
+    drop(db);
+    let db = StateDb::open(&path).unwrap();
+    assert_eq!(logged_lines(&db), lines, "still its own numbers");
+    assert_eq!(db.fp_last_anchor().unwrap(), None, "no anchor line is invented for a list with changes");
+}
+
+#[test]
+fn emptying_the_list_keeps_its_counter() {
+    fn counter(db: &StateDb) -> i64 {
+        db.0.lock()
+            .unwrap()
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'fp_changes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = StateDb::open(&path).unwrap();
+    seed_child(&db, "f-1", "/a.txt", ItemKind::File);
+    db.record_file_change("f-1", FpChangeKind::Modified, None).unwrap();
+    let before = counter(&db);
+    assert!(before > 0);
+    db.clear_account_data(false).unwrap();
+    assert_eq!(counter(&db), before, "a plain delete keeps the counter");
+    assert!(!db.has_account_data().unwrap());
+    drop(db);
+    let db = StateDb::open(&path).unwrap();
+    assert_eq!(counter(&db), before, "an opening neither resets it nor starts a new list");
+    assert_eq!(db.fp_last_anchor().unwrap(), None, "no new first number is planted");
+    assert!(db.list_file_changes_paged(None, 10).unwrap().unwrap().0.is_empty());
+    seed_child(&db, "f-1", "/a.txt", ItemKind::File);
+    db.record_file_change("f-1", FpChangeKind::Modified, None).unwrap();
+    let newest = *logged_lines(&db).last().unwrap();
+    assert!(newest > before, "the counter went on: {newest} vs {before}");
+    assert_eq!(counter(&db), newest);
 }
 
 #[test]

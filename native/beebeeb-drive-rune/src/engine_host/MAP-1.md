@@ -15,6 +15,7 @@ Modules 1–34, sorted by path.
 | `account_deletion.rs` | Deleting the account from this PC (DW-A58, DW-A80 to DW-A83). | — |
 | `account_deletion_tests.rs` | Deleting the account on the real engine, against the engine's fake account on loopback with Beebeeb's deletion routes added here, answered a | — |
 | `account_email.rs` | Changing the sign-in email on the real engine: the calls are in `account_twofactor.rs` (`StartEmail`, `ConfirmEmail`, `ResendEmail`: one wor | — |
+| `account_kept_keys_tests.rs` | The kept keys of other accounts in the account source on the real engine: the count is read for the session on screen, none of an earlier se | — |
 | `account_password.rs` | Change password (DW-A67, DW-A68) on the real engine: [`PasswordCalls`], the part of `EngineAccountSource` behind `password_strength`, the st | — |
 | `account_password_tests.rs` | Change password on the real engine's side of the source: strength is core's, a typed password is kept for ONE change under the session and a | — |
 | `account_said.rs` | What the account panes say over themselves: the toasts' words, what a toast is about, and the line they wait in (`EngineAccountSource`, the | — |
@@ -39,4 +40,3 @@ Modules 1–34, sorted by path.
 | `app_lock_tests.rs` | App lock's switch on Sign-in and security, on the real engine and the parent module's fake: what the page is told (`security_facts().app_loc | — |
 | `away.rs` | The away lock on the real engine: the shell's look ([`actions::Away`], measured by `shell/away.rs`) becomes the engine's ([`Engine::away_for | — |
 | `backup_folders.rs` | Add a folder and Stop backing up (DW-0737, DW-0738, DW-1410). | — |
-| `backup_folders_tests.rs` | Slice A7 on the adapter (`EngineBackupsSource`): an add asked of the engine for the session of its press and its answer dropped when it land | — |

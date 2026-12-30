@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use beebeeb_engine::app::{CredentialStores, Engine, LostFolderWord, SyncStartRefused, UnreadableFiles};
 use beebeeb_engine::engine_status::{EngineStatusView, State as Reported};
+use beebeeb_engine::power::{self, PausedFor};
 use beebeeb_engine::signin::gate::GateState as EngineGate;
 use beebeeb_engine::sync_view::{Explorer, Start, SyncView};
 use beebeeb_engine::transfer_progress::FirstList;
@@ -155,6 +156,10 @@ fn word_of(view: &SyncView, is_opening: bool) -> Option<&'static str> {
             Some(Reported::Idle) if view.last_check_at.is_some() && view.not_synced > 0 => words::SOME_NOT_SYNCED,
             Some(Reported::Idle) if view.last_check_at.is_some() => words::UP_TO_DATE,
             Some(Reported::Error) => words::SYNC_STOPPED,
+            // The engine's own hold while the system saves its battery, in its words: no Resume beside them.
+            Some(Reported::Paused) if power::current() == Some(PausedFor::BatterySaver) => {
+                PausedFor::BatterySaver.words()
+            }
             _ => words::CHECKING,
         },
     })

@@ -220,14 +220,14 @@ fn a_working_set_signal_that_meets_a_busy_gate_reports_the_drop_and_the_debt_car
     });
 }
 
-/// The tick loop signals through the owing wrapper only, at six named sites: revoked shared content, what the refresh
-/// of shared items logged (macOS), the queue step's one signal, a queue step that failed (the tick's remote applies),
-/// a failed or paused tick that owes a debt, and the first listing's changes (in the tick, paying the debt like the
-/// others). A
-/// seventh call fails here, so no signal bypasses the debt. The queue step's two sites are in
+/// The tick loop signals through the owing wrapper only, at seven named sites: revoked shared content, what the refresh
+/// of shared items logged (macOS), the tick's remote applies before a step that can take long, the queue step's one
+/// signal, a queue step that failed (the tick's remote applies), a failed or paused tick that owes a debt, and the first
+/// listing's changes (in the tick, paying the debt like the others). An
+/// eighth call fails here, so no signal bypasses the debt. The queue step's two sites are in
 /// `queue_step`, which has two callers: the tick, and the send phase's wake while a sign-out's phase is armed
 /// (spec 2026-10-10 §6.2), which passes no remote applies. A third caller fails here too. A failed tick reaches
-/// the first two sites (they run before the tick, in every iteration) and the fifth; a delivered signal pays the debt.
+/// the first two sites (they run before the tick, in every iteration) and the sixth; a delivered signal pays the debt.
 /// Between ticks, an armed phase's queue step signals as well: at most once a second, and only while the phase is
 /// armed, at most a minute.
 #[test]
@@ -250,12 +250,13 @@ fn every_working_set_signal_in_the_tick_loop_goes_through_the_owed_wrapper() {
     let squeezed = squeeze(production);
     assert_eq!(
         squeezed.matches("signal_working_set_owing(").count() - squeezed.matches("fnsignal_working_set_owing(").count(),
-        6,
-        "six call sites"
+        7,
+        "seven call sites"
     );
     for site in [
         "signal_working_set_owing(&mut owed_working_set_signal, &db, \"shared_roots_changed\", &outcome.removed_shared_file_ids)",
         "signal_working_set_owing(&mut owed_working_set_signal, &db, \"shared_items_changed\", &told)",
+        "signal_working_set_owing(&mut owed_working_set_signal, &db, \"remote_changes_applied\", &applied)",
         "signal_working_set_owing(owed_working_set_signal, db, reason, &ids)",
         "signal_working_set_owing(owed_working_set_signal, db, \"remote_changes_applied\", applied)",
         "signal_working_set_owing(owed_working_set_signal, db, \"owed_debt\", &[])",
@@ -282,6 +283,11 @@ fn every_working_set_signal_in_the_tick_loop_goes_through_the_owed_wrapper() {
     ] {
         assert_eq!(squeezed.matches(&squeeze(call)).count(), count, "the call {call}");
     }
+    // What the pull brought is told before the first backup and before what waits to be sent.
+    let told = squeezed.find(&squeeze("std::mem::take(&mut tick.applied_item_ids)")).expect("the tick tells it");
+    let backup = squeezed.find(&squeeze("if let Some(sources) = backups_after_pull {")).expect("the first backup");
+    let step = squeezed.find(&squeeze("&tick.applied_item_ids, &send_phase")).expect("the queue step");
+    assert!(told < backup && backup < step, "before the steps that can take hours");
     // The owed debt's helper is called twice: from the failed tick's arm of `run` and from the paused branch.
     assert_eq!(
         squeezed.matches("signal_the_owed_debt(").count(),

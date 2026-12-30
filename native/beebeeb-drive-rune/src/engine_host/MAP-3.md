@@ -6,6 +6,7 @@ Modules 68–102, sorted by path.
 
 | Module | Purpose | Public API |
 |---|---|---|
+| `files_link_tests.rs` | Copy link and the Share dialog's link on the real engine (`EngineFilesSource::copy_link` / `share_link` / `changes`), against the engine's f | — |
 | `files_open_with_tests.rs` | "Open in another app…" on the real engine (`EngineFilesSource::open_with`): the path is resolved under the account-bound handle before the c | — |
 | `files_pins.rs` | The sidebar's Pinned folders on the real engine: [`Pins`], the part of `EngineFilesSource` behind `pinned`, `pinned_ids`, `set_pinned` and ` | — |
 | `files_pins_tests.rs` | The sidebar's pins on a real handle and the fake API: a list that got no answer at the start is read once Beebeeb was reached, and one Beebe | — |
@@ -40,4 +41,3 @@ Modules 68–102, sorted by path.
 | `launcher_tests.rs` | R-OW1 for the starts outside Files (the tray's and the menu's Open in File Explorer, a page, the viewer's Open in another app): while the la | — |
 | `lock_log.rs` | The lock's lines in the app's log, for the real-app lane (`scripts/realtest`, which keeps the app's stderr and its file log): what the app l | — |
 | `macos_downloaded.rs` | dm-65: what Beebeeb holds on a Mac, from the File Provider itself. | — |
-| `media.rs` | The player's bytes from the engine. | ImageRefusal (4) |

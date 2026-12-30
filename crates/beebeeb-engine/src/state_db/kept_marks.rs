@@ -203,4 +203,122 @@ mod tests {
         db.settle_inherited_pins().unwrap();
         assert!(kept(&db).is_empty());
     }
+
+    fn on_a_mac<T>(f: impl FnOnce() -> T) -> T {
+        crate::file_provider_port::with_finder_copies(Default::default(), f)
+    }
+
+    /// The ids in the change log after `since`, in order. Each is a change of what is kept.
+    fn logged(db: &StateDb, since: i64) -> Vec<String> {
+        let page = db
+            .list_file_changes_paged(Some(since.to_string().as_bytes()), 100_000)
+            .unwrap()
+            .unwrap();
+        let ids = page.0.into_iter().filter(|change| change.kind == FpChangeKind::Kept);
+        ids.map(|change| change.file_id).collect()
+    }
+
+    /// One folder of 50 among 20,000 rows is switched: only its 51 rows change, and Finder hears of the same 51.
+    #[test]
+    fn a_switch_of_one_folder_of_fifty_among_twenty_thousand_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        db.set_owner(&account("user-a")).unwrap();
+        for sql in [
+            "INSERT INTO files (file_id, path, item_kind) VALUES ('d', 'D', 'folder'), ('m', 'M', 'folder')",
+            "WITH a(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM a WHERE i < 50)
+             INSERT INTO files (file_id, path, parent_id)
+               SELECT printf('d%02d', i), 'D/' || printf('d%02d', i) || '.txt', 'd' FROM a",
+            "WITH a(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM a WHERE i < 200),
+                  b(j) AS (SELECT 0 UNION ALL SELECT j + 1 FROM b WHERE j < 99)
+             INSERT INTO files (file_id, path, parent_id)
+               SELECT printf('m%05d', n), 'M/' || printf('m%05d', n) || '.txt', 'm'
+                 FROM (SELECT (a.i - 1) * 100 + b.j + 1 AS n FROM a, b WHERE (a.i - 1) * 100 + b.j + 1 <= 19948)",
+        ] {
+            db.test_execute(sql).unwrap();
+        }
+        let total: i64 = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 20_000);
+        let since = db.fp_change_tip().unwrap();
+        on_a_mac(|| {
+            let mut ids = db.set_recursive_pin("d", true, 1).unwrap();
+            ids.sort();
+            assert_eq!(ids.len(), 51);
+            assert_eq!(ids[0], "d");
+            assert_eq!(ids[1], "d01");
+            assert_eq!(ids[50], "d50");
+            assert_eq!(logged(&db, since), ids);
+            assert_eq!(kept(&db).len(), 51);
+            let others: i64 = db
+                .0
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM files WHERE parent_id = 'm' AND inherited_pin_state = 'pinned'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(others, 0);
+            let since = db.fp_change_tip().unwrap();
+            let mut off = db.set_recursive_pin("d", false, 2).unwrap();
+            off.sort();
+            assert_eq!(off, ids);
+            assert_eq!(logged(&db, since), off);
+            assert!(kept(&db).is_empty());
+        });
+    }
+
+    /// The placeholder passes look at the rows of `files_touched` alone: a switch leaves a line for each row it changed.
+    #[test]
+    fn a_switch_leaves_a_line_for_each_row_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        list(&db);
+        for on_a_mac_too in [false, true] {
+            db.set_recursive_pin("d", false, 1).unwrap();
+            db.forget_touched(db.files_touched_upto().unwrap()).unwrap();
+            let switch = || db.set_recursive_pin("d", true, 2).unwrap();
+            if on_a_mac_too { on_a_mac(switch) } else { switch() };
+            let mut touched = db.files_touched().unwrap().unwrap().ids;
+            touched.sort();
+            assert_eq!(touched, ["d", "in", "off"]);
+        }
+    }
+
+    /// Every tree ends with each row as its folder is: below a row that is kept though its folder is not known, in folders
+    /// that are in each other, and below a folder that was not written itself.
+    #[test]
+    fn every_row_follows_its_folder_whatever_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        list(&db);
+        db.set_recursive_pin("d", true, 1).unwrap();
+        db.test_execute(
+            "INSERT INTO files (file_id, path, parent_id, item_kind, pin_state, inherited_pin_state) VALUES
+                 ('x', 'X/x', 'no-such-folder', 'folder', 'inherit', 'pinned'),
+                 ('x1', 'X/x/x1', 'x', 'file', 'inherit', 'unpinned'),
+                 ('r1', 'R/r1', 'r2', 'folder', 'pinned', 'pinned'),
+                 ('r2', 'R/r2', 'r1', 'folder', 'inherit', 'unpinned'),
+                 ('t', 't', NULL, 'folder', 'inherit', 'unpinned'),
+                 ('t1', 't/t1', 't', 'folder', 'inherit', 'unpinned'),
+                 ('t2', 't/t1/t2', 't1', 'file', 'inherit', 'unpinned')",
+        )
+        .unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["d", "in", "off", "r1", "r2", "x", "x1"]);
+        assert!(db.settle_inherited_pins().unwrap().is_empty());
+        // Moved into the kept folder, and the file two folders down has another size.
+        db.test_execute("UPDATE files SET parent_id = 'd' WHERE file_id = 't'").unwrap();
+        db.test_execute("UPDATE files SET size_bytes = 9 WHERE file_id = 't2'").unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["t", "t1", "t2"]);
+        db.test_execute("UPDATE files SET parent_id = NULL WHERE file_id = 't'").unwrap();
+        db.test_execute("UPDATE files SET size_bytes = 8 WHERE file_id = 't2'").unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["t", "t1", "t2"]);
+        assert!(db.settle_inherited_pins().unwrap().is_empty());
+    }
 }

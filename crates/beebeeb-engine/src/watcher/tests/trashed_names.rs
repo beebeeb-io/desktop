@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::state_db::{FileEntry, ItemKind, Namespace, PendingOperation};
-use crate::unknown_check::identity_for_tests::names;
+use crate::unknown_check::identity_for_tests::{names, ordinary, unreadable};
 use std::path::{Path, PathBuf};
 
 const OLD: &str = "00000000-0000-4000-8000-0000000d0001";
@@ -496,6 +496,92 @@ async fn a_file_put_back_right_before_its_delete_goes_is_the_item_again() {
     assert_ne!(f.status(OLD), FileStatus::Trashing);
     assert!(f.ops().iter().all(|op| op.kind != OperationKind::TrashFile), "{:?}", f.ops());
     assert!(f.at("a.txt").is_empty(), "no new file: {:?}", f.ops());
+}
+
+/// A deleted file is back at `a.txt`, and its delete was tried without a connection.
+fn put_back(f: &Fixture, bytes: &[u8]) -> PathBuf {
+    f.file(OLD, "a.txt", None, FileStatus::Trashing, 5);
+    f.agreed(OLD, &sha(b"hello"));
+    f.trash_queued(OLD);
+    f.db.record_operation_attempt("trash-op", 1, 0, Some("offline")).unwrap();
+    f.bridge.trash_hold.scans_run(true);
+    f.write("a.txt", bytes)
+}
+
+/// One whole scan that ends well, as the scan loop does it.
+fn look(f: &Fixture, memo: &mut ScanMemo) {
+    let began = Instant::now();
+    run_one_scan_with(&f.bridge, &f.root, memo);
+    f.bridge.trash_hold.look_ended(began, memo.unjudged.clone());
+}
+
+#[tokio::test]
+async fn a_delete_waits_while_the_file_at_its_place_cannot_be_read() {
+    let f = Fixture::new();
+    let path = put_back(&f, b"hello");
+    unreadable(&path);
+    let mut memo = ScanMemo::default();
+    for _ in 0..2 {
+        f.bridge.process_due_operations(&f.root, 200).await.unwrap();
+        look(&f, &mut memo);
+        assert_eq!(memo.unjudged.len(), 1);
+    }
+    f.bridge.process_due_operations(&f.root, 200).await.unwrap();
+    assert_eq!(f.db.get_operation("trash-op").unwrap().unwrap().attempts, 1, "no try was made");
+    assert_eq!(f.status(OLD), FileStatus::Trashing);
+    // The program lets go.
+    ordinary(&path);
+    look(&f, &mut memo);
+    assert!(memo.unjudged.is_empty());
+    assert_ne!(f.status(OLD), FileStatus::Trashing, "the same item");
+    assert!(f.ops().iter().all(|op| op.kind != OperationKind::TrashFile), "{:?}", f.ops());
+    assert!(f.at("a.txt").is_empty(), "no new file: {:?}", f.ops());
+}
+
+/// A program that shares nothing: the entry can be told apart, its bytes cannot be read.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_file_whose_bytes_cannot_be_read_is_not_judged() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let f = Fixture::new();
+    let path = ordinary(&put_back(&f, b"hello"));
+    let mut memo = ScanMemo::default();
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    look(&f, &mut memo);
+    assert_eq!(memo.unjudged.len(), 1);
+    assert_eq!(f.status(OLD), FileStatus::Trashing);
+    drop(held);
+    look(&f, &mut memo);
+    assert!(memo.unjudged.is_empty());
+    assert_ne!(f.status(OLD), FileStatus::Trashing);
+}
+
+#[test]
+fn a_delete_waits_a_day_at_most_for_a_file_that_cannot_be_read() {
+    let f = Fixture::new();
+    let path = put_back(&f, b"hello");
+    unreadable(&path);
+    let hold = &f.bridge.trash_hold;
+    let seen = Instant::now();
+    assert!(hold.waits_for_a_look_at("trash-op", &path, seen));
+    look(&f, &mut ScanMemo::default());
+    let day = trash_hold::HELD_WITHIN;
+    assert!(hold.waits_for_a_look_at("trash-op", &path, seen + day - Duration::from_secs(1)));
+    assert!(!hold.waits_for_a_look_at("trash-op", &path, seen + day));
+    assert!(!hold.waits_for_a_look_at("trash-op", &path, seen + day), "a failed try waits no second day");
+}
+
+#[test]
+fn a_delete_whose_place_was_judged_goes_whatever_else_cannot_be_read() {
+    let f = Fixture::new();
+    let path = put_back(&f, b"other bytes");
+    unreadable(&f.write("b.txt", b"of no deleted item"));
+    let hold = &f.bridge.trash_hold;
+    assert!(hold.waits_for_a_look("trash-op", &path));
+    let mut memo = ScanMemo::default();
+    look(&f, &mut memo);
+    assert!(memo.unjudged.is_empty());
+    assert!(!hold.waits_for_a_look("trash-op", &path));
 }
 
 #[test]

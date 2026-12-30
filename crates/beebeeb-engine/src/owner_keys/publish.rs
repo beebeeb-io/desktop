@@ -62,6 +62,20 @@ impl MemberKeyPasses {
     }
 }
 
+/// One comparison of the shared folder `root`. Dropped before its end (the step it ran beside ended), the folder is due
+/// again at once.
+struct Halfway<'a> {
+    bridge: &'a EngineBridge,
+    root: &'a str,
+    now: i64,
+}
+
+impl Drop for Halfway<'_> {
+    fn drop(&mut self) {
+        self.bridge.member_keys().compare_again(self.root, self.now);
+    }
+}
+
 /// Whether what was done `at` is less than [`ASK_AGAIN_SECS`] ago.
 fn lately(at: Option<&i64>, now: i64) -> bool {
     at.is_some_and(|at| now >= *at && now.saturating_sub(*at) < ASK_AGAIN_SECS)
@@ -328,7 +342,9 @@ impl EngineBridge {
             looked += 1;
             // What the pull brings from here on asks for the next one.
             self.member_keys().again.remove(id);
+            let halfway = Halfway { bridge: self, root: id, now };
             let compared = self.owe_what_was_there(&scope, id, now).await;
+            std::mem::forget(halfway);
             scope.check()?;
             match compared {
                 Err(error) if !custody_absent(&error) => {
@@ -417,6 +433,16 @@ impl EngineBridge {
             passes.compare_again(root, now + AGAIN_AFTER_SECS);
         }
     }
+
+    /// Beside a step: the keys the shared folders wait for are maintained and the folders are looked at under the tick's
+    /// own rules. May be given up at any point. `true`: something was noted for the person to be asked about, and the
+    /// windows read their lists again then, not after the step.
+    pub(crate) async fn maintain_members_after_a_pull_beside(&self, now: i64) -> bool {
+        if self.maintain_owned_keys(now).await.is_err() {
+            tracing::debug!("member keys after a pull beside a step did not complete");
+        }
+        self.take_noted_for_members()
+    }
 }
 
 /// The key of an own item, only when it opens the item's encrypted name. An item made on this device has the key of
@@ -445,4 +471,39 @@ pub(crate) fn provable_key(
         ) && authenticate(&resolved.key, &record.name_encrypted).is_ok();
         proven.then_some(resolved.key)
     }))
+}
+
+#[cfg(test)]
+mod beside_tests {
+    /// A pull beside a step that hangs: a noted item is taken for the windows while the step still runs, and the
+    /// step's end does not ask for it a second time.
+    #[tokio::test]
+    async fn a_noted_item_is_asked_about_while_a_step_hangs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(crate::state_db::StateDb::open(dir.path().join("state.db")).unwrap());
+        let api =
+            std::sync::Arc::new(crate::api_client::ApiClient::new("https://api.beebeeb.io".into(), "token".into(), [17u8; 32]));
+        let bridge = crate::engine_bridge::EngineBridge::new(&crate::identity::TEST, db, api);
+        bridge.member_keys().noted = true;
+        let mut step = std::future::pending::<()>();
+        let noted = tokio::select! {
+            _ = &mut step => unreachable!("the step hangs"),
+            noted = bridge.maintain_members_after_a_pull_beside(0) => noted,
+        };
+        assert!(noted, "noted is taken while the step still hangs");
+        assert!(!bridge.take_noted_for_members(), "asked about once, not again at the step's end");
+    }
+
+    /// A comparison that is given up halfway is due again at once.
+    #[test]
+    fn a_comparison_given_up_halfway_is_due_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(crate::state_db::StateDb::open(dir.path().join("state.db")).unwrap());
+        let api =
+            std::sync::Arc::new(crate::api_client::ApiClient::new("https://api.beebeeb.io".into(), "token".into(), [17u8; 32]));
+        let bridge = crate::engine_bridge::EngineBridge::new(&crate::identity::TEST, db, api);
+        assert!(!bridge.member_keys().is_due_again("folder", 5));
+        drop(super::Halfway { bridge: &bridge, root: "folder", now: 5 });
+        assert!(bridge.member_keys().is_due_again("folder", 5));
+    }
 }

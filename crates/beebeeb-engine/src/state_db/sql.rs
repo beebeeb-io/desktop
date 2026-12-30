@@ -5,7 +5,7 @@ use super::*;
 /// R10 (spec 2026-10-06 §5.6): every table holding one account's data. `has_account_data` counts
 /// them and `clear_account_data` empties them. `every_table_is_classified_for_the_account_binding`
 /// fails when a new table is not listed here or in `DEVICE_TABLES`.
-pub(super) const ACCOUNT_TABLES: [&str; 39] = [
+pub(super) const ACCOUNT_TABLES: [&str; 40] = [
     // The search index's names, one row per file of `files`: the account's. First, so that a wipe empties it at once
     // and the delete of every `files` row has no name left to look for.
     "search_names",
@@ -20,6 +20,8 @@ pub(super) const ACCOUNT_TABLES: [&str; 39] = [
     "upload_finalizations",
     "staged_payloads",
     "upload_resume",
+    // 0.9.11: files sent while a program had them open (file ids, versions, sizes, times): the account's.
+    "sent_while_open",
     // A File Provider create's provisional id and the server id it landed as (spec §5.4 row 15): the account's.
     "id_aliases",
     // Task 1640: copies kept from files deleted elsewhere (file ids and names): the account's.
@@ -1001,7 +1003,20 @@ pub(super) fn account_rows(conn: &Connection) -> Result<i64> {
         |row| row.get(0),
     )?;
     for table in ACCOUNT_TABLES {
-        rows += conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0))?;
+        if table == "fp_sync_anchor" {
+            // A new database's first anchor line (nothing ever changed, the counter at that same first number) is the
+            // empty list itself, not one account's data: it must not make a fresh database look occupied.
+            rows += conn.query_row(
+                "SELECT COUNT(*) FROM fp_sync_anchor
+                 WHERE NOT (domain_id = '__default__' AND last_anchor = dropped_to AND last_anchor = read_to
+                            AND last_anchor = COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'fp_changes'), -1)
+                            AND NOT EXISTS (SELECT 1 FROM fp_changes))",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+        } else {
+            rows += conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0))?;
+        }
     }
     Ok(rows)
 }

@@ -14,7 +14,7 @@ pub(super) fn test_bridge_with_api(db_path: &Path, base_url: String, master_key:
         std::time::Duration::from_millis(10),
         std::time::Duration::from_millis(100),
     ));
-    EngineBridge::new(&crate::identity::REAL, db, api)
+    EngineBridge::new(&crate::identity::REAL, db, api).with_session(crate::account::SessionGeneration::for_test(1))
 }
 
 #[derive(Debug, Clone)]

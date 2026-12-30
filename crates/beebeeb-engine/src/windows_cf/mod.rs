@@ -1405,11 +1405,15 @@ fn refresh_placeholders(
     sync_root: &std::path::Path,
     memo: &mut populate::PlacedMemo,
     around: Option<&populate::RowsAround>,
+    initial_rows: Option<&[(crate::state_db::FileEntry, bool)]>,
 ) -> populate::PopulateStats {
     // Task 2240 slice 2: what the refresh costs, measured every tick before anyone optimises it.
     // Counts and milliseconds only, never a path.
     let s = match around {
-        None => populate_placeholders(db, sync_root, memo),
+        None => match initial_rows {
+            Some(rows) => populate::populate_placeholders_from(db, sync_root, memo, Some(rows)),
+            None => populate_placeholders(db, sync_root, memo),
+        },
         Some(around) => populate::populate_around(db, sync_root, memo, around),
     };
     tracing::debug!(
@@ -1475,12 +1479,15 @@ fn placed_memo() -> std::sync::MutexGuard<'static, populate::PlacedMemo> {
 /// ## Zero-knowledge
 ///
 /// Never logs a path or filename — only counts and milliseconds.
+///
+/// Over `rows` the pass already read (`None`: read them all here).
 #[cfg(target_os = "windows")]
-fn reconcile_placeholder_state(
+pub(super) fn reconcile_placeholder_state(
     db: &crate::state_db::StateDb,
     sync_root: &std::path::Path,
+    rows: Option<Vec<(crate::state_db::FileEntry, bool)>>,
 ) -> crate::os_state_reconcile::ReconcilePlan {
-    reconcile_placeholder_state_with(db, sync_root, &RECONCILE_CURSOR, None)
+    reconcile_placeholder_state_with(db, sync_root, &RECONCILE_CURSOR, rows)
 }
 
 /// Where the sentinel window of the next pass over every row starts.

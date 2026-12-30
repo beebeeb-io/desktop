@@ -52,6 +52,14 @@ const SHARED_WRITE_CAPABILITIES: &str = "file-write-v2, version-metadata-v1, sha
 
 const SHARED_WRITE_CAPABILITY: &str = "shared-write-v1";
 
+/// [`WRITE_CAPABILITIES`] plus the direct-upload token (`CAP_OBJECT_UPLOAD_V1`) for an init that
+/// asks for direct uploads.
+const WRITE_CAPABILITIES_DIRECT: &str = "file-write-v2, version-metadata-v1, object-upload-v1";
+
+/// [`SHARED_WRITE_CAPABILITIES`] plus the direct-upload token.
+const SHARED_WRITE_CAPABILITIES_DIRECT: &str =
+    "file-write-v2, version-metadata-v1, shared-write-v1, object-upload-v1";
+
 /// Who can open what a write call sends. A write into an item of somebody else declares `shared-write-v1`: the promise
 /// that every name and all content it carries is sealed with the key the item's owner has. So this is not a guess about
 /// the item: a call takes [`SealedFor::ItsOwner`] only together with the key from the share (`engine_bridge`'s
@@ -70,6 +78,17 @@ impl SealedFor {
         match self {
             SealedFor::ThisAccount => WRITE_CAPABILITIES,
             SealedFor::ItsOwner => SHARED_WRITE_CAPABILITIES,
+        }
+    }
+
+    /// What an upload session's `init` declares: [`Self::write_capabilities`], plus the direct-upload
+    /// token when the caller asks for direct uploads (`direct`).
+    pub(super) fn init_capabilities(self, direct: bool) -> &'static str {
+        match (self, direct) {
+            (SealedFor::ThisAccount, false) => WRITE_CAPABILITIES,
+            (SealedFor::ThisAccount, true) => WRITE_CAPABILITIES_DIRECT,
+            (SealedFor::ItsOwner, false) => SHARED_WRITE_CAPABILITIES,
+            (SealedFor::ItsOwner, true) => SHARED_WRITE_CAPABILITIES_DIRECT,
         }
     }
 

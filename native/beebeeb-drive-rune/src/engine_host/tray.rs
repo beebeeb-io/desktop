@@ -285,6 +285,7 @@ pub(super) fn report_of(view: &EngineStatusView) -> Report {
         ("error", Some(REASON_ENGINE_ERROR)) => Report::Failed,
         ("error", _) => Report::ServerError,
         ("paused", Some(code)) if code == beebeeb_engine::power::PausedFor::Metered.code() => Report::Metered,
+        ("paused", Some(code)) if code == beebeeb_engine::power::PausedFor::BatterySaver.code() => Report::Saver,
         ("paused" | "stopped", _) => Report::Quiet,
         _ => Report::Unknown,
     }
@@ -300,6 +301,7 @@ pub(super) fn engine_state(view: &EngineStatusView) -> EngineState {
         Report::Failed => EngineState::Error,
         Report::Idle => EngineState::Idle,
         Report::Unknown | Report::Starting | Report::Quiet | Report::Metered => EngineState::Checking,
+        Report::Saver => EngineState::Waiting,
     }
 }
 

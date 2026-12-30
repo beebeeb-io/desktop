@@ -18,6 +18,8 @@ Modules 34–68, sorted by path.
 | `kept_api.rs` | What this PC keeps (Available offline), for a host without a UI toolkit (the native This PC section and Keep on this PC). | — |
 | `kept_api_tests.rs` | `Engine::set_kept` with the engine's own parts: a real handle (`Engine::open`, in-memory credentials, the process's test state folder, which | — |
 | `kept_key_proof.rs` | The key this computer kept is the stored key, not yet the account's: before a sign-in puts it in memory the server says whether it is still | — |
+| `kept_keys_api.rs` | The accounts whose key is still on this computer beside the one that is signed in: how many there are, and taking those keys away when a per | — |
+| `kept_keys_api_tests.rs` | The keys of the other accounts on this computer (`kept_keys_api.rs`), on a real handle with credentials in memory. | — |
 | `lock_api.rs` | The two-level lock of this app, bound to core's rules (decision 2495; core's contract `docs/superpowers/specs/2026-11-13-two-level-lock-desi | Call (29), CallRefused, LockState, LockedAction |
 | `lock_api_tests.rs` | The choke point of a person's call (`Engine::person_session`) and the census that keeps it the only one. | — |
 | `lock_password_api.rs` | The screen lock's password path: the wrong-try accounting, the server's grant-nothing password proof for the current session, and the local | AppLockDevice, AppLockProof (2), AppLockRefused (8), AppLockSource (3), Away (3), AwayAnswer (2), LockAfter (4) |
@@ -39,5 +41,3 @@ Modules 34–68, sorted by path.
 | `own_data_start_stop_tests.rs` | Row fx-stop-timeout (plan40, after CP3), at the engine: a stop (a Lock, a sign-out) whose ownership proof is held in a write that does not y | — |
 | `own_data_start_switch_tests.rs` | w26-account-switch (v5 bug 6), at the engine: account A signed out of this PC (its local data stays, bound to it, as a sign-out keeps it) an | — |
 | `own_data_start_tests.rs` | Tests of task 2267 in the engine, at the engine: the upgrade's candidate fixed at the first startup and adopted inside the start, the owners | — |
-| `owned_state.rs` | The local state as a shell reaches it (task 2488): through a handle that is bound to the signed-in account. | — |
-| `owned_state_tests.rs` | The account-bound handle on the local state (task 2488), at the engine: who is handed the state, who is not and why, and that a handle does | — |

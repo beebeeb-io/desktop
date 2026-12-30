@@ -101,6 +101,7 @@ impl EngineBridge {
     pub fn refresh_stale_copies(&self, sync_root: &Path) -> Result<StaleCopyPass, EngineError> {
         let mut pass = StaleCopyPass::default();
         if kept_bytes_come_by_the_systems_fetch() {
+            self.db.forget_dead_fetch_records()?;
             self.signal_stale_copies(&mut pass)?;
             return Ok(pass);
         }

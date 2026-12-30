@@ -2,6 +2,7 @@
 //! the status line. A recording source stands in for the helper; its answers are fed to `EditUi` by hand.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use beebeeb_office_protocol::office::{
@@ -11,7 +12,7 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use super::*;
 use crate::frames::office::slides::{DeckView, menu_entries as entries, slides_fixture};
-use crate::frames::viewers::source::{Body, EditAnswer, OpenError, OpenFile, ViewerSource};
+use crate::frames::viewers::source::{Body, EditAnswer, NOT_DONE, OpenError, OpenFile, ViewerSource};
 use crate::ui::menu::Entry;
 use crate::{init, view};
 
@@ -19,6 +20,14 @@ use crate::{init, view};
 struct Log {
     edits: Vec<EditOp>,
     hits: Vec<(u32, f32, f32, HitMode)>,
+    /// The next slide change is refused by the helper.
+    refuse_next: bool,
+    /// Keep the refusal of a slide change until the test lets it arrive ([`Log::pending_refusals`]).
+    hold_refusal: bool,
+    /// Refusals held, waiting to be answered.
+    pending_refusals: Vec<super::Sent>,
+    /// The answers the helper gives at the next poll, oldest first.
+    answers: VecDeque<EditAnswer>,
 }
 
 struct EditSource {
@@ -44,7 +53,29 @@ impl ViewerSource for EditSource {
         true
     }
     fn edit(&mut self, _file_id: &str, op: EditOp) -> bool {
-        self.log.borrow_mut().edits.push(op);
+        let refuse = {
+            let mut log = self.log.borrow_mut();
+            let refuse = log.refuse_next && is_slide_change(&op);
+            if refuse {
+                log.refuse_next = false;
+            }
+            log.edits.push(op);
+            refuse
+        };
+        if refuse {
+            let sent = sending();
+            let mut log = self.log.borrow_mut();
+            match (log.hold_refusal, sent) {
+                (true, Some(sent)) => log.pending_refusals.push(sent),
+                (true, None) => {}
+                (false, sent) => {
+                    if let Some(sent) = sent {
+                        refused(sent, sent.count);
+                    }
+                    log.answers.push_back(EditAnswer::NotDone);
+                }
+            }
+        }
         true
     }
     fn hit(&mut self, _file_id: &str, page: u32, x_pt: f32, y_pt: f32, mode: HitMode) -> bool {
@@ -52,7 +83,14 @@ impl ViewerSource for EditSource {
         true
     }
     fn poll_edit(&mut self, _file_id: &str) -> Option<EditAnswer> {
-        None
+        let answer = self.log.borrow_mut().answers.pop_front()?;
+        // As the engine's view does before the answer reaches the window: the helper's count is noted.
+        if let EditAnswer::Edited(e) = &answer
+            && let Some(count) = e.slides
+        {
+            helper_count(count);
+        }
+        Some(answer)
     }
 }
 
@@ -856,4 +894,110 @@ fn office_slides_window_keys_a_viewed_deck_takes_none() {
     key(&mut rt, Key::Command('d'), ctrl());
     key(&mut rt, Key::Command('z'), ctrl());
     assert!(log.borrow().edits.is_empty() && deck(&mut rt) == (1, 3));
+}
+
+#[test]
+fn office_slides_edit_a_refused_new_slide_leaves_the_strip_as_it_was() {
+    let (mut rt, log) = editing_polled();
+    click_thumbnail(&mut rt, &log, 2);
+    log.borrow_mut().refuse_next = true;
+    key(&mut rt, Key::Command('m'), ctrl());
+    assert_eq!(log.borrow().edits, vec![EditOp::NewSlide { layout: None }]);
+    assert_eq!(deck(&mut rt), (2, 3), "the slide and the count as they were");
+    assert!(find(&rt, "fs-2").is_some() && find(&rt, "fs-3").is_none());
+    assert_eq!(find(&rt, "st-0").and_then(|e| e.text).as_deref(), Some("Slide 2 of 3"));
+    assert_eq!(
+        viewers::ui(&mut rt.state).and_then(|ui| ui.toast.clone()).as_deref(),
+        Some(NOT_DONE)
+    );
+}
+
+#[test]
+fn office_slides_edit_a_refused_duplicate_leaves_the_strip_as_it_was() {
+    let (mut rt, log) = editing_polled();
+    click_thumbnail(&mut rt, &log, 2);
+    log.borrow_mut().refuse_next = true;
+    key(&mut rt, Key::Command('d'), ctrl());
+    assert_eq!(log.borrow().edits, vec![EditOp::DuplicateSlide(1)]);
+    assert_eq!(deck(&mut rt), (2, 3));
+    assert!(find(&rt, "fs-2").is_some() && find(&rt, "fs-3").is_none());
+    assert_eq!(find(&rt, "st-0").and_then(|e| e.text).as_deref(), Some("Slide 2 of 3"));
+    assert_eq!(
+        viewers::ui(&mut rt.state).and_then(|ui| ui.toast.clone()).as_deref(),
+        Some(NOT_DONE)
+    );
+}
+
+#[test]
+fn office_slides_edit_a_refused_delete_leaves_the_strip_as_it_was() {
+    let (mut rt, log) = editing_polled();
+    click_thumbnail(&mut rt, &log, 2);
+    log.borrow_mut().refuse_next = true;
+    plain(&mut rt, Key::Delete);
+    assert_eq!(log.borrow().edits, vec![EditOp::DeleteSlide(1)]);
+    assert_eq!(deck(&mut rt), (2, 3));
+    assert!(find(&rt, "fs-2").is_some() && find(&rt, "fs-3").is_none());
+    assert_eq!(find(&rt, "st-0").and_then(|e| e.text).as_deref(), Some("Slide 2 of 3"));
+    assert_eq!(
+        viewers::ui(&mut rt.state).and_then(|ui| ui.toast.clone()).as_deref(),
+        Some(NOT_DONE)
+    );
+}
+
+#[test]
+fn office_slides_edit_a_refused_change_after_one_that_worked_keeps_the_new_count() {
+    let (mut rt, log) = editing_polled();
+    click_thumbnail(&mut rt, &log, 1);
+    {
+        let mut log = log.borrow_mut();
+        log.refuse_next = true;
+        log.hold_refusal = true;
+    }
+    key(&mut rt, Key::Command('m'), ctrl());
+    assert_eq!(deck(&mut rt), (2, 4), "a refused one is counted at the press");
+    key(&mut rt, Key::Command('m'), ctrl());
+    assert_eq!(deck(&mut rt), (3, 5), "the one that worked counts on its own");
+    {
+        let mut log = log.borrow_mut();
+        let pending: Vec<super::Sent> = std::mem::take(&mut log.pending_refusals);
+        for sent in pending {
+            // As the engine's view counts: its own slides, and the change that waits for its answer.
+            refused(sent, sent.count + 1);
+        }
+        log.answers.push_back(EditAnswer::NotDone);
+    }
+    rt.frame(0.0);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(deck(&mut rt), (1, 4), "one taken away, never the old count put back");
+    assert!(find(&rt, "fs-3").is_some() && find(&rt, "fs-4").is_none());
+}
+
+#[test]
+fn office_slides_edit_the_helpers_count_wins_over_a_put_back() {
+    let (mut rt, log) = editing_polled();
+    click_thumbnail(&mut rt, &log, 2);
+    {
+        let mut log = log.borrow_mut();
+        log.refuse_next = true;
+        log.hold_refusal = true;
+    }
+    key(&mut rt, Key::Command('m'), ctrl());
+    assert_eq!(deck(&mut rt), (3, 4));
+    let mut e = edited(1, None, Vec::new());
+    e.slides = Some(5);
+    {
+        let mut log = log.borrow_mut();
+        let pending: Vec<super::Sent> = std::mem::take(&mut log.pending_refusals);
+        for sent in pending {
+            refused(sent, sent.count);
+        }
+        log.answers.push_back(EditAnswer::NotDone);
+        log.answers.push_back(EditAnswer::Edited(e));
+    }
+    rt.frame(0.0);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(deck(&mut rt), (2, 5), "the helper's count, on the slide the person was on");
+    assert!(find(&rt, "fs-4").is_some(), "the strip lists what the helper has");
 }
