@@ -154,6 +154,11 @@ pub fn end_session(s: &mut State, account_left: bool) {
     *conflicts_done = 0;
     // The open message goes; the section last seen stays (it is the route's, not the session's).
     protected.alert = None;
+    // The notice about the list rebuilt for this account goes with it, at a sign-out or another account. The words
+    // about the app itself (the new Beebeeb) stay until they were seen.
+    if account_left {
+        protected.forget_rebuilt_notice();
+    }
     *typed = super::long_list::Typed::default();
     // Uploading (`uploads.rs`): a picker that was asked for, a drag over the list, the open panel.
     *picker = None;
