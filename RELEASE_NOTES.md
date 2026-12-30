@@ -1,6 +1,6 @@
 # Beebeeb Desktop 0.9.11 - faster, even while a large file goes up
 
-0.9.11 is the eleventh alpha of the native Beebeeb Drive app. Large files go up faster, and what other people and your phone add arrives while a large file goes up. A large file of a backup goes on after a restart, a text stands where you were after a lock, and a new document can be made in a folder you just made, also without a connection. A Mac in Low Power Mode pauses the sync, Account says when keys of other accounts are here, and a large account asks less of your computer. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
+0.9.11 is the eleventh alpha of the native Beebeeb Drive app. Large files go up faster, and what your other devices add arrives while a large file goes up. A large file of a backup goes on after a restart, a text stands where you were after a lock, and a new document can be made in a folder you just made, also without a connection. A Mac in Low Power Mode pauses the sync, Account says when keys of other accounts are here, and a large account asks less of your computer. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
 
 **Known limitations:**
 - **Shared with me in Finder (Mac):** you can open and copy what is there, but not change it: no renaming, moving, deleting or adding in Finder yet. A copy you make in Finder is locked at first; turn that off under Get Info.
@@ -15,14 +15,14 @@
 ### What's New
 
 - **Large files go up faster.** A file of 64 MB and more is sent straight to storage where the server offers it.
-- **While a large file goes up,** what other people and your phone add still arrives, also right after a start.
+- **While a large file goes up,** what your other devices add, and what others add to a folder you shared, still arrives, also right after a start.
 - **A large file of a backup** goes on where it was after a restart.
 - **After a lock,** a text stands where you were, in the editor or the reader.
 - **A new document** can be made in a folder you just made, also without a connection.
 - **On a Mac in Low Power Mode,** the sync pauses, with "Sync anyway".
 - **Account says when keys of other accounts are here,** with "Remove..." beside them.
 - **A large account asks less of your computer:** keeping a large folder offline, a change in a large shared folder, and a change to a folder look at less of the account.
-- **A folder another device made or renamed** costs a moment of work in a large account.
+- **A folder another device made** costs a moment of work in a large account.
 - **Small pictures:** an unlock with a large photo library reads less, and "Make missing thumbnails" without a connection stops and says so.
 - **A slide tool that the editor cannot do** leaves the strip as it was, and says so.
 
@@ -89,7 +89,7 @@ For a fresh Windows install, download the NSIS `setup.exe` from the GitHub relea
 
 <!-- app-notes 0.9.11
 - Large files go up faster, straight to storage where it is offered.
-- While a large file goes up, what others and your phone add arrives.
+- While a large file goes up, what your other devices add arrives.
 - A large file of a backup goes on where it was after a restart.
 - After a lock, a text stands where you were.
 - A new document can be made in a folder you just made, also offline.
@@ -107,7 +107,7 @@ title: Desktop 0.9.11: faster, even while a large file goes up
 date: 2026-12-30
 tags: desktop
 release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.11
-summary: The eleventh alpha of the native app: large files go up faster, what others add arrives while one goes up, and a large account asks less of your computer.
+summary: The eleventh alpha of the native app: large files go up faster, what your other devices add arrives while one goes up, and a large account asks less of your computer.
 new:
 - A new document can be made in a folder you just made, also offline
 - Account says when keys of other accounts are here, with Remove
@@ -115,7 +115,7 @@ new:
 - A slide tool that the editor cannot do leaves the strip as it was
 improved:
 - Large files go up faster, straight to storage where it is offered
-- While a large file goes up, what others and your phone add arrives
+- While a large file goes up, what your other devices add arrives
 - A large file of a backup goes on where it was after a restart
 - After a lock, a text stands where you were, in the editor or the reader
 - A large account asks less of your computer
