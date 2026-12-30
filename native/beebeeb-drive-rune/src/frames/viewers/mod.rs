@@ -311,6 +311,14 @@ pub struct Ui {
     /// What the band offers was set aside for the other version: it goes when the person closes the file. Counts only
     /// while something is offered.
     pub(crate) set_aside: bool,
+    /// Where the person was in a text or note that is away (a lock, a restart of its helper): the reader or the editor
+    /// goes there when it is back (`text_draft.rs`).
+    text_restore: Option<place::TextAt>,
+    /// The line of the text to put at the top once it is mounted (`poll`).
+    text_top: Option<usize>,
+    /// The version a draft of this very window was typed on: that draft is put back by itself, without the question
+    /// (`text_draft.rs`).
+    pub(super) own_draft: Option<u32>,
     /// The toolbar's "…" menu, while it is open (`more_menu.rs`).
     pub more: Option<more_menu::Open>,
     /// The "…" menu's Open with is under way, and the words the message last said of it (`more_menu.rs`).
@@ -347,6 +355,7 @@ impl Ui {
         if unsupported::says_starting(&file.id) {
             unsupported::set_note(&file.id, None);
         }
+        place::forget_read_scroll();
         Ui {
             source,
             media: media::Media::of(&file),
@@ -370,6 +379,9 @@ impl Ui {
             text_offer: None,
             text_offer_read: false,
             set_aside: false,
+            text_restore: None,
+            text_top: None,
+            own_draft: None,
             more: None,
             more_open_with: None,
             elsewhere_waits: None,
@@ -573,6 +585,7 @@ impl Ui {
     /// Put `file` in place of the open one, whose decrypted text is overwritten first.
     fn replace(&mut self, file: OpenFile) {
         // Another version of an open document starts at its own beginning; a page that was no document keeps the place.
+        place::forget_read_scroll();
         if place::is_live(&self.file.body) {
             self.place = None;
             self.office.back = None;
@@ -612,6 +625,8 @@ impl Ui {
             self.toast = Some(text_draft::ANSWER_FIRST.to_string());
             return;
         }
+        self.text_restore = None;
+        self.text_top = None;
         self.source.draft_begin(&self.file.id, &text, &text, self.file.version, false);
         self.editor = Some(Editor::new(text.clone(), text));
         self.toast = None;
@@ -631,6 +646,9 @@ impl Ui {
         self.editor = None;
         self.dialog = None;
         self.md_source = false;
+        self.text_restore = None;
+        self.text_top = None;
+        self.own_draft = None;
         self.focus = Some("tb-btn-0");
     }
 
@@ -690,6 +708,9 @@ impl Ui {
         self.source.draft_end();
         self.editor = None;
         self.dialog = None;
+        self.text_restore = None;
+        self.text_top = None;
+        self.own_draft = None;
         self.focus = Some("tb-btn-0");
     }
 
@@ -780,10 +801,25 @@ impl Ui {
                 && self.office.edit.is_some())
     }
 
+    /// The version a draft of this very window, open in its editor and not saved, was typed on; `None`: no such draft.
+    fn draft_base(&self) -> Option<u32> {
+        self.editor
+            .as_ref()
+            .filter(|editor| editor.dirty())
+            .map(|editor| editor.from.unwrap_or(self.file.version))
+    }
+
     /// Another screen covers the file: where the person was in it is kept.
     fn keep_for_later(&mut self) {
         if let Body::Doc(doc) = &mut self.file.body {
             doc.keep_place();
+        }
+        if self.editor.is_some() {
+            self.text_top = Some(
+                (crate::frames::editor_minimap::current_scroll() / place::TEXT_LINE_H)
+                    .round()
+                    .max(0.0) as usize,
+            );
         }
         self.caret_to_show = self.editor.is_some();
         self.stand = matches!(self.file.body, Body::Sheet(_));
@@ -846,7 +882,7 @@ impl Ui {
         }
         match self.source.poll(&self.file.id) {
             Some(mut body) => {
-                let here = place::Place::of(&self.file.body, self.office.edit.as_ref());
+                let here = self.place_here();
                 // The workbook moves to another sheet at the person's press only: a body of another one (it came late, or
                 // the helper started again) goes to the sheet on screen.
                 let other_sheet =
@@ -943,6 +979,9 @@ pub struct Slot {
     /// Where the person was in the file a lock (or Settings in front) closed, with that file's id, for the open that comes
     /// after it. Numbers only ([`place`]); a sign-out drops it.
     place: Option<(String, place::Place)>,
+    /// The file id and version of a draft of this very window that a lock (or no plan) closed: that draft is put back by
+    /// itself, without the question, when the same version comes back to the window (`text_draft.rs`). A sign-out drops it.
+    own_text_draft: Option<(String, u32)>,
     /// The New file dialog over the Files window (DW-1521, DW-1522), while it is open.
     pub(crate) new_file: Option<new_file::NewFile>,
     /// What the New file dialog asked of the shell, oldest first ([`take_asked`]).
@@ -1075,6 +1114,7 @@ pub fn close(s: &mut State) {
     }
     s.viewer.ui = None;
     s.viewer.place = None;
+    s.viewer.own_text_draft = None;
     if route_item(s).is_some() {
         host::dispatch(s, Event::Escape);
     }
@@ -1101,9 +1141,14 @@ pub(crate) fn covered_without_plan(s: &State) -> bool {
 /// The account has no plan any more and is still signed in (the shell calls this at that edge): what is typed is sealed as
 /// its draft now, as at a lock, and an open editor keeps its place for when there is a plan.
 pub fn keep_without_plan(s: &mut State) {
+    let mut base = None;
     if let Some(ui) = s.viewer.ui.as_mut().filter(|ui| ui.holds_an_editor()) {
         ui.note_draft();
         ui.keep_for_later();
+        base = ui.draft_base().map(|base| (ui.file.id.clone(), base));
+    }
+    if let Some(own) = base {
+        s.viewer.own_text_draft = Some(own);
     }
     // Before the seal is asked for, so it is in it.
     crate::frames::office::edit::sheet::keep_typed(s);
@@ -1113,13 +1158,19 @@ pub fn keep_without_plan(s: &mut State) {
 /// A lock of the screen covers the window and the open file is held across it (item 7b; the shell calls this at the lock's
 /// edge): where the person was in it is kept, to go back to when the lock screen goes.
 pub fn lock_covers(s: &mut State) {
-    let Some(ui) = s.viewer.ui.as_mut() else {
-        return;
+    let own = {
+        let Some(ui) = s.viewer.ui.as_mut() else {
+            return;
+        };
+        if !ui.source.kept_across_lock(&ui.file.id) {
+            return;
+        }
+        ui.keep_for_later();
+        ui.draft_base().map(|base| (ui.file.id.clone(), base))
     };
-    if !ui.source.kept_across_lock(&ui.file.id) {
-        return;
+    if own.is_some() {
+        s.viewer.own_text_draft = own;
     }
-    ui.keep_for_later();
 }
 
 /// Drop the open file once the route left it (the shell's Esc and Back run before this group's
@@ -1170,6 +1221,7 @@ pub fn end_session(s: &mut State, account_left: bool) {
     }
     close_stale(s);
     s.viewer.place = None;
+    s.viewer.own_text_draft = None;
     s.viewer.new_file = None;
     s.viewer.refocus_list = false;
 }
@@ -1316,6 +1368,10 @@ fn close_stale(s: &mut State) {
     if let Some(mut ui) = s.viewer.ui.take() {
         if open {
             ui.drop_set_aside();
+            s.viewer.own_text_draft = None;
+        } else if let Some(base) = ui.draft_base() {
+            // A lock or the no-plan screen closed it: its unsaved words are the draft the next open puts back by itself.
+            s.viewer.own_text_draft = Some((ui.file.id.clone(), base));
         }
         // The person left the file: it opens at its beginning. After a lock or Settings it opens where they were.
         let place = if open { None } else { ui.place_now() };
@@ -1337,14 +1393,19 @@ pub fn copy_text(s: &mut State, tx: &mut Tx) {
 /// (no source, or no session), and the shell's placeholder stands.
 fn open_for_the_route(s: &mut State, id: String) -> bool {
     let held = s.viewer.place.take().filter(|(file, _)| *file == id).map(|(_, place)| place);
+    let own = s.viewer.own_text_draft.take().filter(|(file, _)| *file == id).map(|(_, base)| base);
     match route_source(s).map(|source| Ui::open_or_say_why(source, &id)) {
         Some(Ok(mut ui)) => {
             ui.place = held;
+            ui.own_draft = own;
             s.viewer.ui = Some(ui);
             true
         }
         Some(Err(_)) => {
             s.viewer.place = held.map(|place| (id.clone(), place));
+            if let Some(base) = own {
+                s.viewer.own_text_draft = Some((id.clone(), base));
+            }
             s.viewer.unopened = Some(id);
             false
         }
@@ -1397,13 +1458,24 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
     let changed = asked_again
         | pumped | ui.refind() | ui.say_open_with() | ui.draft_poll(gate_open) | unsupported::app_known();
+    // A text or note came back to where the person was: the text is mounted at its top line, and the keyboard is the
+    // editor's when its reader or editor was put back.
+    if gate_open && let Some(top) = ui.text_top.take() {
+        tx.scroll_to_y("viewer-body", top as f32 * place::TEXT_LINE_H);
+        if ui.editor.is_some() {
+            ui.focus = Some(EDITOR_KEY);
+        }
+    }
     // The text editor came back from under a lock of the screen: the keyboard goes back into the field, which is
-    // mounted again from the top, and the caret's line is shown.
+    // mounted again from the top, and the caret's line is shown (or the line kept at the top of the editor).
     if gate_open && ui.caret_to_show {
         ui.caret_to_show = false;
         if let Some(editor) = ui.editor.as_ref() {
             tx.focus(EDITOR_KEY, false);
-            tx.scroll_into_view(format!("caret-{}", editor.caret_line()));
+            match ui.text_top.take() {
+                Some(top) => tx.scroll_to_y("viewer-body", top as f32 * place::TEXT_LINE_H),
+                None => tx.scroll_into_view(format!("caret-{}", editor.caret_line())),
+            }
         }
     }
     // An Office file is on screen again: a workbook's viewports, mounted at their start, stand where its view does, and
@@ -1554,14 +1626,14 @@ fn view(s: &State, ui: &Ui, cx: &mut Cx<State>) -> El {
             head,
             text::tools(doc, ui.wrap, &t),
             banner.or_else(|| text::banner(doc, &t)),
-            text::body(doc, ui.wrap, &t),
+            text::body(doc, ui.wrap, &t).on_scroll_offset(place::note_read_scroll),
             &reading(doc.truncated),
             &t,
         );
     }
     if let Body::Markdown(doc) = &ui.file.body {
         let body = if ui.md_source {
-            text::source_body(&doc.source, &t)
+            text::source_body(&doc.source, &t).on_scroll_offset(place::note_read_scroll)
         } else {
             markdown::body(&editor_view::live_md::blocks_of(&doc.source), &t)
         };
