@@ -519,18 +519,18 @@ fn a_renamed_folder_runs_narrow_and_leaves_nothing() {
     let (all, _) = passes_in(&r.db, &r.root, &mut memo, &Scope::All);
     assert!(!all.retry && memo.is_whole, "{all:?}");
     std::fs::rename(r.root.join("d"), r.root.join("e")).unwrap();
-    // The folder keeps its id; its path and the paths below it change.
-    let mut folder = r.db.get_file("d").unwrap().unwrap();
-    folder.path = "e".into();
-    r.db.upsert_file(&folder).unwrap();
+    // The folder keeps its id; its path and the paths below it change. Its entry is at its new place already.
+    rename_row(&r.db, "d", "e");
+    rename_row(&r.db, "d/a.txt", "e/a.txt");
     for n in 0..20 {
-        let mut file = r.db.get_file(&format!("d/f{n}.txt")).unwrap().unwrap();
-        file.path = format!("e/f{n}.txt");
-        r.db.upsert_file(&file).unwrap();
+        rename_row(&r.db, &format!("d/f{n}.txt"), &format!("e/f{n}.txt"));
     }
 
-    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&r.root.join("e")]));
-    assert!(ran.narrow && !ran.retry && ran.left == 0, "{ran:?}");
+    // The written rows are looked at in two passes.
+    for look in 0..2 {
+        let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&r.root.join("e")]));
+        assert!(ran.narrow && !ran.retry && ran.left == 0 && memo.is_whole, "look {look}: {ran:?}");
+    }
     assert!(r.db.files_touched().unwrap().unwrap().ids.is_empty(), "nothing left to look at");
     assert!(placeholders::is_cloud_placeholder(&r.root.join("e")));
     assert!(placeholders::is_cloud_placeholder(&r.root.join(r"e\f19.txt")));
@@ -542,11 +542,59 @@ fn a_new_folder_with_files_runs_narrow_and_makes_both() {
     track_folder_in(&r.db, None, "new");
     track_file_in(&r.db, Some("new"), "new/a.txt");
     track_file_in(&r.db, Some("new"), "new/b.txt");
+    // And one in a folder that is there.
+    track_folder_in(&r.db, Some("d"), "d/in");
+    track_file_in(&r.db, Some("d/in"), "d/in/c.txt");
     let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&r.root]));
-    assert!(ran.narrow && !ran.retry && ran.left == 0, "{ran:?}");
+    assert!(ran.narrow && !ran.retry && ran.left == 0 && memo.is_whole, "{ran:?}");
+    assert!(placeholders::is_cloud_placeholder(&r.root.join(r"d\in")));
+    assert!(placeholders::is_cloud_placeholder(&r.root.join(r"d\in\c.txt")));
     assert!(placeholders::is_cloud_placeholder(&r.root.join("new")));
     assert!(placeholders::is_cloud_placeholder(&r.root.join(r"new\a.txt")));
     assert!(placeholders::is_cloud_placeholder(&r.root.join(r"new\b.txt")));
+}
+
+#[test]
+fn a_written_folder_comes_with_every_folder_below_it() {
+    let (r, mut memo) = placed_root();
+    track_folder_in(&r.db, Some("d"), "d/in");
+    track_folder_in(&r.db, Some("d/in"), "d/in/deep");
+    track_file_in(&r.db, Some("d/in/deep"), "d/in/deep/c.txt");
+    let (all, _) = passes_in(&r.db, &r.root, &mut memo, &Scope::All);
+    assert!(!all.retry && memo.is_whole, "{all:?}");
+    // Only the folder itself was written, and all of it went.
+    r.db.test_execute("UPDATE files SET size_bytes = 1 WHERE file_id = 'd'").unwrap();
+    std::fs::remove_dir_all(r.root.join("d")).unwrap();
+    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[]));
+    assert!(ran.narrow && !ran.retry && memo.is_whole, "{ran:?}");
+    assert!(placeholders::is_cloud_placeholder(&r.root.join(r"d\a.txt")));
+    assert!(placeholders::is_cloud_placeholder(&r.root.join(r"d\in\deep")));
+    assert!(placeholders::is_cloud_placeholder(&r.root.join(r"d\in\deep\c.txt")));
+}
+
+#[test]
+fn an_item_that_waits_for_its_name_is_looked_at_in_every_pass_over_a_few_places() {
+    let (r, mut memo) = placed_root();
+    let mut row = r.db.get_file("top.txt").unwrap().unwrap();
+    row.path = "b.txt".into();
+    r.db.upsert_file(&row).unwrap();
+    r.db.moved_place_waits("top.txt", Some(crate::state_db::PlaceWait::NameTaken), i64::MAX)
+        .unwrap();
+    let (all, _) = passes_in(&r.db, &r.root, &mut memo, &Scope::All);
+    assert!(!all.retry && memo.is_whole, "{all:?}");
+
+    track(&r.db, "c.txt", ItemKind::File);
+    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[]));
+    assert!(ran.narrow && ran.rows == 2 && memo.is_whole, "{ran:?}");
+    assert!(placeholders::is_cloud_placeholder(&r.root.join("c.txt")));
+    assert!(placeholders::is_cloud_placeholder(&r.root.join("top.txt")) && !r.root.join("b.txt").exists());
+
+    // It waits no longer and has no entry any more: it gets one where its row is.
+    std::fs::remove_file(r.root.join("top.txt")).unwrap();
+    r.db.forget_moved_place("top.txt").unwrap();
+    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[]));
+    assert!(ran.narrow && !ran.retry, "{ran:?}");
+    assert!(placeholders::is_cloud_placeholder(&r.root.join("b.txt")));
 }
 
 #[test]
