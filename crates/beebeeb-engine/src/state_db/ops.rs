@@ -866,10 +866,10 @@ impl StateDb {
             "INSERT INTO upload_resume (
                 op_id, payload_path, payload_size, payload_mtime_ns, upload_session_id,
                 server_file_id, object_version_id, chunk_size_bytes, chunk_count,
-                acked_chunks, metadata_applied, is_create, self_minted, updated_at
+                acked_chunks, metadata_applied, is_create, self_minted, direct, updated_at
              )
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, strftime('%s','now')
-             WHERE EXISTS (SELECT 1 FROM operation_queue WHERE op_id = ?1 AND claim_id = ?14)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, strftime('%s','now')
+             WHERE EXISTS (SELECT 1 FROM operation_queue WHERE op_id = ?1 AND claim_id = ?15)
              ON CONFLICT(op_id) DO UPDATE SET
                 payload_path = excluded.payload_path,
                 payload_size = excluded.payload_size,
@@ -883,6 +883,7 @@ impl StateDb {
                 metadata_applied = excluded.metadata_applied,
                 is_create = excluded.is_create,
                 self_minted = excluded.self_minted,
+                direct = excluded.direct,
                 completion_name_encrypted = NULL,
                 updated_at = excluded.updated_at",
             params![
@@ -899,6 +900,7 @@ impl StateDb {
                 resume.metadata_applied,
                 resume.is_create,
                 resume.self_minted,
+                resume.direct,
                 claim.as_str(),
             ],
         )?;
@@ -1047,8 +1049,8 @@ impl StateDb {
             "INSERT INTO upload_resume (
                 op_id, payload_path, payload_size, payload_mtime_ns, upload_session_id,
                 server_file_id, object_version_id, chunk_size_bytes, chunk_count,
-                acked_chunks, metadata_applied, is_create, self_minted, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, strftime('%s','now'))
+                acked_chunks, metadata_applied, is_create, self_minted, direct, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, strftime('%s','now'))
              ON CONFLICT(op_id) DO UPDATE SET
                 payload_path = excluded.payload_path,
                 payload_size = excluded.payload_size,
@@ -1062,6 +1064,7 @@ impl StateDb {
                 metadata_applied = excluded.metadata_applied,
                 is_create = excluded.is_create,
                 self_minted = excluded.self_minted,
+                direct = excluded.direct,
                 completion_name_encrypted = NULL,
                 updated_at = excluded.updated_at",
             params![
@@ -1078,6 +1081,7 @@ impl StateDb {
                 resume.metadata_applied,
                 resume.is_create,
                 resume.self_minted,
+                resume.direct,
             ],
         )?;
         Ok(())
@@ -1088,7 +1092,7 @@ impl StateDb {
             "SELECT op_id, payload_path, payload_size, payload_mtime_ns, upload_session_id,
                     server_file_id, object_version_id, chunk_size_bytes, chunk_count,
                     acked_chunks, metadata_applied, is_create, self_minted, completed_version,
-                    completed_object_version_id, completed_mime_type
+                    completed_object_version_id, completed_mime_type, direct
              FROM upload_resume WHERE op_id = ?1",
             params![op_id],
             |row| {
@@ -1109,6 +1113,7 @@ impl StateDb {
                     completed_version: row.get(13)?,
                     completed_object_version_id: row.get(14)?,
                     completed_mime_type: row.get(15)?,
+                    direct: row.get(16)?,
                 })
             },
         )

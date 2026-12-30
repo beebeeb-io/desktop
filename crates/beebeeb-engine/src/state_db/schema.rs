@@ -594,6 +594,9 @@ impl StateDb {
         // Chunk format v2: the sealed name (with the upload's version commitment) that `complete` publishes,
         // stored before the first chunk is sent. NULL on every session an older build opened: those are v1.
         ensure_column(conn, "upload_resume", "completion_name_encrypted", "TEXT")?;
+        // 0.9.11: a session opened for direct uploads (straight to storage). A session never changes
+        // its way: the parts it still needs go the way it was opened.
+        ensure_column(conn, "upload_resume", "direct", "INTEGER NOT NULL DEFAULT 0")?;
         // Chunk format v2: the highest version counter this device wrote or authenticated for a file, so a
         // replacement's counter is above it (core's rule) whatever the local key record still says.
         conn.execute_batch(

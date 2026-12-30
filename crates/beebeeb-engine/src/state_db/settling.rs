@@ -480,6 +480,7 @@ mod tests {
             metadata_applied: true,
             is_create: true,
             self_minted: false,
+            direct: false,
             completed_version: None,
             completed_object_version_id: None,
             completed_mime_type: None,

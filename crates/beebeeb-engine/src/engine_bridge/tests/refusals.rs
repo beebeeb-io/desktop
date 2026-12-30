@@ -121,6 +121,7 @@ async fn a_parked_predecessor_with_a_recorded_completion_is_waited_for_never_tak
             metadata_applied: true,
             is_create: false,
             self_minted: false,
+            direct: false,
             completed_version: None,
             completed_object_version_id: None,
             completed_mime_type: None,

@@ -886,6 +886,7 @@ fn the_remembered_counter_and_name_only_move_forward() {
         metadata_applied: false,
         is_create: false,
         self_minted: true,
+        direct: false,
         completed_version: None,
         completed_object_version_id: None,
         completed_mime_type: None,

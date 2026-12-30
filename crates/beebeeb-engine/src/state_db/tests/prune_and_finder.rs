@@ -898,6 +898,7 @@ fn engine_start_clears_claims_and_releases_only_unreferenced_completed_payloads(
         metadata_applied: false,
         is_create: false,
         self_minted: false,
+        direct: false,
         completed_version: None,
         completed_object_version_id: None,
         completed_mime_type: None,

@@ -736,6 +736,7 @@ pub(super) fn l13_resume(is_create: bool, self_minted: bool, server_file_id: &st
         metadata_applied: false,
         is_create,
         self_minted,
+        direct: false,
         completed_version: None,
         completed_object_version_id: None,
         completed_mime_type: None,

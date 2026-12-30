@@ -388,6 +388,16 @@ pub fn promote_fetched_content(
 /// device has chosen for the operation — a create's own (possibly freshly
 /// minted) id, a replace's row id — and it is always sent: the server never
 /// picks an id for this client (SF-0001 L13).
+/// From this plaintext size on an upload asks the server for direct (straight-to-storage) transfer.
+pub(super) const DIRECT_UPLOAD_FROM: u64 = 64 * 1024 * 1024;
+
+/// Does a fresh upload of `plaintext_size` bytes ask the server for direct transfer? Only a file of
+/// at least [`DIRECT_UPLOAD_FROM`], not of a share (`in_share`) and not one that gave direct transfer
+/// up earlier in this run (`gave_up`). Backups never take this path (`upload_version` refuses them).
+pub(super) fn upload_asks_direct(plaintext_size: u64, in_share: bool, gave_up: bool) -> bool {
+    plaintext_size >= DIRECT_UPLOAD_FROM && !in_share && !gave_up
+}
+
 pub(super) fn upload_init_request_for_operation(
     proposed_id: &str,
     name_encrypted: &str,

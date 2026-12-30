@@ -838,6 +838,9 @@ pub struct UploadResume {
     /// written by an older version (server-chosen id) has `false` and must
     /// never be resumed.
     pub self_minted: bool,
+    /// 0.9.11: the session was opened for direct uploads (straight to storage). A session never
+    /// changes its way: the missing parts go the way it was opened.
+    pub direct: bool,
     /// §8.6 rule 1: the version `complete` produced, recorded before any local
     /// bookkeeping. A row with it is never abandoned and lands without the network.
     pub completed_version: Option<i64>,

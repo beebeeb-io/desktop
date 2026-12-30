@@ -257,6 +257,7 @@ fn test_every_operation_purge_drops_the_upload_resume_rows() {
         metadata_applied: true,
         is_create: true,
         self_minted: false,
+        direct: false,
         completed_version: None,
         completed_object_version_id: None,
         completed_mime_type: None,

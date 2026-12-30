@@ -464,6 +464,8 @@ mod tests {
     mod chunk_lanes;
     // A large upload goes on with the same version, and never with another copy or session.
     mod upload_goes_on;
+    // W292: a large file goes straight to storage where the server offers it.
+    mod upload_direct;
 
     use basics::{
         RecordedRequest, UploadMockServer, read_http_request_or_hangup, test_bridge, test_bridge_with_api,

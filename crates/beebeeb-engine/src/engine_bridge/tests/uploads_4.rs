@@ -100,6 +100,7 @@ async fn a_persisted_v1_session_with_acknowledged_chunks_is_never_continued() {
             metadata_applied: true,
             is_create: true,
             self_minted: true,
+            direct: false,
             completed_version: None,
             completed_object_version_id: None,
             completed_mime_type: None,
