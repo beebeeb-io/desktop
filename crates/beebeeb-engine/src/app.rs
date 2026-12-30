@@ -1343,6 +1343,12 @@ impl<C: CredentialStores> Engine<C> {
             self.wipe_thumb_cache_at_session_end(); // The previous account's thumbnails do not outlive its session.
             self.wipe_preview_store_at_session_end();
             crate::purge_macos_hydrate_cache(self.identity, "sign-out"); // Opened files on their way to Finder.
+            // Saves on their way from Finder, left by a stopped extension. Never the real folder in a test.
+            #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+            crate::ipc_socket::purge_all_upload_staging_at(
+                &crate::ipc_socket::macos_upload_staging_dir(self.identity),
+                "sign-out",
+            );
             let mut vault = self.vault();
             let token = vault
                 .session_token()
