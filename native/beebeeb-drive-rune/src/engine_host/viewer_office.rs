@@ -42,6 +42,7 @@ use crate::engine_host::office_host::{
 };
 use crate::frames::office::docs::{DocBody, DocView};
 use crate::frames::office::edit::sheet as cell_editor;
+use crate::frames::office::edit::slide as slide_edit;
 use crate::frames::office::sheets::{self, BLOCK_COLS, BLOCK_ROWS, SheetAnchor, SheetView};
 use crate::frames::office::slides::{DeckBody, DeckView, SlideThumb};
 use crate::frames::office::states::{self, OfficeState as ViewState, Reason, StateBody};
@@ -900,8 +901,9 @@ pub(crate) struct OfficeView {
     edits: u64,
     /// The words last sent for a cell, by request: refused, they go back to the person ([`cell_editor::give_back`]).
     typed: VecDeque<(u64, cell_editor::Refused)>,
-    /// The tools pressed and not answered yet, oldest first: a refusal of one is said.
-    tools: VecDeque<u64>,
+    /// The tools pressed and not answered yet, oldest first: a refusal of one is said, and a slide change's
+    /// last count and slide are put back ([`slide_edit::settle`]).
+    tools: VecDeque<(u64, Option<slide_edit::Sent>)>,
     /// Where the snapshots the helper hands over are kept (an editing session of a file; not a new document).
     tap: Option<recovery::Tap>,
     /// The app's session: a snapshot is written by a thread of its own ([`recovery::Tap::keep_soon`]). A test's view writes
@@ -1576,6 +1578,7 @@ impl OfficeView {
             _ => None,
         };
         let tool = is_a_tool(&op);
+        let sent = slide_edit::sending().filter(|_| slide_edit::is_slide_change(&op));
         let Some(request) = host.edit(op) else {
             return false;
         };
@@ -1583,7 +1586,7 @@ impl OfficeView {
             if self.tools.len() >= TYPED_KEPT {
                 self.tools.pop_front();
             }
-            self.tools.push_back(request);
+            self.tools.push_back((request, sent));
         }
         if let Some((sheet, name)) = renamed {
             self.model.get_mut().rename(request, sheet, name);
@@ -1839,8 +1842,10 @@ impl OfficeView {
                     }
                     None => {
                         self.model.get_mut().not_renamed(id);
-                        if let Some(at) = self.tools.iter().position(|tool| *tool == id) {
-                            self.tools.remove(at);
+                        if let Some(at) = self.tools.iter().position(|(tool, _)| *tool == id) {
+                            if let Some((_, Some(sent))) = self.tools.remove(at) {
+                                slide_edit::refused(sent);
+                            }
                             self.edit_out.push_back(EditAnswer::NotDone);
                         } else if let Some(at) = self.typed.iter().position(|(sent, _)| *sent == id) {
                             cell_editor::set_refused(self.typed.remove(at).map(|(_, words)| words));
@@ -1877,6 +1882,7 @@ impl OfficeView {
             self.resize(opened.pages, opened.sizes.clone());
         } else if let Some(count) = edited.slides {
             self.recount_deck(count);
+            slide_edit::helper_count(count);
         }
         match kind {
             OfficeKind::Xlsx | OfficeKind::Xls => {
@@ -2457,6 +2463,7 @@ impl OfficeView {
         self.typed.clear();
         self.tools.clear();
         cell_editor::set_refused(None);
+        slide_edit::clear_refused();
     }
 
     /// The host's state, as the window draws it.
