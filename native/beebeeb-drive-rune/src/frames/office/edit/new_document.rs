@@ -207,9 +207,10 @@ pub fn create(s: &mut State) {
     });
 }
 
-/// The engine's answer, read on the window's poll (`new_file::sync`): the new file opens in the editor, a failure
-/// is said in the dialog. Nothing while no creation waits.
+/// The engine's answer, read on the window's poll (`new_file::sync`): the new file opens in the editor; a failure, or
+/// a document that was made and could not be opened here, is said in the dialog. Nothing while no creation waits.
 pub fn poll(s: &mut State) {
+    let mut listed = false;
     let made = with(s, |nf, d| {
         if !d.creating {
             return None;
@@ -217,6 +218,14 @@ pub fn poll(s: &mut State) {
         let settled = d.source.as_mut()?.settled("")?;
         match settled {
             Settled::Saved { id, .. } => d.source.take().map(|source| (source, id)),
+            // Made, and not open here: the dialog says where the document is.
+            Settled::Said(words) => {
+                d.creating = false;
+                d.failed = Some(words);
+                nf.focus = Some(NAME_INPUT);
+                listed = true;
+                None
+            }
             Settled::Refused(words) => {
                 d.creating = false;
                 d.failed = Some(words);
@@ -236,7 +245,10 @@ pub fn poll(s: &mut State) {
     .flatten();
     if let Some((source, id)) = made {
         new_file::open_made(s, source, &id);
-        // As after create_file: the folder the document was made in is read again, so its row stands there at once.
+        listed = true;
+    }
+    // As after create_file: the folder the document was made in is read again, so its row stands there at once.
+    if listed {
         s.forget_undo();
         s.shell.reread_files();
     }

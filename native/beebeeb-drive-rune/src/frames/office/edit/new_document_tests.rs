@@ -235,6 +235,17 @@ fn new_document_says_the_reason_a_refusal_gives() {
 }
 
 #[test]
+fn new_document_that_was_made_and_not_opened_is_never_said_to_have_failed() {
+    let words = "Your new document was made, but it could not be opened here.";
+    let (mut rt, _) = runtime(true, Some(Settled::Said(words.to_string())));
+    open(&mut rt, None);
+    press_create(&mut rt);
+    assert_eq!(info(&rt, "doc-failed").text.as_deref(), Some(words));
+    assert_eq!(step(&rt), Some(Step::Document));
+    assert_eq!(info(&rt, "btn-0").label.as_deref(), Some("Create"));
+}
+
+#[test]
 fn new_document_refusal_is_said_and_the_dialog_stays() {
     let (mut rt, asked) = runtime(false, None);
     open(&mut rt, None);
