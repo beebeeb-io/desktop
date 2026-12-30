@@ -75,6 +75,7 @@ pub use types::{UpgradeRequired, custody_unavailable, upgrade_required};
 mod client;
 pub use client::ApiClient;
 mod auth;
+pub use auth::{TrialOfferAnswer, TrialStartAnswer};
 // LD-0113: the Backups root endpoints.
 mod backups;
 // Folder digests v1: `GET /api/v1/folder-digests`.

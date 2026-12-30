@@ -48,6 +48,8 @@ use beebeeb_core::auth_flow::sign_in::PendingSecondFactor;
 use lock_api::SessionMoved;
 
 mod plan_gate;
+// The free trial, for the No plan screen.
+pub mod trial_api;
 pub mod account_actions_api;
 pub mod account_api;
 pub mod account_email_api;

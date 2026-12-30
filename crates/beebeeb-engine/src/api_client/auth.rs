@@ -19,6 +19,29 @@ pub(super) fn set_region_body(preferred_region: Option<&str>, region_strict: Opt
     body
 }
 
+/// The free trial as the onboarding document offers it to this account (`offers.trial`). The document names an address
+/// to start it at too: it is not read, the app has a path of its own ([`ApiClient::start_trial`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TrialOfferAnswer {
+    pub available: bool,
+    /// Why not, when it is not available: `already_used`, `temporarily_unavailable` or `email_unverified`.
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+    pub length_days: u32,
+    pub cap_bytes: u64,
+}
+
+/// What the server answered to a start of the free trial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrialStartAnswer {
+    /// The trial runs.
+    Started,
+    /// Refused, with the server's code; empty when the answer names none.
+    Refused(String),
+    /// Too many trials were started from this network.
+    TooMany,
+}
+
 impl ApiClient {
     /// `GET /api/v1/auth/me` — account profile.
     pub async fn account_profile(&self) -> anyhow::Result<crate::account_dto::AccountProfile> {
@@ -51,6 +74,44 @@ impl ApiClient {
     /// `GET /api/v1/billing/subscription` — plan + quota + lifecycle.
     pub async fn subscription(&self) -> anyhow::Result<crate::account_dto::Subscription> {
         Ok(self.get_typed("/api/v1/billing/subscription").await?)
+    }
+
+    /// `GET /api/v1/onboarding`, only its trial offer. `None`: the document carries none.
+    pub async fn trial_offer(&self) -> anyhow::Result<Option<TrialOfferAnswer>> {
+        let document: serde_json::Value = self.get_typed("/api/v1/onboarding").await?;
+        match document.pointer("/offers/trial").filter(|trial| !trial.is_null()) {
+            Some(trial) => Ok(Some(TrialOfferAnswer::deserialize(trial)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// WRITES: `POST /api/v1/billing/trial/start` with `{plan, billing_cycle}`. Sent exactly once, whatever happens
+    /// to it on the way. A refusal of the trial is an answer; an error is everything else (no connection, a 401, a 5xx).
+    pub async fn start_trial(&self, plan: &str, billing_cycle: &str) -> anyhow::Result<TrialStartAnswer> {
+        #[derive(Deserialize)]
+        struct Refusal {
+            error: String,
+        }
+        let url = self.url("/api/v1/billing/trial/start");
+        let body = serde_json::json!({ "plan": plan, "billing_cycle": billing_cycle });
+        let resp = match self
+            .send_paced(&self.client, || self.client.post(&url).json(&body))
+            .await
+        {
+            Ok(resp) => resp,
+            Err(DesktopApiError::HttpStatus { status, .. }) if status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                return Ok(TrialStartAnswer::TooMany);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if matches!(resp.status().as_u16(), 400 | 403 | 409) {
+            let code = serde_json::from_str::<Refusal>(&resp.text().await?)
+                .map(|refusal| refusal.error)
+                .unwrap_or_default();
+            return Ok(TrialStartAnswer::Refused(code));
+        }
+        Self::check_status(resp).await?;
+        Ok(TrialStartAnswer::Started)
     }
 
     /// `GET /api/v1/billing/usage` — used/quota bytes + percentage.

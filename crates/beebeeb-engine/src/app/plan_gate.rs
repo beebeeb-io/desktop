@@ -22,6 +22,8 @@ pub(super) struct PlanKnown {
     answer: Option<(SessionGeneration, bool)>,
     /// The session whose first ask is still out: `SyncView::plan_pending`.
     waiting: Option<SessionGeneration>,
+    /// The presses on "start the trial" (`trial_api`).
+    pub(super) trial: std::sync::Arc<super::trial_api::TrialPresses>,
 }
 
 impl<C: CredentialStores> Engine<C> {
@@ -29,6 +31,17 @@ impl<C: CredentialStores> Engine<C> {
         let now = self.acct.session_generation();
         let known = self.plan.lock().unwrap_or_else(|p| p.into_inner());
         matches!(known.answer, Some((generation, none)) if generation == now && none)
+    }
+
+    /// Whether the server's last answer for `session` was that it has a plan.
+    pub(super) fn plan_known_there(&self, session: SessionGeneration) -> bool {
+        self.plan.lock().unwrap_or_else(|p| p.into_inner()).answer == Some((session, false))
+    }
+
+    /// The server just gave `session` a plan (a trial that started): known from here on, also when the question that
+    /// follows finds no way to the server.
+    pub(super) fn note_plan_given(&self, session: SessionGeneration) {
+        self.plan.lock().unwrap_or_else(|p| p.into_inner()).answer = Some((session, false));
     }
 
     /// Whether the first answer about the plan of the session `now` is still out. Asked inside the view's write, as
@@ -153,7 +166,7 @@ impl<C: CredentialStores> Engine<C> {
 }
 
 /// How long the background plan question waits before it gives up (the safe default: not blocked).
-const PLAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const PLAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn none_of(plan: &crate::account_dto::Subscription) -> bool {
     has_no_plan(
