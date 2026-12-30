@@ -277,6 +277,8 @@ impl<C: CredentialStores> Engine<C> {
             .map_err(|err| new_document_queue_refused(&err))?;
         match outcome {
             FinderWriteOutcome::Queued { file_id: Some(id), .. } => {
+                #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+                crate::runner::finder_now::a_save_is_stored(self.runtime.handle(), &id);
                 // w29: sent now, not at the runner's next tick (the Windows test machine run 11: a New document took 11-26 s to open).
                 self.nudge_runner();
                 Ok(id)

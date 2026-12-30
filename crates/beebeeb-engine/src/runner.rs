@@ -1921,6 +1921,9 @@ use tick_loop::*;
 mod pass_gate;
 pub use pass_gate::{Freed, PassGate, PassOutcome, RunWhy, Scope, TickWork};
 
+#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+pub(crate) mod finder_now; // A save made in the app is told to Finder at the save.
+
 mod working_set_signal;
 #[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
 pub use working_set_signal::owe_working_set_signal;

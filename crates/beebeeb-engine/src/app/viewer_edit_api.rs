@@ -1336,6 +1336,11 @@ impl<C: CredentialStores> Engine<C> {
             }
             Ok(())
         });
+        // The bytes are stored and the row says so, also when the session moved on since: Finder hears of it now.
+        #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+        if stored.is_some() {
+            crate::runner::finder_now::a_save_is_stored(self.runtime.handle(), &at);
+        }
         let queued = match (answered, stored) {
             (Ok(Err(refused)), _) => return Err(refused),
             (Ok(Ok(())), Some(queued)) => queued,
@@ -1602,8 +1607,9 @@ impl<C: CredentialStores> Engine<C> {
             return;
         };
         let now = unix_now();
-        if let Err(error) = self.runtime.block_on(bridge.process_due_file(&root, now, file_id)) {
-            tracing::warn!(%error, "viewer save: the direct send failed; the runner retries");
+        match self.runtime.block_on(bridge.process_due_file(&root, now, file_id)) {
+            Ok(sent) => direct_send_is_owed(&sent),
+            Err(error) => tracing::warn!(%error, "viewer save: the direct send failed; the runner retries"),
         }
     }
 
@@ -1614,8 +1620,9 @@ impl<C: CredentialStores> Engine<C> {
         };
         let file_id = file_id.to_string();
         self.runtime.spawn(async move {
-            if let Err(error) = bridge.process_due_file(&root, unix_now(), &file_id).await {
-                tracing::warn!(%error, "viewer save: the direct send failed; the runner retries");
+            match bridge.process_due_file(&root, unix_now(), &file_id).await {
+                Ok(sent) => direct_send_is_owed(&sent),
+                Err(error) => tracing::warn!(%error, "viewer save: the direct send failed; the runner retries"),
             }
         });
     }
@@ -1782,6 +1789,8 @@ impl<C: CredentialStores> Engine<C> {
         let outcome = queued.ok_or(EditRefused::NotSignedIn)?.map_err(|_| EditRefused::Failed)?;
         match outcome {
             FinderWriteOutcome::Queued { file_id: Some(id), .. } => {
+                #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+                crate::runner::finder_now::a_save_is_stored(self.runtime.handle(), &id);
                 let only_here = matches!(state.with(|db| db.is_new_in_share(&id)), Ok(Ok(true)));
                 if elsewhere {
                     // The window goes to this file once it is sent: not at the runner's next tick.
@@ -1930,6 +1939,15 @@ impl<C: CredentialStores> Engine<C> {
         .flatten()
         .ok_or(EditRefused::NotSignedIn)
     }
+}
+
+/// What a direct send changed (a landing, a refusal) is owed to the tick's signal, as after a queue step beside a tick:
+/// Finder showed the save as on its way since the save itself.
+fn direct_send_is_owed(sent: &crate::engine_bridge::TransferLoopOutcome) {
+    #[cfg(target_os = "macos")]
+    crate::runner::owe_working_set_signal(&sent.invalidated_item_ids);
+    #[cfg(not(target_os = "macos"))]
+    let _ = sent;
 }
 
 /// The words of `from` are in the new file `to` now, by the write that made it.

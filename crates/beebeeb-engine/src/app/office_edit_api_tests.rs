@@ -139,6 +139,31 @@ fn office_edit_a_save_from_the_current_version_queues_a_new_version() {
     assert_eq!(db.list_operations_for_file(DOC).unwrap().len(), 1, "one upload queued");
 }
 
+/// No runner and no connection: Finder is told from the save itself, and a new document is told too. A save that is
+/// refused says nothing.
+#[test]
+fn office_edit_finder_is_told_at_the_save() {
+    use crate::file_provider_port::{with_port, FinderCopiesPort};
+    let (engine, _d, _r, _db) = setup();
+    let session = engine.acct.session_generation();
+    let opening = engine.viewer_opening(session, DOC);
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        let refused = engine.save_office_for(session, DOC, &package(), 3, opening);
+        assert_eq!(refused, Ok(SaveEnd::Conflict { theirs: 4, refused: None }));
+        assert_eq!(port.signals(), 0, "nothing was stored");
+        assert_eq!(
+            engine.save_office_for(session, DOC, &package(), 4, opening),
+            Ok(SaveEnd::Queued { base: 4 })
+        );
+        assert_eq!(port.signals(), 1);
+        engine
+            .create_office_for(session, None, "Invented told.docx", &package())
+            .expect("a new name is created");
+        assert_eq!(port.signals(), 2);
+    });
+}
+
 #[test]
 fn office_edit_a_save_from_an_older_base_is_a_conflict_and_writes_nothing() {
     let (engine, _d, _r, db) = setup();
