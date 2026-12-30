@@ -107,6 +107,10 @@ impl RepairEngine for Fake {
         )
     }
 
+    fn asked(&self, _: SessionGeneration, file_id: &str) -> Option<bool> {
+        (!self.no_answer.lock().unwrap().contains(file_id)).then_some(true)
+    }
+
     fn download(&self, _: SessionGeneration, file_id: &str, _: &AtomicBool) -> Downloaded {
         self.downloads.fetch_add(1, Ordering::SeqCst);
         if let Some(began) = self.began.lock().unwrap().as_ref() {
@@ -299,6 +303,20 @@ fn thumb_repair_ends_when_three_downloads_in_a_row_get_no_answer() {
     assert_eq!(held_words(MadeUpload::Offline), "Beebeeb can't be reached right now.");
     assert!(fake.sent().is_empty());
     assert!(fake.downloads.load(Ordering::SeqCst) < all.len() as u32);
+}
+
+/// Files of which it is not known whether the server has a thumbnail are asked for first: that question counts too.
+#[test]
+fn thumb_repair_ends_when_three_questions_in_a_row_get_no_answer() {
+    let all = [IDS[0], IDS[1], IDS[2], EXTRA[0], EXTRA[1]];
+    let fake = Fake::with(&all.map(|id| (id, None)));
+    *fake.no_answer.lock().unwrap() = all.iter().map(|id| id.to_string()).collect();
+    let repair = ThumbRepair::with_generate(fake.clone(), picture);
+    assert!(repair.start());
+    let status = ended(&repair);
+    assert_eq!(status.phase, Phase::Held(held_words(MadeUpload::Offline)));
+    assert!(status.done < all.len() as u32);
+    assert_eq!(fake.downloads.load(Ordering::SeqCst), 0);
 }
 
 #[test]

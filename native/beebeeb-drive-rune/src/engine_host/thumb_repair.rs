@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use beebeeb_engine::account::SessionGeneration;
 use beebeeb_engine::app::photo_previews_api::MissingThumb;
+use beebeeb_engine::app::photos_api::{ThumbCut, ThumbRefused};
 use beebeeb_engine::app::viewer_api::OpenFileError;
 use beebeeb_engine::app::{CredentialStores, Engine};
 use beebeeb_engine::photo_previews::thumbs_upload::NotNow;
@@ -31,7 +32,7 @@ use super::thumbs::{Generate, MadeUpload, ThumbMaker, generate_for, make_from_by
 /// How many files are downloaded and made at once.
 pub const AT_ONCE: usize = 2;
 
-/// How many downloads in a row that give nothing while the engine says Beebeeb cannot be reached end the run.
+/// How many files in a row that give nothing while the engine says Beebeeb cannot be reached end the run.
 pub const UNANSWERED_TO_STOP: u32 = 3;
 
 /// What one download of a file came to.
@@ -54,6 +55,10 @@ pub trait RepairEngine: ThumbMaker {
     fn hold(&self, session: SessionGeneration) -> Option<MadeUpload>;
     /// [`Engine::files_missing_thumbnails_for`].
     fn missing(&self, session: SessionGeneration) -> Option<Vec<MissingThumb>>;
+    /// Whether the server says it has no thumbnail of the file. `None`: there is no connection or no answer.
+    fn asked(&self, session: SessionGeneration, file_id: &str) -> Option<bool> {
+        Some(self.server_has_none(session, file_id))
+    }
     /// The file's bytes in memory for `session` (the engine's download, decrypted; wiped when dropped).
     fn download(&self, session: SessionGeneration, file_id: &str, stop: &AtomicBool) -> Downloaded;
 }
@@ -73,6 +78,14 @@ impl<C: CredentialStores + 'static> RepairEngine for Engine<C> {
 
     fn missing(&self, session: SessionGeneration) -> Option<Vec<MissingThumb>> {
         self.files_missing_thumbnails_for(session).ok()
+    }
+
+    fn asked(&self, session: SessionGeneration, file_id: &str) -> Option<bool> {
+        match self.thumbnail_pixels_for(session, file_id, ThumbCut::Whole) {
+            Err(ThumbRefused::Offline) => None,
+            Err(refused) => Some(super::thumbs::server_has_none(refused)),
+            Ok(_) => Some(false),
+        }
     }
 
     fn download(&self, session: SessionGeneration, file_id: &str, stop: &AtomicBool) -> Downloaded {
@@ -325,7 +338,7 @@ fn work(
             held.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(why);
             return;
         }
-        match one(&**engine, session, &file, generate, &shared.stop, unanswered, held) {
+        match one(&**engine, session, &file, generate, &shared.stop) {
             One::Downloaded(made) => {
                 unanswered.store(0, Ordering::SeqCst);
                 match made {
@@ -360,7 +373,7 @@ fn work(
 enum One {
     /// The download gave the file's bytes; what making and sending it came to.
     Downloaded(Option<MadeUpload>),
-    /// The download gave nothing while the engine says there is no connection or no answer.
+    /// The question or the download gave nothing while the engine says there is no connection or no answer.
     NoAnswer,
     /// Nothing was attempted or the download gave nothing for another reason.
     Missed,
@@ -373,21 +386,22 @@ fn one(
     file: &MissingThumb,
     generate: Generate,
     stop: &AtomicBool,
-    unanswered: &AtomicU32,
-    held: &Mutex<Option<MadeUpload>>,
 ) -> One {
     let Some(mime) = beebeeb_engine::drive_v2::model::mime_for_name(&file.name) else {
         return One::Missed;
     };
-    if !file.server_said_none && !engine.server_has_none(session, &file.file_id) {
-        return One::Missed;
+    if !file.server_said_none {
+        match engine.asked(session, &file.file_id) {
+            Some(true) => {}
+            Some(false) => return One::Missed,
+            None => return One::NoAnswer,
+        }
     }
     let bytes = match engine.download(session, &file.file_id, stop) {
         Downloaded::Bytes(bytes) => bytes,
         Downloaded::NoAnswer => return One::NoAnswer,
         Downloaded::Nothing => return One::Missed,
     };
-    let _ = (unanswered, held);
     // The flag was asked above: the engine's send takes the server's answer as said.
     struct Said<'a>(&'a dyn RepairEngine);
     impl ThumbMaker for Said<'_> {

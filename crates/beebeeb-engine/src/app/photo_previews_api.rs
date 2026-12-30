@@ -104,18 +104,20 @@ fn previews_mark(states: &[PreviewState]) -> PreviewsMark {
 }
 
 /// What the last run that ended with nothing left to make found: its session, account and server, its setting, the
-/// server's mark of the previews, and the change number of the local file list. A next run with the same four and
-/// `force` off ends at once, before it reads the photo rows.
+/// server's mark of the previews, and the change number of the local file list (`state_db/files_mark.rs`: it moves with
+/// every change of a row, and nobody sets it back). A next run with the same four and `force` off ends at once, before
+/// it reads the photo rows.
 struct NothingLeft {
     session: SessionGeneration,
     account: String,
     api_base: String,
     setting: PreviewSetting,
     mark: PreviewsMark,
-    upto: i64,
+    rows: i64,
 }
 
-static NOTHING_LEFT: std::sync::Mutex<Option<NothingLeft>> = std::sync::Mutex::new(None);
+/// The newest of each session; the oldest goes when there are more than a few.
+static NOTHING_LEFT: std::sync::Mutex<Vec<NothingLeft>> = std::sync::Mutex::new(Vec::new());
 
 /// How long the pane waits for the media list (its averages); the page's whole read is cut at `ACCOUNT_CALL_WITHIN`.
 #[cfg(not(test))]
@@ -478,16 +480,14 @@ impl<C: CredentialStores> Engine<C> {
             read.take();
         }
         drop(read);
-        let mut kept = NOTHING_LEFT.lock().unwrap_or_else(PoisonError::into_inner);
-        if kept.as_ref().is_some_and(|kept| {
-            kept.session == session
-                && kept.account == self.config.account_id
-                && kept.api_base == self.config.api_base
-        }) {
-            kept.take();
-        }
-        drop(kept);
+        self.forget_nothing_left(session);
         set
+    }
+
+    fn forget_nothing_left(&self, session: SessionGeneration) {
+        NOTHING_LEFT.lock().unwrap_or_else(PoisonError::into_inner).retain(|kept| {
+            kept.session != session || kept.account != self.config.account_id || kept.api_base != self.config.api_base
+        });
     }
 
     /// Make and upload the previews the account's setting asks for, for `session`: one photo at a time, the newest
@@ -575,10 +575,8 @@ impl<C: CredentialStores> Engine<C> {
             return stopped(Stopped::HeicNotMadeHere);
         }
         let mark = previews_mark(&states);
-        let upto_before = match self.local_state() {
-            Ok(state) if state.session() == session => {
-                state.with(|db| db.files_touched_upto().ok()).ok().flatten()
-            }
+        let rows_before = match self.local_state() {
+            Ok(state) if state.session() == session => state.with(|db| db.files_mark().ok().flatten()).ok().flatten(),
             Ok(_)
             | Err(
                 LocalStateRefused::SessionChanged
@@ -590,20 +588,20 @@ impl<C: CredentialStores> Engine<C> {
         };
         if !force {
             let kept = NOTHING_LEFT.lock().unwrap_or_else(PoisonError::into_inner);
-            let same = kept.as_ref().is_some_and(|kept| {
+            let same = kept.iter().any(|kept| {
                 kept.session == session
                     && kept.account == self.config.account_id
                     && kept.api_base == self.config.api_base
                     && kept.setting == setting
                     && kept.mark == mark
-                    && upto_before.is_some_and(|upto| kept.upto == upto)
+                    && rows_before == Some(kept.rows)
             });
             if same {
                 return RunEnd::default();
             }
         }
         // A run that goes on keeps "nothing left" only when it ends with every photo seen and none left behind.
-        NOTHING_LEFT.lock().unwrap_or_else(PoisonError::into_inner).take();
+        self.forget_nothing_left(session);
         let owned: HashMap<String, PreviewState> =
             states.iter().map(|state| (state.id.clone(), state.clone())).collect();
         let photos = match self.local_state() {
@@ -627,6 +625,10 @@ impl<C: CredentialStores> Engine<C> {
         // The uploads' speed limit (KiB/s, 0: none) paces the previews too.
         let kbps = config.map_or(0, |config| config.upload_kbps_limit);
         let planned = plan::plan(&photos, &owned, setting, force);
+        // A photo that waits for a save to be sent or for its newer version is left for a later run too.
+        let waiting = photos
+            .iter()
+            .any(|photo| photo.status == crate::state_db::FileStatus::Local && (photo.held_write || photo.behind));
         let total = u32::try_from(planned.len()).unwrap_or(u32::MAX);
         let mut end = RunEnd::default();
         let mut server_errors = 0u32;
@@ -684,24 +686,26 @@ impl<C: CredentialStores> Engine<C> {
             }
             progress(u32::try_from(at + 1).unwrap_or(u32::MAX), total);
         }
-        if !ended_early && end.stopped.is_none() && !end.session_moved && end.failed == 0 && end.not_here == 0 {
-            let upto_after = match self.local_state() {
-                Ok(state) if state.session() == session => {
-                    state.with(|db| db.files_touched_upto().ok()).ok().flatten()
-                }
-                _ => None,
-            };
-            if let (Some(before), Some(after)) = (upto_before, upto_after)
-                && before == after
-            {
-                *NOTHING_LEFT.lock().unwrap_or_else(PoisonError::into_inner) = Some(NothingLeft {
-                    session,
-                    account: self.config.account_id.clone(),
-                    api_base: self.config.api_base.clone(),
-                    setting,
-                    mark,
-                    upto: after,
-                });
+        // The number of before the rows were read: a change since then is looked at by the next run.
+        if !ended_early
+            && !waiting
+            && end.stopped.is_none()
+            && !end.session_moved
+            && end.failed == 0
+            && end.not_here == 0
+            && let Some(rows) = rows_before
+        {
+            let mut kept = NOTHING_LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.push(NothingLeft {
+                session,
+                account: self.config.account_id.clone(),
+                api_base: self.config.api_base.clone(),
+                setting,
+                mark,
+                rows,
+            });
+            if kept.len() > 16 {
+                kept.remove(0);
             }
         }
         tracing::info!(

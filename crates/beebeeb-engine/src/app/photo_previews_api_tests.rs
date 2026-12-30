@@ -230,8 +230,8 @@ fn a_second_run_with_nothing_changed_reads_no_rows() {
     );
     world.previews.set_setting(JPEG_1920);
     assert_eq!(world.make(false).made, 1);
-    // The source is gone: a run that read the rows would count the photo as not here and call progress.
-    std::fs::remove_file(world.root.path().join("Photos/Invented one.jpg")).unwrap();
+    // The run after it sees the new preview on the server and finds nothing left: a run that reads the rows calls progress.
+    assert_eq!(world.make(false).made, 0);
     let calls = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let session = world.engine.session_turn();
@@ -245,6 +245,7 @@ fn a_second_run_with_nothing_changed_reads_no_rows() {
     assert_eq!(world.previews.puts(), 1);
 }
 
+/// A change is seen also when the passes over the placeholders forgot the lines they keep of the written rows.
 #[test]
 fn a_new_photo_makes_the_next_run_read_the_rows() {
     let world = world(
@@ -253,10 +254,16 @@ fn a_new_photo_makes_the_next_run_read_the_rows() {
     );
     world.previews.set_setting(JPEG_1920);
     assert_eq!(world.make(false).made, 1);
-    let rel = "Photos/Invented five.jpg".to_string();
+    // The photo is not there yet and nothing is left.
+    world.previews.list_media(&[ONE, TWO]);
     let picture = jpeg(64, 48);
-    std::fs::write(world.root.path().join(&rel), &picture).unwrap();
+    world.previews.set_version(TWO, 0, picture.len() as u64);
     let db = StateDb::open(world.db_dir.path().join("state.db")).unwrap();
+    let forget = || db.forget_touched(db.files_touched_upto().unwrap()).unwrap();
+    forget();
+    assert_eq!(world.make(false).made, 0);
+    let rel = "Photos/Invented five.jpg".to_string();
+    std::fs::write(world.root.path().join(&rel), &picture).unwrap();
     db.upsert_file_with_contract(
         &FileEntry {
             file_id: TWO.to_string(),
@@ -272,8 +279,7 @@ fn a_new_photo_makes_the_next_run_read_the_rows() {
         |contract| contract.item_kind = ItemKind::File,
     )
     .unwrap();
-    world.previews.list_media(&[ONE, TWO]);
-    world.previews.set_version(TWO, 0, picture.len() as u64);
+    forget();
     let end = world.make(false);
     assert_eq!(end.made, 1);
     assert!(world.previews.stored(TWO).is_some());
