@@ -33,8 +33,10 @@ pub(crate) fn state_db_for_config_unbound(
         .map_err(|e| format!("open state.db: {e}"))
 }
 
-/// Whether `state.db` in `state_dir` still has the form an older version gave it. Reads only.
+/// Whether `state.db` in `state_dir` still has the form an older version gave it. Reads only, once a move aside that
+/// stopped halfway is put back: a look at the database without its `-wal` leaves an empty one in that place.
 pub fn state_db_has_an_older_form(state_dir: &std::path::Path) -> bool {
+    crate::moved_aside::put_back_sides(state_dir);
     crate::state_db::StateDb::has_an_older_form(&crate::state_paths::state_db_path_from_state_dir(state_dir))
 }
 
@@ -64,6 +66,13 @@ pub enum StateDbWholeRead {
 pub fn read_state_db_whole(state_dir: &std::path::Path) -> StateDbWholeRead {
     let path = crate::state_paths::state_db_path_from_state_dir(state_dir);
     let note = state_dir.join(DAMAGE_NOTE_FILENAME);
+    // As at a start: a move aside that stopped halfway goes back first, so the list is read with its newest changes.
+    crate::moved_aside::put_back_sides(state_dir);
+    if matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        // The list the note was about is not there, and none is made here.
+        let _ = std::fs::remove_file(&note);
+        return StateDbWholeRead::Sound;
+    }
     let opened = crate::state_db::StateDb::open(&path).and_then(|db| {
         db.has_account_data()?;
         db.owner()?;
@@ -150,15 +159,21 @@ pub fn note_damage(db: &crate::state_db::StateDb, error: &(dyn std::error::Error
 pub fn move_corrupt_state_db_aside(state_dir: &std::path::Path) -> Result<StateDbCheck, String> {
     let path = crate::state_paths::state_db_path_from_state_dir(state_dir);
     crate::moved_aside::put_back_sides(state_dir);
+    let note = state_dir.join(DAMAGE_NOTE_FILENAME);
     match std::fs::metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(StateDbCheck::Sound),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // The next list is a new one, and a note left here is not about it.
+            let _ = std::fs::remove_file(&note);
+            return Ok(StateDbCheck::Sound);
+        }
         Err(error) => return Err(format!("check state.db: {error}")),
         Ok(meta) if !meta.is_file() => return Err("state.db is not a file".to_string()),
         Ok(_) => {}
     }
-    let note = state_dir.join(DAMAGE_NOTE_FILENAME);
-    let note_text = std::fs::read(&note).ok();
-    let known_damaged = note_text.as_deref() == Some(DAMAGE_NOTE_DAMAGED.as_bytes());
+    // The word is about the list that is here now, so it is taken back before that list moves: a note that outlives the
+    // move only asks for a read of the new one. While the word cannot be taken back, the list is read whole instead.
+    let known_damaged = std::fs::read(&note).is_ok_and(|text| text == DAMAGE_NOTE_DAMAGED.as_bytes())
+        && crate::flushed::replace(&note, b"").is_ok();
     if !known_damaged {
         let read_whole = note.is_file();
         let opened = crate::state_db::StateDb::open(&path).and_then(|db| {
@@ -183,8 +198,12 @@ pub fn move_corrupt_state_db_aside(state_dir: &std::path::Path) -> Result<StateD
     // RC2-4: the fresh `state.db` lists the files again with no content agreed with the server. The marker this leaves
     // asks the engine to check the files on disk against the server's content once the first pull is in
     // (`EngineBridge::check_after_rebuild`). A marker that cannot be written leaves them held, as before: never lost.
-    crate::moved_aside::move_state_db(state_dir, &aside)?;
-    let _ = std::fs::remove_file(&note);
+    if let Err(error) = crate::moved_aside::move_state_db(state_dir, &aside) {
+        if known_damaged {
+            let _ = crate::flushed::replace(&note, DAMAGE_NOTE_DAMAGED.as_bytes());
+        }
+        return Err(error);
+    }
     tracing::warn!("state.db was corrupt; moved aside, the next sign-in starts fresh");
     Ok(StateDbCheck::MovedAside(aside))
 }

@@ -98,6 +98,7 @@ pub fn unused_path(state_dir: &Path, why: Why) -> Result<PathBuf, String> {
 /// Moves `state.db` to `aside`, and owes the check of the files on disk a fresh one needs. The check is asked for
 /// first and `state.db` itself moves last, so a stop in between never leaves a fresh database without the check, nor one
 /// beside another's `-wal`; the next start puts back what had moved ([`put_back_sides`]). A failure leaves all as it was.
+/// The note of a damaged page (`local_state::DAMAGE_NOTE_FILENAME`) goes with it: it is about the list that moved.
 pub fn move_state_db(state_dir: &Path, aside: &Path) -> Result<(), String> {
     let path = crate::state_paths::state_db_path_from_state_dir(state_dir);
     let owed_before = !matches!(RebuiltCheck::read(state_dir), Ok(None));
@@ -121,6 +122,7 @@ pub fn move_state_db(state_dir: &Path, aside: &Path) -> Result<(), String> {
             }
         }
     }
+    let _ = std::fs::remove_file(state_dir.join(crate::local_state::DAMAGE_NOTE_FILENAME));
     Ok(())
 }
 

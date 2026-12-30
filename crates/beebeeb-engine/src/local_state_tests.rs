@@ -236,6 +236,30 @@ fn a_damaged_page_of_rows_is_found_once_a_run_met_it() {
     assert!(crate::state_db::StateDb::open(&db).is_ok(), "a fresh database opens");
 }
 
+/// The read behind the window takes a list whole, also after a move that stopped halfway, and makes none.
+#[test]
+fn a_read_whole_puts_a_half_moved_list_back_and_makes_no_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let note = state.join(DAMAGE_NOTE_FILENAME);
+    std::fs::write(&note, b"").unwrap();
+    assert_eq!(read_state_db_whole(state), StateDbWholeRead::Sound);
+    assert!(!state.join("state.db").exists() && !note.exists());
+
+    // The newest changes are in the `-wal` alone, and that had moved already.
+    let made = tempfile::tempdir().unwrap();
+    let db = crate::state_db::StateDb::open(made.path().join("state.db")).unwrap();
+    db.set_owner(&crate::account_binding::Identity::new(Some("user-a"), None)).unwrap();
+    std::fs::copy(made.path().join("state.db"), state.join("state.db")).unwrap();
+    std::fs::copy(made.path().join("state.db-wal"), state.join("state.db.corrupt-wal")).unwrap();
+    std::fs::write(&note, b"").unwrap();
+    assert!(!state_db_has_an_older_form(state));
+    assert_eq!(read_state_db_whole(state), StateDbWholeRead::Sound);
+    assert!(!state.join("state.db.corrupt-wal").exists());
+    let owner = crate::state_db::StateDb::open(state.join("state.db")).unwrap().owner().unwrap();
+    assert_eq!(owner.and_then(|owner| owner.user_id).as_deref(), Some("user-a"));
+}
+
 #[test]
 fn a_sound_database_is_read_whole_once_and_stays() {
     let dir = tempfile::tempdir().unwrap();
