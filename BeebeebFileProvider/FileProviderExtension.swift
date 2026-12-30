@@ -7,17 +7,20 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     private let domain: NSFileProviderDomain
     /// The system's reports of what it holds of the domain, one reading at a time.
     private let materializedRuns = MaterializedRuns()
+    /// Whose copies are whose in `HandoffCopies`: a process can hold more than one extension.
+    private let handoffOwner = UUID()
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         super.init()
-        DispatchQueue.global(qos: .utility).async { Self.sweepHandoff(of: domain) }
+        HandoffCopies.shared.sweep(domain, olderThan: HandoffCopies.leftBehindAfter)
     }
 
     /// Task 1698 (error truth): remember a transient failure so the next success can clear the system's throttling for it
     /// (`TransientErrorTracker`). Called from every completion path that reports an error to the system.
     private func noteFailure(_ error: Error) {
         ipc.transientErrors.record(error as NSError)
+        HandoffCopies.shared.sweepIfAccountIsGone(error, domain)
     }
 
     private func signalErrorResolvedIfPending() {
@@ -141,9 +144,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         // that function's doc comment for the exact quote) — under a fresh
         // name, and we delete OUR staging copy immediately afterward: we own
         // it, it was NEVER handed to anyone. `completionHandler` below is
-        // called with the COPY's URL, never `destinationURL`; from that
-        // point its lifetime belongs entirely to the system and this
-        // extension never touches it again.
+        // called with the COPY's URL, never `destinationURL`. Until that
+        // handler has returned nothing here removes the copy; one the system
+        // never took is removed by `HandoffCopies`.
         //
         // The daemon's periodic hydrate-cache TTL sweep (`runner.rs`'s
         // `MACOS_HYDRATE_SWEEP_EVERY_N_TICKS`) and its sign-out/lock/startup
@@ -186,6 +189,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 cleanupStagedPlaintext()
 
                 completionHandler(handoffURL, FileProviderItem(model: model), nil)
+                HandoffCopies.shared.handedOver(handoffURL)
                 signalErrorResolvedIfPending()
             } catch {
                 // Nothing was ever handed to the system on this path —
@@ -315,6 +319,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         // decrypted", giving a slow copy the full TTL as headroom.
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: sourceURL.path)
 
+        // Known before the file is there, so no sweep of this process takes it for one left behind.
+        HandoffCopies.shared.begin(destinationURL, owner: handoffOwner)
         do {
             try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
         } catch {
@@ -326,6 +332,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             // partial copy left here would linger indefinitely. Remove it,
             // exactly as the permissions-fixup catch below already does.
             try? FileManager.default.removeItem(at: destinationURL)
+            HandoffCopies.shared.forget(destinationURL)
             throw BeebeebIPCError.invalidResponse("could not stage file for Finder: \(error.localizedDescription)")
         }
 
@@ -336,27 +343,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destinationURL.path)
         } catch {
             try? FileManager.default.removeItem(at: destinationURL)
+            HandoffCopies.shared.forget(destinationURL)
             throw BeebeebIPCError.invalidResponse("could not secure staged file for Finder: \(error.localizedDescription)")
         }
 
+        // The copy has the time of its source: its age counts from here, however long the copying took.
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destinationURL.path)
         return destinationURL
-    }
-
-    /// Copies for the system it never took (this process ended in between) are ours to delete (Apple, `fetchContents`).
-    /// The system takes one at once, so a copy of more than a day ago is one of those.
-    private static func sweepHandoff(of domain: NSFileProviderDomain) {
-        let old = Date(timeIntervalSinceNow: -24 * 60 * 60)
-        guard let dir = try? NSFileProviderManager(for: domain)?.temporaryDirectoryURL(),
-              let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
-            return
-        }
-        // The names `XPCBridge.hydrateDestinationURL(for:)` makes: `<item identifier>.<8 hex>`.
-        for file in files where file.pathExtension.count == 8 && file.pathExtension.allSatisfy(\.isHexDigit) {
-            let changed = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            if let changed, changed < old {
-                try? FileManager.default.removeItem(at: file)
-            }
-        }
     }
 
     // MARK: - 1698 trash routing (ruling: full sync)
@@ -778,11 +771,137 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     }
 
     func invalidate() {
-        _ = domain
+        HandoffCopies.shared.end(owner: handoffOwner)
     }
 
     private static func versionIdentifier(_ version: NSFileProviderItemVersion) -> String? {
         String(data: version.contentVersion, encoding: .utf8)
+    }
+}
+
+/// The opened copies this process made for the system in its temporary directory (`copyToSystemTemporaryDirectory`).
+/// One the system never took is ours to delete (Apple, `fetchContents`): when the extension stops, when it starts again,
+/// and when the app answers that the account is gone. Never one that is on its way: still being made, or its completion
+/// handler has not returned.
+final class HandoffCopies: @unchecked Sendable {
+    static let shared = HandoffCopies()
+    /// The system takes a copy at once: at a start, one this old was left behind.
+    static let leftBehindAfter: TimeInterval = 10 * 60
+
+    private struct Copy {
+        let file: URL
+        let owner: UUID
+        var onItsWay = true
+    }
+
+    private let lock = NSLock()
+    /// By name, which is unique: the system can give the directory under another path.
+    private var copies: [String: Copy] = [:]
+    /// The extensions that stopped: what they still had on its way is removed as soon as it may be.
+    private var ended: Set<UUID> = []
+    /// At this many, the names of copies the system took are let go of.
+    private var tidyAt = 256
+    /// Domains with a sweep without an age still to begin: many answers at once need one.
+    private var waiting: Set<String> = []
+    private let sweeps = DispatchQueue(label: "io.beebeeb.fileprovider.handoff", qos: .utility)
+
+    /// A copy is about to be made at `file`.
+    func begin(_ file: URL, owner: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        if copies.count >= tidyAt {
+            copies = copies.filter { $0.value.onItsWay || FileManager.default.fileExists(atPath: $0.value.file.path) }
+            tidyAt = max(256, copies.count * 2)
+        }
+        copies[file.lastPathComponent] = Copy(file: file, owner: owner)
+    }
+
+    /// The copy was not made, and nothing is left of it.
+    func forget(_ file: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        copies[file.lastPathComponent] = nil
+    }
+
+    /// The completion handler that got `file` has returned.
+    func handedOver(_ file: URL) {
+        lock.lock()
+        let name = file.lastPathComponent
+        copies[name]?.onItsWay = false
+        let late = copies[name].map { ended.contains($0.owner) } ?? false
+        if late { copies[name] = nil }
+        lock.unlock()
+        if late { Self.remove(file) }
+    }
+
+    /// The extension stops: its copies go now, the ones on their way in `handedOver`. Done when this returns, as the
+    /// process can end right after.
+    func end(owner: UUID) {
+        lock.lock()
+        ended.insert(owner)
+        let left = copies.filter { $0.value.owner == owner && !$0.value.onItsWay }
+        for name in left.keys { copies[name] = nil }
+        lock.unlock()
+        for copy in left.values { Self.remove(copy.file) }
+    }
+
+    /// The app has no account to answer for (signed out, locked or closed: then nobody listens), or its change log is not
+    /// the one the system followed, as after a change of account: no copy waits for its age.
+    func sweepIfAccountIsGone(_ error: Error, _ domain: NSFileProviderDomain) {
+        if case BeebeebIPCError.daemonUnavailable = error {
+            sweep(domain, olderThan: nil)
+        } else if FileProviderEnumerator.isAnchorExpired(error) {
+            sweep(domain, olderThan: nil)
+        }
+    }
+
+    /// Removes the copies in the system's directory of `domain`, also those of an earlier process, less what is on its way
+    /// in this one. `age` nil: whatever their age.
+    func sweep(_ domain: NSFileProviderDomain, olderThan age: TimeInterval?) {
+        let id = domain.identifier.rawValue
+        if age == nil {
+            lock.lock()
+            let first = waiting.insert(id).inserted
+            lock.unlock()
+            guard first else { return }
+        }
+        sweeps.async { [self] in
+            if age == nil {
+                lock.lock()
+                waiting.remove(id)
+                lock.unlock()
+            }
+            guard let dir = try? NSFileProviderManager(for: domain)?.temporaryDirectoryURL(),
+                  let files = try? FileManager.default.contentsOfDirectory(
+                      at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey]
+                  ) else {
+                return
+            }
+            for file in files where !isOnItsWay(file) {
+                if let age {
+                    let changed = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?
+                        .contentModificationDate
+                    guard let changed, changed < Date(timeIntervalSinceNow: -age) else { continue }
+                }
+                Self.remove(file)
+            }
+        }
+    }
+
+    private func isOnItsWay(_ file: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return copies[file.lastPathComponent]?.onItsWay ?? false
+    }
+
+    /// Only a plain file with a name `XPCBridge.hydrateDestinationURL(for:)` makes: `<item identifier>.<8 hex>`.
+    /// `unlink` never takes a folder and never follows a link.
+    private static func remove(_ file: URL) {
+        guard file.pathExtension.count == 8, file.pathExtension.allSatisfy(\.isHexDigit),
+              (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else {
+            return
+        }
+        _ = file.withUnsafeFileSystemRepresentation { path in path.map { unlink($0) } }
     }
 }
 
@@ -849,6 +968,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 // dm-41/dm-54: an unreachable daemon is NOT an empty container, at the root or below it.
                 // Report a retryable error so the system asks again when the daemon is back.
                 ipc.transientErrors.record(Self.rootListingError() as NSError)
+                HandoffCopies.shared.sweepIfAccountIsGone(BeebeebIPCError.daemonUnavailable, domain)
                 observer.finishEnumeratingWithError(Self.rootListingError())
             } catch {
                 ipc.transientErrors.record(error as NSError)
@@ -1022,6 +1142,7 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
                     )
                 }
             } catch {
+                HandoffCopies.shared.sweepIfAccountIsGone(error, domain)
                 let answer = Self.changesError(error)
                 ipc.transientErrors.record(answer as NSError)
                 observer.finishEnumeratingWithError(answer)
@@ -1115,7 +1236,13 @@ final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             // is unreachable — this call must never block on a dead daemon
             // for long (sendRequest times out at metadataTimeoutSeconds).
             var anchor: String?
-            if let daemonAnchor = try? ipc.syncAnchor() {
+            var daemonAnchor: String?
+            do {
+                daemonAnchor = try ipc.syncAnchor()
+            } catch {
+                HandoffCopies.shared.sweepIfAccountIsGone(error, domain)
+            }
+            if let daemonAnchor {
                 ipc.transientErrors.resolve(in: domain)
                 ExcludedNames.offerAgain(in: domain)
                 // Task 1697 review fix: encode the daemon's raw decimal rowid
