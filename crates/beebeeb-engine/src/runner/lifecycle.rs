@@ -105,9 +105,11 @@ pub struct LoopState {
     /// Held by a tick from its pull to the end of its passes, and by a mid-tick step for its whole run: a change is
     /// never sent while the pull or a reconcile pass reads the rows, and neither starts while one is being sent.
     pub(super) pull: tokio::sync::Mutex<()>,
-    /// The items the pulls beside a queue step changed since a tick last looked (Windows: its placeholder passes run
-    /// for them).
+    /// The items the pulls beside a queue step changed since a tick last looked, and those the tick's own pull changed
+    /// before a step (Windows: the placeholder passes run for them, beside the step and at the end of the tick).
     pub(super) changed_beside: std::sync::atomic::AtomicUsize,
+    /// Held by a look at the keys of the shared folders beside a step: two steps can run side by side, two looks not.
+    pub(super) members: tokio::sync::Mutex<()>,
 }
 
 impl LoopState {

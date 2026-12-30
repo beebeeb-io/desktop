@@ -44,6 +44,11 @@ impl StateDb {
         })?;
         rows.collect()
     }
+    /// Whether anything is queued at all (due, waiting, paused or parked). Reads one row.
+    pub fn anything_queued(&self) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM operation_queue)", [], |row| row.get(0))
+    }
     /// Whether anything is queued (due, waiting, paused or parked) for the item `id`, for an item in the folder `id`, or
     /// into that folder. The folder is matched by path, as the removals match it.
     pub fn has_queued_change_at(&self, id: &str) -> Result<bool> {

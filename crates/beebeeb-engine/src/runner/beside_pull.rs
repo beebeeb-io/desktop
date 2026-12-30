@@ -9,7 +9,7 @@
 //! A pull that applied something tells Finder in the same look, wakes the windows and, on Windows, may run the
 //! placeholder pass over the places it wrote (throttled like a tick's). What a busy bridge gate dropped is carried by
 //! the next look beside the step, and by the loop if the step ends first. The keys and the questions of the shared
-//! folders (`owner_keys/publish.rs`) are looked at in the same look.
+//! folders (`owner_keys/publish.rs`) are looked at as often as a tick does.
 
 use super::live::{GAP_AT_REST, GAP_IN_A_STEP, LIVE_EVERY, LiveLink};
 use super::*;
@@ -92,18 +92,15 @@ impl BesidePull {
         self.pulled.store(true, Ordering::SeqCst);
         match pulled {
             Ok(tick) => {
-                if tick.reached_server {
-                    self.app.wake();
+                // The tick that follows is not told of them a second time.
+                for conflict in &tick.conflicts {
+                    handle_new_conflict(&self.app, conflict);
                 }
+                let mut changed = !tick.conflicts.is_empty() || tick.rebuilt_agreed > 0;
                 let ids = tick.applied_item_ids;
-                if !ids.is_empty() {
-                    self.state.changed_beside.fetch_add(ids.len(), Ordering::SeqCst);
-                    if let Some(status) = self.tracker.note_change_now() {
-                        emit_payload(&self.app, status);
-                    }
-                    self.app.wake();
-                    self.stale_copies().await;
-                }
+                changed |= !ids.is_empty();
+                // This pull looked at the keys of the shared folders as a tick's does.
+                changed |= self.bridge.take_noted_for_members();
                 let mut owed = OwedWorkingSetSignal::owing(Vec::new());
                 owed.take_command_debt();
                 if !ids.is_empty() || owed.is_owing() {
@@ -113,11 +110,14 @@ impl BesidePull {
                         owe_working_set_signal(&owed.ids);
                     }
                 }
-                if self.bridge.maintain_members_after_a_pull_beside(now_secs()).await {
-                    if let Some(status) = self.tracker.note_change_now() {
-                        emit_payload(&self.app, status);
-                    }
+                if changed {
+                    self.lists_changed();
+                } else if tick.reached_server {
                     self.app.wake();
+                }
+                if !ids.is_empty() {
+                    self.state.changed_beside.fetch_add(ids.len(), Ordering::SeqCst);
+                    self.stale_copies().await;
                 }
             }
             Err(error) => {
@@ -127,8 +127,13 @@ impl BesidePull {
     }
 
     async fn pulls(&self, every: Duration, lock: PullLock, mut ended: tokio::sync::watch::Receiver<bool>) {
+        // Windows: what the tick's own pull brought before this step has no placeholder yet, and does not wait for the
+        // timed look.
+        let mut soon = cfg!(target_os = "windows") && self.state.changed_beside.load(Ordering::SeqCst) > 0;
         #[cfg(target_os = "windows")]
-        let mut places = Places::default();
+        let mut places = Places { owed: soon, ..Default::default() };
+        // The tick's pull looked at the keys of the shared folders: the next look is one tick later.
+        let mut members_at = tokio::time::Instant::now() + TICK_INTERVAL;
         let mut told_down = false;
         let mut asked_last = tokio::time::Instant::now();
         // The last look did not get through: the next one comes after `every`, also with the live line open.
@@ -139,7 +144,13 @@ impl BesidePull {
         let mut beside_owed = OwedWorkingSetSignal::owing(Vec::new());
         loop {
             let gap = if self.state.is_busy() { GAP_IN_A_STEP } else { GAP_AT_REST };
-            let every_now = if self.live.is_open() && !missed { every.max(LIVE_EVERY) } else { every };
+            let every_now = if soon {
+                gap.min(every)
+            } else if self.live.is_open() && !missed {
+                every.max(LIVE_EVERY)
+            } else {
+                every
+            };
             // What a busy gate kept owed stays here and goes with the next look; the ask stays as timed.
             tokio::select! {
                 biased;
@@ -147,6 +158,7 @@ impl BesidePull {
                 () = self.live.look_due(asked_last + gap) => {}
                 () = tokio::time::sleep(every_now) => {}
             }
+            soon = false;
             if self.bridge.is_stopping() {
                 break;
             }
@@ -215,38 +227,58 @@ impl BesidePull {
                     continue;
                 }
             };
-            if !ids.is_empty() {
-                self.state.changed_beside.fetch_add(ids.len(), Ordering::SeqCst);
-                tracing::info!(items = ids.len(), "changes of other devices applied beside a queue step");
-                // The windows read their lists again now; while files move a later report says it.
-                if let Some(status) = self.tracker.note_change_now() {
-                    emit_payload(&self.app, status);
-                }
-                self.app.wake();
-                self.stale_copies().await;
-            }
-            // Keys and the questions of the shared folders (`noted`): looked at after a pull beside a step too, under
-            // the same rules as at a tick, so the question comes while the step still runs.
-            if self.bridge.maintain_members_after_a_pull_beside(now_secs()).await {
-                if let Some(status) = self.tracker.note_change_now() {
-                    emit_payload(&self.app, status);
-                }
-                self.app.wake();
-            }
-            // Hand over what commands could not deliver: the pull signals the debt and this pull's ids together, and
-            // clears them only when the signal went well.
+            // Finder first: what comes below reads files and asks Beebeeb for keys. What commands could not deliver goes
+            // along: the pull signals the debt and its own ids together, and clears them only when the signal went well.
             beside_owed.take_command_debt();
             if !ids.is_empty() || beside_owed.is_owing() {
                 signal_owing_beside(self.bridge.db(), &ids, &mut beside_owed);
             }
+            let noted = self.bridge.take_noted_for_members();
+            if noted || !ids.is_empty() {
+                self.lists_changed();
+            }
+            if !ids.is_empty() {
+                self.state.changed_beside.fetch_add(ids.len(), Ordering::SeqCst);
+                tracing::info!(items = ids.len(), "changes of other devices applied beside a queue step");
+                self.stale_copies().await;
+            }
             #[cfg(target_os = "windows")]
             places.after_a_pull(&self.sync_root, !ids.is_empty()).await;
+            if tokio::time::Instant::now() >= members_at {
+                members_at = tokio::time::Instant::now() + TICK_INTERVAL;
+                if self.look_at_members(&mut ended).await {
+                    self.lists_changed();
+                }
+            }
         }
         // A signal still owed when the step ends stays with the loop: the next tick's signal carries it, and the
         // tick's end does not signal what this pull already delivered.
         #[cfg(target_os = "macos")]
         if beside_owed.is_owing() {
             owe_working_set_signal(&beside_owed.ids);
+        }
+    }
+
+    /// The windows read their lists again now; while files move a later report says it.
+    fn lists_changed(&self) {
+        if let Some(status) = self.tracker.note_change_now() {
+            emit_payload(&self.app, status);
+        }
+        self.app.wake();
+    }
+
+    /// The keys and the questions of the shared folders, under the same rules as at a tick, so the question comes while
+    /// the step still runs. One look at a time, given up when the step ends or the engine stops: the tick that follows
+    /// looks again. `true`: something was noted for the person to be asked about.
+    async fn look_at_members(&self, ended: &mut tokio::sync::watch::Receiver<bool>) -> bool {
+        let Ok(_one_look) = self.state.members.try_lock() else {
+            return false;
+        };
+        tokio::select! {
+            biased;
+            _ = ended.wait_for(|over| *over) => false,
+            () = self.stopping() => false,
+            noted = self.bridge.maintain_members_after_a_pull_beside(now_secs()) => noted,
         }
     }
 
