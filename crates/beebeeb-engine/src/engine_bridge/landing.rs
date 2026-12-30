@@ -114,9 +114,9 @@ pub struct VersionConflictEntry {
 
 /// Task 2190 (plan §3.3, D4): the name of the "Keep both" copy, `{stem} ({device}, HH.MM){ext}`.
 /// While that is taken, it becomes `{stem} ({device}, HH.MM) 2{ext}`, then ` 3`, and so on. It is
-/// never a name in `taken` (the parent's names, lowercased). The time uses a dot, not D4's colon:
-/// a `:` in a Mac file name shows as `/` in Finder, which is why 1887's kept folders use dots too. A
-/// leading dot (`.env`) is not an extension.
+/// never a name in `taken` (the parent's names, lowercased). The time takes a dot for every colon given in `hhmm`,
+/// on every system: Windows refuses a `:` in a name, and a `:` in a Mac file name shows as `/` in Finder, which is
+/// why 1887's kept folders use dots too. A leading dot (`.env`) is not an extension.
 ///
 /// Review-169 F3: the whole name fits the file-name limit, as a kept file's does
 /// ([`crate::sign_out::kept_names`]'s `with_suffix`, 255 bytes): the stem is cut at a character boundary,
@@ -127,6 +127,7 @@ pub struct VersionConflictEntry {
 /// the whole name.
 pub fn keep_both_name(original: &str, device: &str, hhmm: &str, taken: &std::collections::HashSet<String>) -> String {
     let device = crate::sign_out::kept_names::prefix_within(device, KEEP_BOTH_DEVICE_MAX_BYTES);
+    let hhmm = hhmm.replace(':', ".");
     let mut counter = 1u32;
     loop {
         let suffix = if counter == 1 {
@@ -144,6 +145,47 @@ pub fn keep_both_name(original: &str, device: &str, hhmm: &str, taken: &std::col
         }
         counter += 1;
     }
+}
+
+/// Whether `name` is a copy one of our rules made ([`keep_both_name`], the merge label of a backup, and the copies
+/// made before the time took a dot): its last part before the extension (or its whole name, for an unfinished name)
+/// ends in ` ({device}, HH:MM)` or ` ({device}, HH.MM)`, with an optional ` N` counter. Old copies keep their colon;
+/// both signs are recognised here.
+pub fn is_kept_copy_name(name: &str) -> bool {
+    if has_kept_copy_tail(name) {
+        return true;
+    }
+    match name.rfind('.') {
+        Some(0) | None => false,
+        Some(dot) => has_kept_copy_tail(&name[..dot]),
+    }
+}
+
+fn has_kept_copy_tail(text: &str) -> bool {
+    let core = match text.rsplit_once(' ') {
+        Some((before, last))
+            if before.ends_with(')') && !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            before
+        }
+        _ => text,
+    };
+    let Some(inner) = core.strip_suffix(')') else {
+        return false;
+    };
+    let Some(open) = inner.rfind(" (") else {
+        return false;
+    };
+    let Some((_, time)) = inner[open + 2..].rsplit_once(", ") else {
+        return false;
+    };
+    let bytes = time.as_bytes();
+    bytes.len() == 5
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && (bytes[2] == b':' || bytes[2] == b'.')
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
 }
 
 pub fn version_conflict_feed_from_db(db: &StateDb) -> anyhow::Result<Vec<VersionConflictEntry>> {
@@ -1500,5 +1542,33 @@ mod windows_cf {
         assert_eq!(r.names(), ["same.txt"], "no copy is made");
         r.trash("aaaa0000-0000-4000-8000-00000000a283");
         assert!(r.names().is_empty(), "the row's own entry is removed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The time in a copy's name is a dot for every colon, so the same name is taken on every system.
+    #[test]
+    fn a_copy_name_takes_a_dot_for_every_colon_of_the_time() {
+        let none = std::collections::HashSet::new();
+        assert_eq!(keep_both_name("Plan.docx", "PC", "08:42", &none), "Plan (PC, 08.42).docx");
+        assert_eq!(keep_both_name("Plan.docx", "PC", "08.42", &none), "Plan (PC, 08.42).docx");
+        assert_eq!(keep_both_name("gear.part", "PC", "08:42", &none), "gear.part (PC, 08.42)");
+    }
+
+    /// A copy made before keeps its colon and is still known as one of ours, as is a copy with a dot.
+    #[test]
+    fn a_copy_name_with_either_sign_is_known_as_ours() {
+        assert!(is_kept_copy_name("Plan (PC, 08.42).docx"));
+        assert!(is_kept_copy_name("Plan (PC, 08:42).docx"));
+        assert!(is_kept_copy_name("Plan (PC, 08:42) 2.docx"));
+        assert!(is_kept_copy_name("gear.part (PC, 08:42)"));
+        assert!(is_kept_copy_name("README (PC, 08.42)"));
+        assert!(!is_kept_copy_name("Plan.docx"));
+        assert!(!is_kept_copy_name("Plan (final).docx"));
+        assert!(!is_kept_copy_name("Note (PC, 08.4).docx"));
+        assert!(!is_kept_copy_name("Note (PC, 0842).docx"));
     }
 }

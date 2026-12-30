@@ -179,7 +179,8 @@ pub const FROM_THIS_PC_SYNC_OFF: &str = concat!(
     " \u{00B7} sync is off, Beebeeb may have a newer version"
 );
 /// What the line says for the version Beebeeb has of a file whose copy on this PC could not be confirmed as that
-/// version (older, or of a version not known: `LocalCopy::Behind`).
+/// version (older, or of a version not known: `LocalCopy::Behind`). A new item with no file on the disk yet has no
+/// copy on this PC to speak of and keeps the plain line (`Origin::Beebeeb`).
 pub const FROM_BEEBEEB_UNCONFIRMED_HERE: &str = concat!(
     "The version in Beebeeb, decrypted on ",
     beebeeb_engine::device_word!(),
@@ -336,3 +337,28 @@ pub fn window(
 #[cfg(test)]
 #[path = "chrome_icon_tests.rs"]
 mod icon_tests;
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+    use super::super::source::Origin;
+
+    fn plain() -> Status {
+        Status {
+            dot: Dot::Green,
+            text: "Decrypted on this PC".into(),
+            details: String::new(),
+        }
+    }
+
+    /// A new file never placed says nothing of this PC's copy; a placed copy that is behind says it could not be confirmed.
+    #[test]
+    fn a_new_file_has_no_words_of_this_pcs_copy_and_a_behind_one_does() {
+        let fresh = origin_status(Origin::Beebeeb, true, &plain());
+        assert_eq!(fresh.text, "Decrypted on this PC");
+        assert_eq!(fresh.dot, Dot::Green);
+        let behind = origin_status(Origin::BeebeebUnconfirmedHere, true, &plain());
+        assert_eq!(behind.text, FROM_BEEBEEB_UNCONFIRMED_HERE);
+        assert_eq!(behind.dot, Dot::Warn);
+    }
+}
