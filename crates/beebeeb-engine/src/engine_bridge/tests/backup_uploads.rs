@@ -832,7 +832,7 @@ async fn turning_off_a_backup_source_leaves_no_plan_folder() {
 
     crate::state_paths::STATE_DIR_OVERRIDE
         .scope(state.path().to_path_buf(), async {
-            crate::engine_bridge::upload_goes_on::forget_gone(&crate::identity::REAL, &bridge.db);
+            crate::engine_bridge::upload_goes_on::forget_gone(&crate::identity::TEST, &bridge.db);
             assert!(!orphan.exists(), "a folder without an op goes");
             assert!(live.exists(), "the folder of a live op stays");
             assert_eq!(

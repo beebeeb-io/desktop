@@ -807,6 +807,7 @@ mod tests {
         std::fs::write(&staged, b"queued text").unwrap();
         seed_save(&bridge, "w1", &staged.to_string_lossy(), None);
         let dest = dir.path().join("place").join("notes.txt");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         assert_eq!(
             bridge.serve_hydrate(FILE, &dest, &[dir.path()], None).await.unwrap(),
             HydrateSource::Queue
@@ -865,6 +866,7 @@ mod tests {
             Some(serde_json::json!({"staged_seal": "office-v1"})),
         );
         let dest = dir.path().join("place").join("notes.docx");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         assert_eq!(
             bridge.serve_hydrate(FILE, &dest, &[dir.path()], None).await.unwrap(),
             HydrateSource::Queue
@@ -910,6 +912,7 @@ mod tests {
             Some(serde_json::json!({"staged_seal": "office-v1"})),
         );
         let dest = dir.path().join("place").join("notes.docx");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         let result = bridge.serve_hydrate(FILE, &dest, &[dir.path()], None).await;
         assert!(result.is_err());
         assert!(!dest.exists(), "never the sealed bytes");
@@ -925,6 +928,7 @@ mod tests {
         std::fs::write(&staged, b"first save").unwrap();
         seed_save(&bridge, "w1", &staged.to_string_lossy(), None);
         let dest = dir.path().join("place").join("notes.txt");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         bridge.serve_hydrate(FILE, &dest, &[dir.path()], None).await.unwrap();
         // A later save replaced the place's record before w1's landing.
         assert!(

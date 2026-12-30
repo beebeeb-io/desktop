@@ -1367,7 +1367,13 @@ mod tests {
         let dir2 = tempfile::tempdir().unwrap();
         let db2 = db_with_row(&dir2);
         let outcome2 = db2
-            .apply_landing(&landing("w1", true), &rekey)
+            .apply_landing(
+                &LandingInput {
+                    completed_payload_hash: Some("plain-hash"),
+                    ..landing("w1", true)
+                },
+                &rekey,
+            )
             .unwrap()
             .expect("the op lands");
         assert!(!outcome2.place_held_the_write);

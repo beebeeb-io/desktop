@@ -492,14 +492,14 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             "account-kept-keys",
             &self.engine,
             &self.answers,
-            self.work(move |engine| {
+            move |engine: &Engine<C>| {
                 let before = stamp(engine);
                 let count = engine.other_accounts_with_a_key();
                 Answer::KeptKeys {
                     made_for: still(engine, before).filter(|_| count.is_some()),
                     count,
                 }
-            }),
+            },
             move || Answer::KeptKeys {
                 made_for: Some(asked_as),
                 count: None,

@@ -414,9 +414,9 @@ pub(super) fn forget_ended(identity: &'static crate::identity::EngineIdentity, d
     ONCE.call_once(|| forget_gone(identity, db));
 }
 
-/// The most the sealed pieces of one upload take on the disk: one for each lane (the pieces on their way).
+/// The most the sealed pieces of one upload take on the disk: one for each lane, and two more.
 fn room(chunk_size_bytes: i64) -> u64 {
-    UPLOAD_LANES as u64 * (chunk_size_bytes.max(0) as u64 + 28)
+    (UPLOAD_LANES as u64 + 2) * (chunk_size_bytes.max(0) as u64 + 28)
 }
 
 /// Whether the disk of `dir`, which is there, has room for the pieces. A disk that does not say is taken to have it.
