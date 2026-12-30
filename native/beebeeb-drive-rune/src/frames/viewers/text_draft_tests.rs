@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::super::source::{FixtureViewerSource, KeptText, OpenError, OpenFile, SaveOutcome, ViewerSource, board};
+use super::super::Dialog;
 use super::super::unsaved_guard::{Then, ask, drop_for_good, holds};
 use super::*;
 use crate::shell::app::{Event, GateState};
@@ -309,4 +310,83 @@ fn a_lock_marks_this_windows_draft_and_a_sign_out_drops_it() {
     super::super::end_session(&mut state, true);
     assert!(state.viewer.own_text_draft.is_none(), "it goes with the account");
     assert!(state.viewer.place.is_none(), "and so does the place");
+}
+
+/// A note open in its editor with a typed word, over a source that does not hold it across a lock.
+fn typed_in_a_note() -> (crate::State, Rc<Seen>) {
+    let mut state = crate::init();
+    let (source, seen) = source(None);
+    assert!(super::super::open_from(&mut state, source, board::NOTES));
+    let ui = state.viewer.ui.as_mut().expect("the note is open");
+    ui.edit();
+    ui.editor.as_mut().expect("the editor").edit.text.push_str("typed");
+    (state, seen)
+}
+
+/// The lock as the shell's polls see it, a few of them, and the unlock.
+fn lock_and_unlock(state: &mut crate::State) {
+    crate::shell::host::dispatch(state, Event::Gate(GateState::Locked));
+    super::super::sync(state);
+    super::super::lock_covers(state);
+    for _ in 0..3 {
+        super::super::sync(state);
+    }
+    crate::shell::host::dispatch(state, Event::Gate(GateState::Ready));
+    super::super::sync(state);
+}
+
+/// A lock and an unlock ask nothing: the words and the line are there. Back asks, and the file stays under it.
+#[test]
+fn a_text_with_changes_comes_back_after_a_lock_without_a_question() {
+    let (mut state, seen) = typed_in_a_note();
+    super::super::place::set_editor_scroll_for_test(7);
+    lock_and_unlock(&mut state);
+    let ui = state.viewer.ui.as_ref().expect("the editor is back");
+    assert!(ui.dialog.is_none(), "nothing is asked");
+    assert!(ui.editor.as_ref().is_some_and(|editor| editor.edit.text.ends_with("typed")));
+    assert_eq!(ui.text_top, Some(7), "the line that was at the top");
+    assert!(ui.caret_to_show);
+    assert!(!seen.calls.borrow().iter().any(|call| call.starts_with("discard") || call == "end"));
+
+    crate::shell::host::dispatch(&mut state, Event::Escape);
+    super::super::sync(&mut state);
+    let ui = state.viewer.ui.as_ref().expect("the file stays under the question");
+    assert!(matches!(ui.dialog, Some(Dialog::Unsaved)), "Back asks");
+    assert_eq!(super::super::route_item(&state).as_deref(), Some(board::NOTES));
+}
+
+/// The text's content went with the lock before the shell saw its edge: the line at the top is the one kept with it.
+#[test]
+fn a_text_whose_content_went_at_the_lock_keeps_its_line() {
+    use super::super::place::{Place, set_editor_scroll_for_test};
+    let (mut state, _) = typed_in_a_note();
+    let ui = state.viewer.ui.as_mut().expect("the note is open");
+    ui.file.body = Body::Stopped(super::super::source::Stopped::SessionChanged);
+    ui.place = Some(Place::Text { editing: true, caret_line: 9, caret_column: 0, first_line: 5 });
+    set_editor_scroll_for_test(0);
+    lock_and_unlock(&mut state);
+    let ui = state.viewer.ui.as_ref().expect("the editor is back");
+    assert!(ui.dirty() && ui.dialog.is_none());
+    assert_eq!(ui.text_top, Some(5));
+}
+
+/// A question that was open at the lock is open after it.
+#[test]
+fn a_question_open_before_a_lock_is_open_after_it() {
+    let (mut state, _) = typed_in_a_note();
+    assert!(state.viewer.ui.as_mut().is_some_and(|ui| ui.hold_for_changes()));
+    lock_and_unlock(&mut state);
+    let ui = state.viewer.ui.as_ref().expect("the editor is back");
+    assert!(ui.dirty() && matches!(ui.dialog, Some(Dialog::Unsaved)));
+}
+
+/// Another account after the lock sees nothing of the text.
+#[test]
+fn another_account_after_a_lock_sees_nothing_of_the_text() {
+    let (mut state, _) = typed_in_a_note();
+    crate::shell::host::dispatch(&mut state, Event::Gate(GateState::Locked));
+    super::super::sync(&mut state);
+    super::super::lock_covers(&mut state);
+    super::super::end_session(&mut state, true);
+    assert!(state.viewer.ui.is_none() && state.viewer.own_text_draft.is_none() && state.viewer.place.is_none());
 }

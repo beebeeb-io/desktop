@@ -168,13 +168,15 @@ fn a_sign_out_takes_the_edit_and_its_text() {
 }
 
 /// A lock that closes the vault (the key leaves memory; the master key opens it again), the same account: the
-/// edit kept open across it is saved after the unlock too.
+/// edit kept open across it asks nothing, and is saved after the unlock too. Back asks, as always.
 #[test]
 fn an_edit_kept_across_a_closed_vault_is_saved_after_the_phrase_opens_it() {
     let mut w = signed_in_editing("edit-vault");
     w.engine.lock();
     w.settle();
     assert!(!w.drawn().contains(TYPED));
+    let asks = |w: &Window| w.rt.state.viewer.ui.as_ref().is_some_and(|ui| ui.dialog.is_some());
+    assert!(!asks(&w), "nothing is asked behind the lock");
     w.engine
         .unlock_with_phrase(Zeroizing::new(TEST_PHRASE.to_string()))
         .expect("the phrase unlocks");
@@ -183,6 +185,14 @@ fn an_edit_kept_across_a_closed_vault_is_saved_after_the_phrase_opens_it() {
         w.rt.state.viewer.ui.as_ref().is_some_and(|ui| ui.dirty()),
         "the same account back: the edit is still there"
     );
+    assert!(!asks(&w), "nothing is asked after the unlock");
+    w.rt.update(|s, _| {
+        host::dispatch(s, Event::Escape);
+    });
+    w.settle();
+    assert!(asks(&w), "Back asks");
+    assert_eq!(w.route_item().as_deref(), Some(NOTE), "the text stays under the question");
+    w.rt.update(|s, _| s.viewer.ui.as_mut().expect("the edit").keep_editing());
     w.save();
     w.frames_until("the save was not stored", |w| !w.stored_saves().is_empty());
     assert_eq!(w.stored_saves(), [Some(3)]);
