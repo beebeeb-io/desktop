@@ -203,16 +203,6 @@ pub(super) fn restore_backup(
     )
 }
 
-/// [`restore_backup`] with a fingerprint already taken (the retry checks it against the session's).
-pub(super) fn restore_backup_in(
-    dir: PathBuf,
-    session: &BackupUploadResume,
-    payload: &Path,
-    fingerprint: &beebeeb_backup::Fingerprint,
-) -> Option<GoesOn> {
-    restore_backup(dir, session, payload, fingerprint)
-}
-
 fn restore_with(
     dir: PathBuf,
     upload_session_id: &str,

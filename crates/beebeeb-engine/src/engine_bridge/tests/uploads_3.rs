@@ -275,6 +275,8 @@ pub(super) enum ResumeMockMode {
     HangOnceThenSessionGone,
     /// Nothing hangs: every session accepts every chunk.
     Plain,
+    /// As [`Plain`](Self::Plain), and a session that is asked for is there.
+    Live,
     /// Nothing hangs. The first `complete` completes the upload and loses its answer (500); every
     /// later one answers as the server's idempotent repeat does (`already_completed`, no name).
     CompleteLostOnce,
@@ -397,6 +399,9 @@ fn resumable_mock_response(
                 None,
                 http_json("404 Not Found", serde_json::json!({ "error": "not found" })),
             );
+        }
+        if method == "POST" && action == "heartbeat" && mode == ResumeMockMode::Live {
+            return (None, http_json("200 OK", serde_json::json!({ "alive": true })));
         }
         if method == "PUT" && action == "chunks" {
             let index: u32 = parts.next().unwrap_or("0").parse().unwrap();

@@ -853,3 +853,127 @@ async fn turning_off_a_backup_source_leaves_no_plan_folder() {
     );
     assert_eq!(source_state(&source), before, "the source is never written");
 }
+
+/// A backup with two of its four chunks at the server when the program stopped goes on from its plan: only the other
+/// two are sent, the version opens whole, and the person's file is as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_goes_on_after_a_restart_and_is_recorded_once() {
+    const PIECE: usize = 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let plain: Vec<u8> = (0..4 * PIECE).map(|byte| (byte % 251) as u8).collect();
+    let source = person_file(dir.path(), "film.bin", &plain);
+    let before = source_state(&source);
+    let server = ResumableUploadMock::start(ResumeMockMode::Live);
+    let (bridge, sync_root) = backup_bridge(dir.path(), server.base_url.clone(), ALICE);
+    let op_id = enqueue(&bridge, &source);
+    let file_id = bridge.db.backup_upload_op(&op_id).unwrap().expect("the op is queued").file_id;
+
+    let session = crate::state_db::BackupUploadResume {
+        op_id: op_id.clone(),
+        server_file_id: file_id.clone(),
+        upload_session_id: "session-1".into(),
+        object_version_id: "object-init-1".into(),
+        chunk_size_bytes: PIECE as i64,
+        chunk_count: 4,
+        acked_chunks: 0,
+        chunk_format: beebeeb_core::chunk_stream::ChunkFormat::V2.as_u8(),
+        fingerprint: beebeeb_backup::fingerprint(&source).unwrap(),
+    };
+    bridge
+        .db
+        .hold_lock_for_test()
+        .execute(
+            "INSERT INTO backup_upload_resume (
+                op_id, server_file_id, upload_session_id, object_version_id, chunk_size_bytes, chunk_count,
+                acked_chunks, chunk_format, source_size, source_modified_ms, source_file_id, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
+            rusqlite::params![
+                session.op_id,
+                session.server_file_id,
+                session.upload_session_id,
+                session.object_version_id,
+                session.chunk_size_bytes,
+                session.chunk_count,
+                session.acked_chunks,
+                session.chunk_format,
+                session.fingerprint.size as i64,
+                session.fingerprint.modified_ms,
+                session.fingerprint.file_id.map(|id| id.to_string()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        bridge.db.backup_upload_resume(&op_id).unwrap().as_ref(),
+        Some(&session),
+        "precondition: the session is read back as it was opened"
+    );
+
+    // Chunks 0 to 2 were sealed, and the server has 0 and 1.
+    let (key, record, _) = owned_material(&bridge.db, bridge.api.master_key(), &file_id).unwrap();
+    let name_key = beebeeb_core::kdf::FileKey::from_bytes(*key.as_bytes());
+    let mut writer = beebeeb_core::chunk_stream::ChunkEncryptor::from_reader_with_file_key(
+        key,
+        &file_id,
+        plain.len() as u64,
+        PIECE as u64,
+        std::fs::File::open(&source).unwrap(),
+    )
+    .unwrap()
+    .with_recorded_pin(record.format)
+    .unwrap();
+    let plan_dir = state.path().join("going-out").join(format!("backup-{op_id}"));
+    let mut plan = crate::engine_bridge::upload_goes_on::start_backup_in(plan_dir.clone(), &session, &source)
+        .expect("the plan is made");
+    let mut frames: Vec<Vec<u8>> = (0..3)
+        .map(|index| plan.frame(index, &mut writer, None).unwrap())
+        .collect();
+    let name = upload_v2::seal_completion_name(
+        &bridge.db, &file_id, &writer, &name_key, record, true, "film.bin", None, None,
+    )
+    .unwrap();
+    bridge.db.set_backup_upload_completion_name(&op_id, &name).unwrap();
+    plan.landed(0);
+    plan.landed(1);
+    bridge.db.set_backup_upload_resume_acked(&op_id, 2).unwrap();
+    drop(plan);
+
+    let outcome = crate::state_paths::STATE_DIR_OVERRIDE
+        .scope(state.path().to_path_buf(), bridge.process_due_operations(&sync_root, 200))
+        .await
+        .unwrap();
+    assert_eq!(outcome.completed_op_ids, vec![op_id.clone()], "the backup goes on and lands");
+    assert_eq!(backup_ops(&bridge), 0);
+    assert_eq!(bridge.db.backup_records("pictures").unwrap().len(), 1, "recorded once");
+    assert!(bridge.db.backup_upload_resume(&op_id).unwrap().is_none());
+
+    let requests = server.finish();
+    assert_eq!(count_requests(&requests, "POST", "/api/v1/uploads/init"), 0, "no new session");
+    assert!(!requests.iter().any(|r| r.path.ends_with("/upload/abandon")));
+    let mut sent: Vec<(String, Vec<u8>)> = requests
+        .iter()
+        .filter(|r| r.method == "PUT" && r.path.contains("/chunks/"))
+        .map(|r| (r.path.clone(), r.body.clone()))
+        .collect();
+    sent.sort();
+    assert_eq!(
+        sent.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
+        ["/api/v1/uploads/session-1/chunks/2", "/api/v1/uploads/session-1/chunks/3"],
+        "only the chunks the server does not have"
+    );
+    assert_eq!(sent[0].1, frames[2], "a chunk that was sealed before goes out as the same bytes");
+    assert_eq!(count_requests(&requests, "POST", "/api/v1/uploads/session-1/complete"), 1);
+
+    // The four chunks together are one version that opens whole.
+    frames.push(sent[1].1.clone());
+    let (published, _) = uploaded_record(&requests, &name_key);
+    let mut reader = published.decryptor(name_key, &file_id);
+    let mut opened = Vec::new();
+    for frame in &frames {
+        opened.extend_from_slice(&reader.push_frame(frame).expect("a chunk opens").data);
+    }
+    reader.finish().expect("the version is whole");
+    assert_eq!(opened, plain);
+    assert!(!plan_dir.exists(), "a finished backup leaves no plan folder");
+    assert_eq!(source_state(&source), before, "the source is never written");
+}

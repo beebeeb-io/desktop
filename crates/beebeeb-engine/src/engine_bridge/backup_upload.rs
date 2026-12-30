@@ -353,7 +353,7 @@ impl EngineBridge {
                             let path = op.source_path.clone();
                             let fingerprint = before;
                             restored = tokio::task::spawn_blocking(move || {
-                                super::upload_goes_on::restore_backup_in(dir, &session, &path, &fingerprint)
+                                super::upload_goes_on::restore_backup(dir, &session, &path, &fingerprint)
                             })
                             .await
                             .ok()
@@ -367,8 +367,8 @@ impl EngineBridge {
                             chunk_count = previous.chunk_count,
                             "backup: going on where the persisted session and its plan were"
                         );
+                        // Its completion name stays stored: `send_backup_chunks` takes it for the chunks that follow.
                         going_on = restored;
-                        stored_completion_name = stored_name;
                         Some(previous)
                     } else if previous.server_file_id == op.file_id
                         && self.abandon_backup_session(&previous).await?
@@ -603,12 +603,22 @@ impl EngineBridge {
         let mut fresh_digest = None;
         let mut resumed_state = None;
         let mut writer = if restored {
-            let plan = going_on
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("a backup upload that goes on lost its plan"))?;
-            let (reader, state) = HashingSeekReader::new(file);
+            let lost = || anyhow::anyhow!("a backup upload that goes on lost its plan");
+            let sealed = going_on.as_ref().map(|plan| plan.sealed_chunks()).ok_or_else(lost)?;
+            let (mut reader, state) = HashingSeekReader::new(file);
             resumed_state = state;
-            plan.writer_with(file_key, reader)?
+            // What was sealed before can be many gigabytes: the digest reads it on a blocking thread, before a lane
+            // waits for a chunk.
+            let from = sealed.saturating_mul(chunk_size).min(total);
+            let reader = tokio::task::spawn_blocking(move || {
+                reader.seek(std::io::SeekFrom::Start(from))?;
+                reader.catch_up()?;
+                Ok::<_, std::io::Error>(reader)
+            })
+            .await
+            .map_err(anyhow::Error::new)?
+            .map_err(anyhow::Error::new)?;
+            going_on.as_ref().ok_or_else(lost)?.writer_with(file_key, reader)?
         } else {
             let (file, read) = crate::backup::content_seen::DigestingReader::new(file);
             fresh_digest = Some(read);
