@@ -787,6 +787,10 @@ pub fn dispatch_local_create_verdict(
             // Nothing is queued for the received file itself; the next look finds it agreed and the copy as a new file.
             return ScanDispatch::NotQueued;
         }
+        // What a stop of the computer cut short is not the person's change.
+        if target.file_id.as_deref().is_some_and(|id| held_before_sending(bridge, sync_root, id)) {
+            return ScanDispatch::NotQueued;
+        }
         return match bridge.queue_finder_modify(target) {
             Ok(FinderWriteOutcome::Queued { op_id, .. }) => {
                 tracing::info!(op_id = %op_id, size, nested, source, "upload driver: queued an edit of a synced file for encrypted upload");

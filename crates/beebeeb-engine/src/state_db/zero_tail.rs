@@ -229,6 +229,25 @@ impl StateDb {
         )
     }
 
+    /// The line for `file_id` in `sent_while_open`; `None` without one. One row, by its key.
+    pub fn sent_while_open_of(&self, file_id: &str) -> Result<Option<SentWhileOpen>> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.query_row(
+            "SELECT file_id, version, size_bytes, modified_ticks, sent_at FROM sent_while_open WHERE file_id = ?1",
+            params![file_id],
+            |row| {
+                Ok(SentWhileOpen {
+                    file_id: row.get(0)?,
+                    version: row.get(1)?,
+                    size_bytes: row.get(2)?,
+                    modified_ticks: row.get(3)?,
+                    sent_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+    }
+
     /// Every line of `sent_while_open`, in file id order.
     pub fn sent_while_open(&self) -> Result<Vec<SentWhileOpen>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -434,6 +453,9 @@ mod tests {
         // The same send again is the same line.
         db.record_sent_while_open(&line("a", 2, 1200)).unwrap();
         assert!(db.sent_while_open().unwrap().contains(&line("a", 2, 1100)));
+        // One file's line alone, by its id.
+        assert_eq!(db.sent_while_open_of("a").unwrap(), Some(line("a", 2, 1100)));
+        assert_eq!(db.sent_while_open_of("nobody").unwrap(), None);
         // The line goes when the file is marked in sync, a newer save takes its place, or it is looked at.
         assert!(db.forget_sent_while_open("a").unwrap());
         assert!(!db.forget_sent_while_open("a").unwrap());
