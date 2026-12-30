@@ -264,7 +264,7 @@ impl EngineBridge {
         // a fresh session: a new writer has a new version id, and its frames never join an older
         // stream's, v1 (a session a build before v2 opened) or v2 (`upload_v2::resume_step`). The exception is a large
         // upload whose plan is on disk: core's writer goes on with the same version (`upload_goes_on`).
-        // W292: one attempt may open two sessions if a direct session gives up: the first is abandoned
+        // One attempt may open two sessions if a direct session gives up: the first is abandoned
         // before the second opens, so a file never has two sessions at the same time.
         'session: loop {
         super::upload_goes_on::forget_ended(self.identity, &self.db);
@@ -441,7 +441,7 @@ impl EngineBridge {
                         Err(error) => return Err(error),
                     }
                 }
-                // W292: a file of 64 MiB and more asks for direct transfer (straight to storage) at its init, when
+                // A file of 64 MiB and more asks for direct transfer (straight to storage) at its init, when
                 // the server offers it, it is not of a share, and this op did not give it up earlier in this run.
                 // The server's answer decides the session's way, stored with the session: it never changes its way.
                 let direct = super::meta::upload_asks_direct(
@@ -535,7 +535,7 @@ impl EngineBridge {
             Ok(completed) => Ok(completed),
             Err(error) => {
                 let error = land_error_to_anyhow(error);
-                // W292: a direct session gave up part-way. The op notes that it goes over the API, the session is
+                // A direct session gave up part-way. The op notes that it goes over the API, the session is
                 // abandoned (its plan on disk is forgotten with it), and the same attempt opens a new session from
                 // the first part. It counts as no failed try. A replacement's session is ended at the server too: a
                 // file has one upload in flight.
@@ -1319,7 +1319,7 @@ impl EngineBridge {
             .await
             .map_err(EngineError::from)?;
         if session.direct {
-            // W292: one line per direct file at its end, none per part.
+            // One line per direct file at its end, none per part.
             tracing::info!(
                 op_id = %op.op_id,
                 parts = chunk_count,

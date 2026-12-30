@@ -1325,7 +1325,7 @@ mod tests {
         }
     }
 
-    /// W286: a fetch's place record is found by `land_write_conn`, so `place_written` is true and the hash, version
+    /// A fetch's place record is found by `land_write_conn`, so `place_written` is true and the hash, version
     /// and "only here" note come out as for a save that wrote the place.
     #[test]
     fn a_fetched_record_lands_as_a_save_that_wrote_the_place() {

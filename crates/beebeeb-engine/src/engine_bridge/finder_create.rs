@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// W286: hashes the plain bytes as `write_hydrated_from_reader` takes them, so the place's record names what was
+/// Hashes the plain bytes as `write_hydrated_from_reader` takes them, so the place's record names what was
 /// written without reading it again.
 struct HashingReader<R> {
     inner: R,
@@ -496,7 +496,7 @@ impl EngineBridge {
                 }
                 Err(e) => return Err(e.into()),
             };
-            // W286: a sealed Office save is opened in memory and the place gets its plain document, as every other
+            // A sealed Office save is opened in memory and the place gets its plain document, as every other
             // file there; plaintext lives only in memory until the write and at `dest` after it. If the copy does
             // not open (a lock, a wrong hash) the error goes back and the system asks again: never the sealed bytes.
             let (hash, bytes, hashed) = if sealed {
@@ -524,7 +524,7 @@ impl EngineBridge {
                 let (hash, hashed) = reader.finish();
                 (hash, bytes, hashed)
             };
-            // W286: the bytes are at `dest`: one place_writes record for the file with this write id and the SHA-256
+            // The bytes are at `dest`: one place_writes record for the file with this write id and the SHA-256
             // and size hashed while writing, so the landing finds its copy was the place's.
             let fetched = crate::state_db::PlaceWrite {
                 file_id: file_id.clone(),
@@ -798,7 +798,7 @@ mod tests {
         z
     }
 
-    /// W286: a waiting text save is fetched from its staged copy, the place's record names what was written, and the
+    /// A waiting text save is fetched from its staged copy, the place's record names what was written, and the
     /// landing knows the place held that save: the row is not behind.
     #[tokio::test]
     async fn a_waiting_text_save_is_fetched_and_its_landing_leaves_the_row_not_behind() {
@@ -829,7 +829,7 @@ mod tests {
         );
     }
 
-    /// W286: a sealed Office save is fetched as the plain document (a zip at the place), its landing knows the copy,
+    /// A sealed Office save is fetched as the plain document (a zip at the place), its landing knows the copy,
     /// and the record holds the plain hash, never the sealed bytes.
     #[tokio::test]
     async fn a_waiting_sealed_office_save_is_fetched_as_the_plain_zip_it_is() {
@@ -893,7 +893,7 @@ mod tests {
         );
     }
 
-    /// W286: a sealed copy that does not open (a wrong hash) goes back as an error and nothing is written to the
+    /// A sealed copy that does not open (a wrong hash) goes back as an error and nothing is written to the
     /// place: the system asks again, and the sealed bytes never arrive there.
     #[tokio::test]
     async fn a_sealed_copy_that_does_not_open_leaves_the_place_untouched() {
@@ -919,7 +919,7 @@ mod tests {
         assert_eq!(bridge.db.place_write(FILE).unwrap(), None, "no record before bytes are there");
     }
 
-    /// W286: a second save between the fetch and the landing leaves the row behind, as now: the place's record names
+    /// A second save between the fetch and the landing leaves the row behind, as now: the place's record names
     /// the later write, so the earlier landing does not take it as the place's bytes.
     #[tokio::test]
     async fn a_second_save_between_the_fetch_and_the_landing_leaves_the_row_behind() {

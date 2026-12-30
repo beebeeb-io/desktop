@@ -1,4 +1,4 @@
-//! W292: a large file goes straight to storage where the server offers it.
+//! A large file goes straight to storage where the server offers it.
 //!
 //! A file of 64 MiB and more asks for direct transfer at its init; the server's answer decides the
 //! session's way (`UploadResume.direct`). A direct session sends every part with `upload_part_direct`

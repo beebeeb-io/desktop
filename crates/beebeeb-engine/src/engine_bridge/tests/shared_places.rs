@@ -1545,7 +1545,7 @@ async fn what_is_in_a_folder_shared_on_its_own_has_not_ended() {
 }
 
 
-// ---- W295: a look through a shared folder asks only for the folders that changed ----
+// ---- A look through a shared folder asks only for the folders that changed ----
 
 mod digest_look {
     use super::*;

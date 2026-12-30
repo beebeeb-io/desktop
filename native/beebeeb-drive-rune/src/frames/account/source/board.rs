@@ -53,7 +53,7 @@ pub struct BoardAccount {
     marks: Vec<(CallKind, u64)>,
     /// A sign-out that answered `Pending`: all apps or this one, and the polls until its answer.
     signing_out: Option<(bool, u32)>,
-    /// How many accounts other than this one keep a key here (W285); `None`: not known.
+    /// How many accounts other than this one keep a key here; `None`: not known.
     kept_keys: Option<usize>,
     /// A removal leaves a key behind: the row's place says so.
     kept_keys_stay: bool,

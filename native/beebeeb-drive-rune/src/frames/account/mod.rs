@@ -230,7 +230,7 @@ pub enum Dialog {
     DeletionPassword(delete::DeletionAsk),
     /// Before a deletion is asked for: only the person can stop a plan a store renews. "I know, go on" asks for it.
     StoreRenewal,
-    /// Remove the keys other accounts kept on this computer (W285): how many accounts they are for.
+    /// Remove the keys other accounts kept on this computer: how many accounts they are for.
     RemoveKeptKeys(usize),
 }
 

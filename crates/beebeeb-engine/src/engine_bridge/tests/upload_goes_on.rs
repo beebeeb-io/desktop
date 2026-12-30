@@ -246,7 +246,7 @@ fn the_plan_holds_no_key() {
     assert!(!plan.contains("words of the film"));
 }
 
-/// W298: a backup half sent, stopped, goes on at that half and lands once.
+/// A backup half sent, stopped, goes on at that half and lands once.
 #[test]
 fn a_backup_goes_on_after_a_quit_and_lands_once() {
     let upload = backup_upload();
@@ -293,7 +293,7 @@ fn a_backup_goes_on_after_a_quit_and_lands_once() {
     assert!(left.is_empty(), "no sealed piece is left behind: {left:?}");
 }
 
-/// W298: the same backup with a changed file starts over, never on the old half.
+/// The same backup with a changed file starts over, never on the old half.
 #[test]
 fn a_changed_backup_file_starts_over() {
     let upload = backup_upload();

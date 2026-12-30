@@ -806,7 +806,7 @@ async fn a_parked_backup_op_never_holds_its_key_and_a_purged_session_is_abandone
     assert_eq!(count_rows(&bridge, "backup_upload_resume"), 0);
 }
 
-/// W298: a switched-off backup source leaves no plan folder, and a folder of an op that is still there is kept.
+/// A switched-off backup source leaves no plan folder, and a folder of an op that is still there is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turning_off_a_backup_source_leaves_no_plan_folder() {
     let dir = tempfile::tempdir().unwrap();

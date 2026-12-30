@@ -1,4 +1,4 @@
-//! The keys other accounts left on this computer (W285): the Account page says how many accounts that were never
+//! The keys other accounts left on this computer: the Account page says how many accounts that were never
 //! signed out here still have a key kept for them, with a "Remove…" row in the last group ("Sign out and delete"),
 //! and asks before removing them. Nothing here names an account: only a number.
 

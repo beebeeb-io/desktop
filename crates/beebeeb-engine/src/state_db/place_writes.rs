@@ -24,7 +24,7 @@
 use super::*;
 
 /// How long a landing's record is kept: far longer than any viewer window waits for its save.
-/// W286: 90 days, so a save a person comes back to a month later still finds what it became.
+/// 90 days, so a save a person comes back to a month later still finds what it became.
 const LANDED_WRITES_KEPT_SECS: i64 = 90 * 24 * 3600;
 
 /// The save whose bytes the place of `file_id` holds (or is fetched from): see the module doc.
@@ -256,7 +256,7 @@ impl StateDb {
         Ok(PlaceRecorded::Bound)
     }
 
-    /// W286: a fetch of `write.file_id` wrote `write`'s plain bytes to the place from the queued upload's staged
+    /// A fetch of `write.file_id` wrote `write`'s plain bytes to the place from the queued upload's staged
     /// copy (Finder hydrate on macOS): the place's bytes are that save's now. One `place_writes` record, replaced by
     /// a later save's as the table does (the landing of the write it names takes it); no `own_placements` record —
     /// the engine did not place a placeholder. `false` (no record): that save already landed, so the place is a copy
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(db.own_placement("f").unwrap(), None);
     }
 
-    /// W286: a landing's record is kept 90 days: a save of 30 days ago is still known, one older than 90 days is
+    /// A landing's record is kept 90 days: a save of 30 days ago is still known, one older than 90 days is
     /// pruned by the next landing.
     #[test]
     fn a_landing_of_30_days_ago_is_still_known_and_one_older_than_90_days_is_pruned() {
@@ -573,7 +573,7 @@ mod tests {
         assert_eq!(db.landed_write_version("fresh").unwrap(), Some(4));
     }
 
-    /// W286: a fetch's record names the copy at the place for the landing, without a placement record, is replaced by
+    /// A fetch's record names the copy at the place for the landing, without a placement record, is replaced by
     /// a later save's record, and binds nothing once its save landed.
     #[test]
     fn a_fetch_record_binds_the_place_and_a_later_save_replaces_it() {

@@ -1,4 +1,4 @@
-//! Tests of the kept keys row (W285) on the Account page: one and several accounts, the words on this system,
+//! Tests of the kept keys row on the Account page: one and several accounts, the words on this system,
 //! none and not known, the question (Enter is Cancel), Remove, and a removal that left a key behind.
 
 use super::kept_keys::{question_title, question_words, title_with};

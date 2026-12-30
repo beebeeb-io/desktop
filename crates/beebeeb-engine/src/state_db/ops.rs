@@ -975,7 +975,7 @@ impl StateDb {
     /// whether that write has parked (attempts used up). One read: the held write and its op
     /// are looked up together.
     ///
-    /// W286: `(op_id, write_id, payload_path, parked, sealed)` — the op's id, its write id, and whether the staged
+    /// `(op_id, write_id, payload_path, parked, sealed)` — the op's id, its write id, and whether the staged
     /// copy is a sealed Office save (opened in memory on its way to the place, never written sealed).
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn queue_fetch_source(&self, file_id: &str) -> Result<Option<FetchSource>> {
