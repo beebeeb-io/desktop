@@ -6,6 +6,7 @@ Modules 35–67, sorted by path.
 
 | Module | Purpose | Public API |
 |---|---|---|
+| `backup_folders_tests.rs` | Slice A7 on the adapter (`EngineBackupsSource`): an add asked of the engine for the session of its press and its answer dropped when it land | — |
 | `backups.rs` | Backups on the real engine: [`EngineBackupsSource`], the `BackupsSource` of the running app (DW-0737), and [`may_back_up`], the one rule tha | — |
 | `backups_devices.rs` | Backups' "Other devices" and "Delete this backup" on the real engine: [`DeviceCalls`], the part of `EngineBackupsSource` behind `devices`, ` | — |
 | `backups_devices_tests.rs` | Backups' other devices and "Delete this backup" on the real engine (`DeviceCalls`): the list from the engine's answer with its honest rows, | — |
@@ -38,4 +39,3 @@ Modules 35–67, sorted by path.
 | `files_launch.rs` | Files' starts, each bound to the session of its press (review of #467, P3-1). | — |
 | `files_launch_tests.rs` | Review of #467 on the real engine: a start that waited for the launch lock compares the session of its press inside the lock and starts noth | — |
 | `files_link.rs` | The Files window's Copy link and its Share dialog's link, on the real engine: [`LinkCalls`], the part of `EngineFilesSource` behind `copy_li | — |
-| `files_link_tests.rs` | Copy link and the Share dialog's link on the real engine (`EngineFilesSource::copy_link` / `share_link` / `changes`), against the engine's f | — |
