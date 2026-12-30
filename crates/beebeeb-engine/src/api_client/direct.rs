@@ -318,7 +318,7 @@ impl ApiClient {
             dt::Lookup::Cached(discovery) => discovery.offers_download().then_some(discovery),
             dt::Lookup::UseApi => None,
             dt::Lookup::Fetch => {
-                let (outcome, discovery) = self.fetch_discovery().await;
+                let (outcome, discovery, _) = self.fetch_discovery().await;
                 cache.record(&outcome, discovery.clone(), now_ms());
                 discovery.filter(dt::Discovery::offers_download)
             }
@@ -337,18 +337,75 @@ impl ApiClient {
             return None;
         }
         let mut cache = self.direct_discovery.lock().await;
-        match cache.lookup(now_ms()) {
+        let offered = match cache.lookup(now_ms()) {
             dt::Lookup::Cached(discovery) => super::upload_direct::upload_offered(&discovery).then_some(discovery),
             dt::Lookup::UseApi => None,
             dt::Lookup::Fetch => {
-                let (outcome, discovery) = self.fetch_discovery().await;
+                let (outcome, discovery, _) = self.fetch_discovery().await;
                 cache.record(&outcome, discovery.clone(), now_ms());
                 discovery.filter(super::upload_direct::upload_offered)
             }
+        };
+        if offered.is_some() {
+            self.keep_upload_discovery(offered.clone());
+        }
+        offered
+    }
+
+    /// The discovery the links of a session that already goes straight to storage are checked against. Unlike
+    /// [`Self::direct_upload_offer`] it does not ask whether a new file may start: another file that gave up ends no
+    /// session. A server that does not answer the discovery now leaves the last one that offered uploads.
+    pub(super) async fn upload_session_discovery(&self) -> Result<dt::Discovery, super::DirectUploadFailed> {
+        let mut cache = self.direct_discovery.lock().await;
+        let known = self
+            .upload_discovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (discovery, status) = match cache.lookup(now_ms()) {
+            dt::Lookup::Cached(discovery) => (Some(discovery), 200),
+            dt::Lookup::UseApi if known.is_some() => (None, 0),
+            dt::Lookup::UseApi | dt::Lookup::Fetch => {
+                let (outcome, discovery, status) = self.fetch_discovery().await;
+                cache.record(&outcome, discovery.clone(), now_ms());
+                (discovery, status)
+            }
+        };
+        match (discovery, known) {
+            (Some(discovery), _) if super::upload_direct::upload_offered(&discovery) => {
+                self.keep_upload_discovery(Some(discovery.clone()));
+                Ok(discovery)
+            }
+            (Some(_), _) => {
+                self.keep_upload_discovery(None);
+                Err(super::DirectUploadFailed::GaveUp)
+            }
+            (None, Some(known)) => Ok(known),
+            // Nothing to check a link against and no word from the server: the part is sent again later.
+            (None, None) if matches!(status, 0 | 401 | 403 | 426 | 429 | 502..=504) => {
+                Err(super::DirectUploadFailed::Failed(
+                    super::DesktopApiError::HttpStatus {
+                        status: reqwest::StatusCode::from_u16(status)
+                            .unwrap_or(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+                        snippet: "the server does not say where files go now".to_string(),
+                        retry_after_secs: None,
+                    }
+                    .into(),
+                ))
+            }
+            (None, None) => Err(super::DirectUploadFailed::GaveUp),
         }
     }
 
-    async fn fetch_discovery(&self) -> (dt::Outcome, Option<dt::Discovery>) {
+    fn keep_upload_discovery(&self, discovery: Option<dt::Discovery>) {
+        *self
+            .upload_discovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = discovery;
+    }
+
+    /// Asks the discovery route: what core makes of the answer, the discovery, and the HTTP status (0: no answer).
+    async fn fetch_discovery(&self) -> (dt::Outcome, Option<dt::Discovery>, u16) {
         // The capabilities header is NOT sent here: only grant requests carry it.
         let sent = self
             .client
@@ -361,12 +418,13 @@ impl ApiClient {
             Ok(resp) => answer_of(resp, dt::wire::MAX_DISCOVERY_BYTES).await,
             Err(_) => (dt::ApiAnswer::no_answer(), Vec::new()),
         };
+        let status = answer.status;
         match dt::classify(dt::Call::Discovery, &answer) {
             dt::Outcome::Proceed => match dt::Discovery::from_json(&body) {
-                Ok(discovery) => (dt::Outcome::Proceed, Some(discovery)),
-                Err(_) => (dt::Outcome::UseApiNow, None),
+                Ok(discovery) => (dt::Outcome::Proceed, Some(discovery), status),
+                Err(_) => (dt::Outcome::UseApiNow, None, status),
             },
-            other => (other, None),
+            other => (other, None, status),
         }
     }
 

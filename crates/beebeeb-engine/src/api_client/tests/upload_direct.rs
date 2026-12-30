@@ -236,6 +236,58 @@ fn direct_unavailable_gives_up_and_stops_offering() {
 }
 
 #[test]
+fn a_full_account_and_a_session_that_is_gone_keep_their_status() {
+    for (status, code, refusal) in [
+        (413, "quota_exceeded", Some(UploadRefusalCode::QuotaExceeded)),
+        (404, "upload_session_not_found", None),
+    ] {
+        let mock = mock_with(move |seen, _auth| match (seen.method.as_str(), seen.path()) {
+            ("POST", "/api/v1/uploads/sess-1/chunks/0/grant") => Reply::json(status, json!({"error": code})),
+            _ => Reply::bare(404),
+        });
+        let client = link_client(mock.base.clone());
+        let res = run_async(async {
+            client
+                .upload_part_direct("sess-1", 0, Bytes::from_static(FRAME), SealedFor::ThisAccount, None)
+                .await
+        });
+        let Err(DirectUploadFailed::Failed(error)) = res else {
+            panic!("the file does not go over the API for {status}");
+        };
+        let Some(DesktopApiError::UploadRefused(refused)) = error.downcast_ref::<DesktopApiError>() else {
+            panic!("the answer {status} keeps its type");
+        };
+        assert_eq!(refused.status(), Some(status));
+        assert_eq!(refused.code, refusal);
+        assert!(!error.to_string().contains("sess-1"));
+        assert_eq!(mock.count(|s| s.path().ends_with("/grant")), 1);
+        assert!(run_async(client.direct_upload_offer()).is_some());
+    }
+}
+
+#[test]
+fn another_file_that_gave_up_ends_no_session() {
+    let mock = mock_with(|seen, auth| match (seen.method.as_str(), seen.path()) {
+        ("POST", "/api/v1/uploads/sess-1/chunks/0/grant") => grant_link(auth),
+        ("PUT", _) => Reply::bare(200),
+        ("POST", "/api/v1/uploads/sess-1/chunks/0/commit") => Reply::json(
+            200,
+            json!({"index": 0, "size": FRAME.len(), "skipped": false}),
+        ),
+        _ => Reply::bare(404),
+    });
+    let client = link_client(mock.base.clone());
+    client.note_direct_upload_gave_up();
+    assert!(run_async(client.direct_upload_offer()).is_none());
+    let res = run_async(async {
+        client
+            .upload_part_direct("sess-1", 0, Bytes::from_static(FRAME), SealedFor::ThisAccount, None)
+            .await
+    });
+    assert!(res.is_ok());
+}
+
+#[test]
 fn commit_in_progress_waits_and_commits_again() {
     let commits = Arc::new(AtomicUsize::new(0));
     let c = commits.clone();
