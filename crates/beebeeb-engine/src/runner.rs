@@ -785,6 +785,8 @@ async fn run(
     // Windows at rest: when the running tick began, and from when the server's word may bring the next one forward.
     let mut tick_began: Option<tokio::time::Instant> = None;
     let mut looks_from = tokio::time::Instant::now();
+    // A Sync anyway from before this start counts again, for the tick to weigh.
+    crate::power::restore(identity);
     loop {
         if let Some(began) = tick_began.take() {
             let now = tokio::time::Instant::now();

@@ -4,12 +4,14 @@
 //!
 //! "Sync anyway" ([`sync_anyway`]) lifts the hold that stands until its condition changes: for a metered network,
 //! until the connection changes (another network, or one that is not metered); for battery saver, until it goes
-//! off. The next hold after that applies again.
+//! off. The next hold after that applies again. A lift is kept over a restart of the app (`power/kept.rs`).
 //!
 //! The OS is read behind [`PowerState`]; tests use [`FakePower`].
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
+
+mod kept;
+pub use kept::{KeptLift, restore, sync_anyway};
 
 /// Why the tick is held. The status shows `code()` as `reason.code`, with `words()` as the detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,23 +213,9 @@ impl Anyway {
     }
 }
 
-static ANYWAY: Mutex<Anyway> = Mutex::new(Anyway::Off);
-
-/// The person pressed Sync anyway: the next tick lifts the hold that stands (if one does), until it changes.
-pub fn sync_anyway() {
-    let mut anyway = ANYWAY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if *anyway == Anyway::Off {
-        *anyway = Anyway::Asked;
-    }
-}
-
 /// The tick's hold: [`decide`], less what a Sync anyway lifts.
 pub fn hold_now(metered_setting: Option<bool>, os: &dyn PowerState) -> Option<PausedFor> {
-    let hold = decide(metered_setting, os);
-    ANYWAY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .apply(hold, os)
+    kept::apply(decide(metered_setting, os), os)
 }
 
 // The hold the last tick decided, so the one-second status pulse does not report `idle` over it.

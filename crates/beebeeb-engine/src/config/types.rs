@@ -304,6 +304,14 @@ pub struct DesktopConfig {
     #[serde(default)]
     pub sync_overlays: Option<bool>,
 
+    /// A Sync anyway that stands (`power/kept.rs`): absent while none does. Not in `DesktopSettings`, so a
+    /// settings save never touches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_anyway_lift: Option<crate::power::KeptLift>,
+    /// The random value of this computer that the network's name of a lift is hashed with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_anyway_salt: Option<String>,
+
     // ── Task 1190 — Advanced settings ─────────────────────────────────
     //
     // `theme` drives the WebView color tokens. Native window chrome is not
@@ -547,6 +555,8 @@ impl Default for DesktopConfig {
             metered: None,
             files_on_demand: None,
             sync_overlays: None,
+            sync_anyway_lift: None,
+            sync_anyway_salt: None,
             theme: DesktopTheme::System,
             local_cache_limit_bytes: DEFAULT_LOCAL_CACHE_LIMIT_BYTES,
             transport: None,
