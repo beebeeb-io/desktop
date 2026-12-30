@@ -235,6 +235,18 @@ pub(super) fn in_recycle_bin(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `path` is in `$Extend\$Deleted`, by its name: only a program with administrator rights gets to see it, and on
+/// a disk that has another number for it than [`usn::DELETED_BUT_OPEN`] that name is what says it.
+#[cfg(target_os = "windows")]
+fn in_place_of_deleted(path: &Path) -> bool {
+    let mut names = path.components().filter_map(|part| match part {
+        std::path::Component::Normal(name) => Some(name),
+        _ => None,
+    });
+    names.next().is_some_and(|name| name.eq_ignore_ascii_case("$Extend"))
+        && names.next().is_some_and(|name| name.eq_ignore_ascii_case("$Deleted"))
+}
+
 #[cfg(target_os = "windows")]
 mod usn {
     use super::*;
@@ -503,16 +515,18 @@ mod usn {
                 }
                 self.last_rename = Some((folder, parent));
                 self.unplaced.remove(&folder);
-                if self.parent_path(parent).is_some() {
+                if parent == DELETED_BUT_OPEN {
+                    // Before anything is opened: a program with administrator rights can open that place.
+                    FolderChange::Gone
+                } else if self.parent_path(parent).is_some() {
                     FolderChange::Moved
                 } else {
                     let own = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
                     let to = resolve(&self.root_dir, parent, FILE_FLAG_BACKUP_SEMANTICS)
                         .or_else(|| resolve(&self.root_dir, folder, own));
                     match to {
-                        Some(to) if in_recycle_bin(&to) => FolderChange::Gone,
+                        Some(to) if in_recycle_bin(&to) || in_place_of_deleted(&to) => FolderChange::Gone,
                         Some(_) => FolderChange::Moved,
-                        None if parent == DELETED_BUT_OPEN => FolderChange::Gone,
                         None => {
                             self.unplaced.insert(folder, self.folders.changes.len());
                             FolderChange::Moved
