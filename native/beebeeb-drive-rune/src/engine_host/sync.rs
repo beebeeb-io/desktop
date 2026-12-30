@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use beebeeb_engine::app::{CredentialStores, Engine, LostFolderWord, SyncStartRefused, UnreadableFiles};
 use beebeeb_engine::engine_status::{EngineStatusView, State as Reported};
-use beebeeb_engine::power::{self, PausedFor};
+use beebeeb_engine::power::PausedFor;
 use beebeeb_engine::signin::gate::GateState as EngineGate;
 use beebeeb_engine::sync_view::{Explorer, Start, SyncView};
 use beebeeb_engine::transfer_progress::FirstList;
@@ -21,6 +21,7 @@ use beebeeb_engine::transfer_progress::FirstList;
 use crate::frames::global::samples::OFFLINE;
 use crate::frames::global::source::{GlobalSource, GlobalStatus, ListedAt, Loading, Step};
 use crate::frames::global::sync_off::{Refused, SyncOff};
+use crate::frames::tray::live::Report;
 use crate::shell::tray::{EngineState, TrayInputs};
 use crate::ui::status_line as words;
 
@@ -149,19 +150,27 @@ fn word_of(view: &SyncView, is_opening: bool) -> Option<&'static str> {
         Start::NotAsked | Start::Refused(_) => words::SYNC_IS_OFF,
         Start::Starting => words::STARTING,
         Start::Running if view.paused => words::PAUSED,
-        Start::Running => match view.reported {
-            Some(Reported::Offline) => OFFLINE,
-            Some(Reported::Syncing) => words::SYNCING,
-            // As This PC's line says it while its list of what did not sync has one.
-            Some(Reported::Idle) if view.last_check_at.is_some() && view.not_synced > 0 => words::SOME_NOT_SYNCED,
-            Some(Reported::Idle) if view.last_check_at.is_some() => words::UP_TO_DATE,
-            Some(Reported::Error) => words::SYNC_STOPPED,
-            // The engine's own hold while the system saves its battery, in its words: no Resume beside them.
-            Some(Reported::Paused) if power::current() == Some(PausedFor::BatterySaver) => {
-                PausedFor::BatterySaver.words()
+        Start::Running => {
+            // One rule with the flyout and the b (`tray::report_of_parts`): the same report gives the same answer.
+            let report = super::tray::report_of_parts(
+                view.reported.map_or("", Reported::as_str),
+                view.reported_reason,
+                view.last_check_at,
+            );
+            match report {
+                Report::Syncing => words::SYNCING,
+                // As This PC's line says it while its list of what did not sync has one.
+                Report::Idle if view.not_synced > 0 => words::SOME_NOT_SYNCED,
+                Report::Idle => words::UP_TO_DATE,
+                Report::Offline | Report::ServerError => OFFLINE,
+                Report::Failed => words::SYNC_STOPPED,
+                // The engine's own hold while the system saves its battery or the connection is metered, in its
+                // words: no Resume beside them.
+                Report::Metered => PausedFor::Metered.words(),
+                Report::Saver => PausedFor::BatterySaver.words(),
+                Report::Unknown | Report::Starting | Report::Quiet => words::CHECKING,
             }
-            _ => words::CHECKING,
-        },
+        }
     })
 }
 

@@ -1106,6 +1106,7 @@ impl<C: CredentialStores> Engine<C> {
                 view.attempt += 1;
                 view.offline = false;
                 view.reported = None;
+                view.reported_reason = None;
                 view.last_check_at = None;
                 view.left = None;
             });
