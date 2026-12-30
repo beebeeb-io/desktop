@@ -40,12 +40,13 @@ impl<C: CredentialStores> Engine<C> {
     pub fn forget_other_accounts_keys(&self, session: SessionGeneration) -> Result<usize, ()> {
         let _step = self.runtime.block_on(self.transition.lock());
         self.person_session(|_, _| ()).map_err(|_| ())?;
-        // No session change and no owner is written while the list is read and its keys go.
+        // The databases are read before the writes are held: a lock of the screen waits for those.
+        let others = self.other_accounts_keys()?;
+        // Who is signed in is still who the list was read for, and stays that while the keys go.
         let _writes = self.writes.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         if !self.acct.session_unchanged_since(session) {
             return Err(());
         }
-        let others = self.other_accounts_keys()?;
         let vault = self.vault();
         // Every removal is tried.
         let gone = others.iter().filter(|user_id| vault.forget_kept_key(user_id).is_ok()).count();
