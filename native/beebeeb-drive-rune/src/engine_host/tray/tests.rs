@@ -161,7 +161,7 @@ fn each_report_of_the_engine_moves_the_view_the_flyout_and_the_b_read() {
             held(beebeeb_engine::power::PausedFor::BatterySaver),
             "paused",
             Report::Saver,
-            EngineState::Checking,
+            EngineState::Waiting,
         ),
         (pause(PauseState::Idle), "", Report::Unknown, EngineState::Checking),
         (plain("offline"), "offline", Report::Offline, EngineState::Offline),

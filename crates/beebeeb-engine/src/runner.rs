@@ -917,7 +917,7 @@ async fn run(
                 // The loop keeps running so it can receive the cancel
                 // signal and so it wakes up promptly when resumed.
                 let user_paused = sync_paused.load(Ordering::Relaxed);
-                let hold = power_hold(identity, user_paused);
+                let hold = power_hold(identity, user_paused, awaiting_first_list);
                 let mode = RunMode::of_flag(user_paused || hold.is_some());
                 if mode.is_paused() {
                     backup_scheduler.pause();

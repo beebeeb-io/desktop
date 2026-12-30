@@ -23,6 +23,8 @@ pub enum EngineState {
     /// It runs, and since it started or was resumed it has not finished a check, or what it said
     /// last is not known (DW-1212: "never a guess such as Up to date").
     Checking,
+    /// It runs, and holds sync itself while the system saves its battery.
+    Waiting,
     /// It does not run on this PC (before its first start, after a start that failed, or without
     /// the account's keys): nothing is checked, so nothing is up to date.
     NotRunning,
@@ -288,6 +290,9 @@ pub fn tray_model_for(inputs: &TrayInputs, identity: AppIdentity) -> TrayModel {
     } else if inputs.engine == EngineState::Checking {
         // DW-1212: "never a guess such as Up to date". The plain b, as for the quiet states.
         (I::UpToDate, "Checking", "checking")
+    } else if inputs.engine == EngineState::Waiting {
+        // Nothing is checked while the system saves its battery: the pause badge, in the flyout's word.
+        (I::Paused, "Waiting", "waiting")
     } else if inputs.storage_full {
         (I::Stopped, "Storage full", "storage full")
     } else if inputs.engine == EngineState::Offline {
