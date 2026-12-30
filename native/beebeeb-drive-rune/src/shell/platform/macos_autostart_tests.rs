@@ -132,7 +132,10 @@ fn on_then_off_gives_one_call_back_to_appkit() {
 #[test]
 fn a_read_for_reopening_is_due_at_most_once_in_ten_seconds() {
     let t0 = Instant::now();
-    assert!(due_at(None, t0));
-    assert!(!due_at(Some(t0), t0 + Duration::from_millis(9_999)));
-    assert!(due_at(Some(t0), t0 + Duration::from_secs(10)));
+    let seconds = Duration::from_secs;
+    assert_eq!(wait_from(None, t0), Some(Duration::ZERO));
+    assert_eq!(wait_from(Some(t0), t0 + seconds(10)), Some(Duration::ZERO));
+    // Sooner: it waits for the rest of the ten seconds, and the ones after it need no read of their own.
+    assert_eq!(wait_from(Some(t0), t0 + seconds(4)), Some(seconds(6)));
+    assert_eq!(wait_from(Some(t0 + seconds(10)), t0 + seconds(5)), None);
 }

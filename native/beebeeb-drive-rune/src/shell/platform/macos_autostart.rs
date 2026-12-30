@@ -174,38 +174,40 @@ fn reopening_follows(on: impl FnOnce() -> bool) {
 
 /// The shortest time between two reads of the login item for reopening.
 const AT_MOST_EVERY: Duration = Duration::from_secs(10);
-/// When the login item was last read for reopening (`leave_reopening_to_the_login_item`).
+/// When the login item is read for reopening (`leave_reopening_to_the_login_item`): the last time, or the next when a
+/// read waits for its turn.
 static LAST_READ: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Whether a read at `now` may go: the first one, and then one at most every [`AT_MOST_EVERY`].
-fn due_at(last: Option<Instant>, now: Instant) -> bool {
+/// How long a read asked for at `now` waits, so that one goes at most every [`AT_MOST_EVERY`]. `None`: one waits
+/// already, and what it reads answers this one too.
+fn wait_from(last: Option<Instant>, now: Instant) -> Option<Duration> {
     match last {
-        None => true,
-        Some(at) => now.saturating_duration_since(at) >= AT_MOST_EVERY,
+        None => Some(Duration::ZERO),
+        Some(at) if at > now => None,
+        Some(at) => Some((at + AT_MOST_EVERY).saturating_duration_since(now)),
     }
 }
 
-fn take_turn(now: Instant) -> bool {
+fn take_turn(now: Instant) -> Option<Duration> {
     let mut last = LAST_READ.lock().unwrap_or_else(PoisonError::into_inner);
-    if !due_at(*last, now) {
-        return false;
-    }
-    *last = Some(now);
-    true
+    let wait = wait_from(*last, now)?;
+    *last = Some(now + wait);
+    Some(wait)
 }
 
 /// While the login item is on, macOS leaves the reopening after a login to it. One that waits for approval starts
 /// nothing: then the system's own reopening stays. The status can take a moment, so it is read on a thread of its own.
 /// Asked at most once in ten seconds: at start, when the app comes to the front and when the Settings page with the
-/// switch opens.
+/// switch opens. One that comes sooner is read when the ten seconds are over.
 pub fn leave_reopening_to_the_login_item() {
-    if !take_turn(Instant::now()) {
-        return;
-    }
+    let Some(wait) = take_turn(Instant::now()) else { return };
     // Without the thread nothing is asked: the system reopens as it does by itself.
     let _ = std::thread::Builder::new()
         .name("beebeeb-login-item".into())
-        .spawn(|| reopening_follows(|| MainAppService.status() == Status::Enabled));
+        .spawn(move || {
+            std::thread::sleep(wait);
+            reopening_follows(|| MainAppService.status() == Status::Enabled);
+        });
 }
 
 /// Set once: the app listens for coming to the front.

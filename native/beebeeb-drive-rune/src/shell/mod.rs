@@ -733,6 +733,10 @@ pub(crate) fn main_app(spec: AppSpec<State>) -> App<State> {
             on_focus_activates(focused, beebeeb_engine::runner::window_in_front);
             if focused {
                 host::give_presses_back(s);
+                // The login item can have changed in the system's settings: the page with its switch reads it again.
+                if login_page_shows(s) {
+                    s.settings.drive.opened(s.settings.pane);
+                }
             }
         })
         .on_ime(on_ime)
@@ -742,7 +746,7 @@ pub(crate) fn main_app(spec: AppSpec<State>) -> App<State> {
 /// the login item is read again (`leave_reopening_to_the_login_item`, at most once in ten seconds).
 fn poll(s: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     let changed = host::poll(s, seconds, tx);
-    let open = s.shell.app.screen() == Screen::Settings(SettingsPane::General);
+    let open = login_page_shows(s);
     let opened = LOGIN_PAGE.with(|was| {
         let was = was.replace(open);
         open && !was
@@ -751,6 +755,11 @@ fn poll(s: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         s.shell.platform().leave_reopening_to_the_login_item();
     }
     changed
+}
+
+/// The window shows the Settings page with the login switch.
+fn login_page_shows(s: &State) -> bool {
+    s.shell.app.screen() == Screen::Settings(SettingsPane::General)
 }
 
 thread_local! {
