@@ -115,7 +115,7 @@ pub struct EngineBridge {
     /// bridge keeps a private one nobody moves. Off macOS, [`Self::process_due_operations`] sends nothing while a
     /// release waits for a pass ([`Self::a_pass_is_owed`]).
     resume: crate::runner::ResumeTicket,
-    /// The session this bridge's work belongs to: the engine's own moves to the own top level are remembered for it
+    /// The sign-in this bridge's work belongs to: the engine's own moves to the own top level are remembered for it
     /// ([`share_home::went_home`]). `None`: not known, nothing is remembered.
     pub(crate) session: Option<crate::account::SessionGeneration>,
     /// The person's pause, shared with the runner: a step that runs starts nothing more while it is set. A one-shot
@@ -230,7 +230,7 @@ mod home_told; // The person reads it: one notice, and a line in Sync history fo
 pub(crate) use home_told::{note_home, take_home_untold};
 #[cfg(test)]
 pub(crate) use share_home::set_shares_read_for_test;
-pub(crate) use share_home::{CopyPlace, home_name, place_of_a_copy, remember_went, shares_read_since, went_home};
+pub(crate) use share_home::{CopyPlace, home_name, place_of_a_copy, remember_went, shares_read_since, went_home, went_home_by};
 pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};
 use shared_roots::own_key_of_shared_name;
 // S6: a kept file this PC does not hold is fetched again.

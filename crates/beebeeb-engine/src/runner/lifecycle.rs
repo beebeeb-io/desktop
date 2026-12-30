@@ -197,7 +197,8 @@ pub struct ResumeTicket {
     pub pass_wanted: Arc<AtomicU64>,
     /// The release ask the last committed pass served: a pass serves what it read before it planned.
     pub pass_served: Arc<AtomicU64>,
-    /// The session this engine runs for: the engine's own moves to the own top level are remembered for it.
+    /// The sign-in this engine runs for (`AccountRuntime::sign_in`: it runs on through a lock of the screen): the
+    /// engine's own moves to the own top level are remembered for it.
     pub session: Option<crate::account::SessionGeneration>,
 }
 

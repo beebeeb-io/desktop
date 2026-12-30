@@ -203,6 +203,7 @@ pub enum SyncStartRefused {
 
 impl SyncStartRefused {
     /// The refusal's name, for a log line: the kind only, never a path or a sentence with a name in it.
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::FolderOfAnotherProvider => "folder_of_another_provider",
@@ -1123,7 +1124,7 @@ impl<C: CredentialStores> Engine<C> {
                     done: self.acct.auth_resume_done.clone(),
                     pass_wanted: self.acct.reconcile_pass_wanted.clone(),
                     pass_served: self.acct.reconcile_pass_served.clone(),
-                    session: Some(self.acct.session_generation()),
+                    session: Some(self.acct.sign_in()),
                 },
             ));
             Ok(SyncStart::Started)

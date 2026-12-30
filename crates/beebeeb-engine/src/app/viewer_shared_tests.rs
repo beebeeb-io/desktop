@@ -48,7 +48,7 @@ impl Pc {
         let (token, key) = (drive.member.session_token.clone(), drive.member.master_key);
         let api = Arc::new(ApiClient::new(drive.api.base.clone(), token, key));
         let pc = Self {
-            bridge: EngineBridge::new(&TEST, db.clone(), api).with_session(engine.acct.session_generation()),
+            bridge: EngineBridge::new(&TEST, db.clone(), api).with_session(engine.acct.sign_in()),
             runtime: tokio::runtime::Runtime::new().unwrap(),
             now: std::cell::Cell::new(chrono::Utc::now().timestamp()),
             _state: state,
@@ -576,9 +576,9 @@ fn a_second_save_of_an_ended_share_goes_into_the_same_own_file() {
         .expect("made");
     assert_eq!(made.name, "plan.txt");
 
-    // Another session's map is not read: its entry for the same `from` does not move this session's save.
+    // The map of another sign-in is not read: its entry for the same `from` does not move this one's save.
     let other = SessionGeneration::for_test(9_999);
-    crate::engine_bridge::remember_went(other, PLAN, "another-session-file");
+    crate::engine_bridge::remember_went(other, PLAN, "another-session-file", None);
     assert_eq!(crate::engine_bridge::went_home(other, PLAN).as_deref(), Some("another-session-file"));
     assert!(pc.engine.not_here_any_more(other, PLAN).is_none(), "another session is not signed in here");
 
@@ -604,7 +604,7 @@ fn a_second_save_of_an_ended_share_goes_into_the_same_own_file() {
         .expect("made");
     assert_ne!(third.id, made.id);
     assert_eq!(staged_bytes(&pc, &third.id), three.as_bytes());
-    assert_eq!(crate::engine_bridge::went_home(session, PLAN).as_deref(), Some(third.id.as_str()));
+    assert_eq!(crate::engine_bridge::went_home(pc.engine.acct.sign_in(), PLAN).as_deref(), Some(third.id.as_str()));
 }
 
 /// A save whose own file was already moved to Files by the engine goes into the moved file.
@@ -620,7 +620,8 @@ fn a_save_after_the_engines_own_move_goes_into_the_moved_file() {
         .engine
         .save_text_at_the_top_for(session, NOTES, "notes.txt", "moved words\n", "Invented", "09.41")
         .expect("made");
-    crate::engine_bridge::remember_went(session, PLAN, &made.id);
+    let write = pc.db.held_write(&made.id).unwrap().map(|held| held.write_id);
+    crate::engine_bridge::remember_went(pc.engine.acct.sign_in(), PLAN, &made.id, write);
 
     let gone = pc.engine.not_here_any_more(session, PLAN).expect("it is gone");
     assert_eq!(gone.copy, Some((made.id.clone(), "notes.txt".to_string())));
@@ -630,6 +631,39 @@ fn a_save_after_the_engines_own_move_goes_into_the_moved_file() {
         .expect("saved");
     assert_eq!((saved.id.as_str(), saved.name.as_str()), (made.id.as_str(), "notes.txt"));
     assert_eq!(staged_bytes(&pc, &made.id), b"typed on\n");
+}
+
+/// A lock of the screen between two saves changes nothing: the second one goes into the same own file. Other words that were
+/// saved in that file since are not written over: the next save becomes a new file beside it, and the ones after it go there.
+#[test]
+fn a_save_after_a_lock_goes_on_in_the_own_file_and_never_over_other_words() {
+    let pc = Pc::new(Uploaded::Protected);
+    let session = pc.engine.acct.session_generation();
+    pc.db.purge_ended_shares(&[], &[], 1).unwrap();
+    let save = |session, text: &str| {
+        pc.engine
+            .save_text_at_the_top_for(session, PLAN, "plan.txt", text, "Invented", "09.41")
+            .expect("saved")
+    };
+    let made = save(session, "first words\n");
+
+    let moved = crate::account::SessionTransition::Write;
+    let session = pc.engine.acct.advance_session_generation_holding_session_write_lock(moved);
+    assert_eq!(save(session, "typed after the lock\n").id, made.id);
+    assert_eq!(staged_bytes(&pc, &made.id), b"typed after the lock\n");
+
+    // The file's own window saves other words in it.
+    let opening = pc.engine.viewer_opening(session, &made.id);
+    let waits = pc.db.staged_save_source(&made.id).unwrap().expect("it waits");
+    assert!(pc.engine.continue_unsent_save(session, &made.id, opening, &waits));
+    pc.engine.save_text_for(session, &made.id, "other words\n", waits.base, opening).expect("saved");
+
+    let beside = save(session, "typed on in the first window\n");
+    assert_ne!(beside.id, made.id);
+    assert_eq!(staged_bytes(&pc, &made.id), b"other words\n");
+    assert_eq!(staged_bytes(&pc, &beside.id), b"typed on in the first window\n");
+    assert_eq!(save(session, "and on\n").id, beside.id);
+    assert_eq!(staged_bytes(&pc, &beside.id), b"and on\n");
 }
 
 /// A copy of a file the account may only look at is never put in the folder it is in.

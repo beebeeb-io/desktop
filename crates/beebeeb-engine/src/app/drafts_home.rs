@@ -37,7 +37,8 @@ fn name_without_one(plain: &[u8]) -> &'static str {
 }
 
 impl<C: CredentialStores> Engine<C> {
-    /// WRITES, a worker's: each draft of `ids` whose file is not here any more becomes a new own file.
+    /// WRITES, a worker's: each draft of `ids` whose file is not here any more becomes a new own file, or the next version
+    /// of the own file a save of it made since this sign-in, while nothing else was saved in that one.
     pub fn drafts_go_home(
         &self,
         session: SessionGeneration,

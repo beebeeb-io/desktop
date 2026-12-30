@@ -187,8 +187,8 @@ impl EngineBridge {
         self
     }
 
-    /// The session this bridge's work belongs to: the engine's own moves of an ended share's changes to the own top
-    /// level are remembered for it (`share_home::went_home`).
+    /// The sign-in this bridge's work belongs to (`AccountRuntime::sign_in`): the engine's own moves of an ended share's
+    /// changes to the own top level are remembered for it (`share_home::went_home`).
     pub fn with_session(mut self, session: crate::account::SessionGeneration) -> Self {
         self.session = Some(session);
         self

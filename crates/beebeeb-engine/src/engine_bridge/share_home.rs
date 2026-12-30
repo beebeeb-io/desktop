@@ -93,11 +93,21 @@ struct Tried {
     behind_a_newer: bool,
 }
 
+/// Where the words of a file went.
+struct Went {
+    /// The sign-in it was for (`AccountRuntime::sign_in`).
+    sign_in: SessionGeneration,
+    from: String,
+    to: String,
+    /// The write that put them there: while it is the newest of `to`, nobody else's words are in that file.
+    write: Option<String>,
+}
+
 /// Of this run of the app; ids only.
 #[derive(Default)]
 struct Memory {
-    /// The session, the old file and the new one, the oldest first.
-    went: VecDeque<(SessionGeneration, String, String)>,
+    /// The oldest first.
+    went: VecDeque<Went>,
     /// By the id of the operation.
     tried: HashMap<String, Tried>,
 }
@@ -132,30 +142,39 @@ pub(crate) fn set_shares_read_for_test(at: Instant) {
     shares_were_read_at(at);
 }
 
-/// The own file the last change of `file_id` became in this run of the app, for `session`.
-pub(crate) fn went_home(session: SessionGeneration, file_id: &str) -> Option<String> {
+/// The own file the last change of `file_id` became in this run of the app, for the sign-in `sign_in`.
+pub(crate) fn went_home(sign_in: SessionGeneration, file_id: &str) -> Option<String> {
+    went_home_by(sign_in, file_id).map(|(to, _)| to)
+}
+
+/// [`went_home`], and the write that put the words there.
+pub(crate) fn went_home_by(sign_in: SessionGeneration, file_id: &str) -> Option<(String, Option<String>)> {
     let memory = memory();
     let went = &memory.as_ref()?.went;
     went.iter()
         .rev()
-        .find(|(of_session, old, _)| *of_session == session && old == file_id)
-        .map(|(_, _, new)| new.clone())
+        .find(|went| went.sign_in == sign_in && went.from == file_id)
+        .map(|went| (went.to.clone(), went.write.clone()))
 }
 
-/// The file at the account's own top level that took the words of `file_id` in `session`: the engine's own move of an
-/// ended share's change, or a save at the top made from that file.
-pub(crate) fn remember_went(session: SessionGeneration, file_id: &str, new_id: &str) {
+/// `new_id` is the file at the account's own top level that took the words of `file_id` in `sign_in`, by its write
+/// `write`: the engine's own move of an ended share's change, or a save at the top made from that file.
+pub(crate) fn remember_went(sign_in: SessionGeneration, file_id: &str, new_id: &str, write: Option<String>) {
     let mut memory = memory();
     let went = &mut memory.get_or_insert_default().went;
-    let mut of_session = went.iter().filter(|(of_session, _, _)| *of_session == session).count();
-    while of_session >= MOST_REMEMBERED {
-        let Some(at) = went.iter().position(|(of_session, _, _)| *of_session == session) else {
+    went.retain(|went| went.sign_in != sign_in || went.from != file_id);
+    while went.iter().filter(|went| went.sign_in == sign_in).count() >= MOST_REMEMBERED {
+        let Some(at) = went.iter().position(|went| went.sign_in == sign_in) else {
             break;
         };
         went.remove(at);
-        of_session -= 1;
     }
-    went.push_back((session, file_id.to_string(), new_id.to_string()));
+    went.push_back(Went {
+        sign_in,
+        from: file_id.to_string(),
+        to: new_id.to_string(),
+        write,
+    });
 }
 
 /// What one refresh made.
@@ -320,7 +339,8 @@ impl EngineBridge {
                     if !behind_a_newer
                         && let Some(session) = self.session
                     {
-                        remember_went(session, file_id, &new_id);
+                        let write = self.db.held_write(&new_id).ok().flatten().map(|held| held.write_id);
+                        remember_went(session, file_id, &new_id, write);
                     }
                     made.files += 1;
                     made.bytes += self.db.get_file(&new_id).ok().flatten().map_or(0, |row| row.size_bytes);
