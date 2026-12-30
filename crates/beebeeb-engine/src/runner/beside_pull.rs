@@ -444,7 +444,7 @@ mod tests {
                 &self,
             ) -> Result<
                 crate::file_provider_port::WorkingSetSignalOutcome,
-                crate::file_provider_port::FpError,
+                crate::finder_setup::error::FpError,
             > {
                 Ok(crate::file_provider_port::WorkingSetSignalOutcome::Delivered)
             }

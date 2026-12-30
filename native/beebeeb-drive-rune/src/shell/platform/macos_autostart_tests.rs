@@ -116,16 +116,16 @@ fn reopening_is_asked_and_taken_back_in_pairs() {
 fn on_then_off_gives_one_call_back_to_appkit() {
     let left = AtomicBool::new(false);
     let calls = Cell::new(Vec::new());
-    let mut tell = |on: bool| {
+    let tell = |on: bool| {
         let mut now = calls.take();
         now.push(on);
         calls.set(now);
     };
     // On, then off: one call each way, nothing while the answer stays the same.
-    follow(&left, true, &mut tell);
-    follow(&left, true, &mut tell);
-    follow(&left, false, &mut tell);
-    follow(&left, false, &mut tell);
+    follow(&left, true, tell);
+    follow(&left, true, tell);
+    follow(&left, false, tell);
+    follow(&left, false, tell);
     assert_eq!(calls.take(), vec![true, false]);
 }
 
