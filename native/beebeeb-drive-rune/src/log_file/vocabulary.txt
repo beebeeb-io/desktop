@@ -25,6 +25,7 @@ accepted
 accepts
 access
 account
+account_mismatch
 accounts
 ack
 acknowledged
@@ -36,6 +37,7 @@ activity
 add
 added
 address
+admits
 adopted
 adoption
 after
@@ -56,11 +58,13 @@ allowed
 alone
 already
 already-tracked
+already_backed_up
 already_existed
 already_exists
 an
 and
 another
+another_apps
 answer
 answer_ms
 answered
@@ -72,6 +76,7 @@ app
 app-local
 applied
 apply
+approval_unanswered
 approved
 apps
 archived_legacy_state_dir
@@ -196,8 +201,10 @@ cfsetpinstate
 change
 change-log
 changed
+changed_while_opening
 changes
 channel
+charged
 chart
 check
 check_failed
@@ -241,6 +248,7 @@ comes
 commit
 commits
 committed
+committing
 compare
 compared
 complete
@@ -257,6 +265,7 @@ conflict
 connect
 connected
 connection
+connection_lost
 containers
 content
 content_unknown
@@ -272,6 +281,7 @@ cookie
 copies
 copy
 copy-verify-delete
+copy_not_readable
 correct
 correction
 corrupt
@@ -325,6 +335,7 @@ delete_count
 deleted
 deletes
 delivered
+denied
 depth
 descendant
 descending
@@ -426,6 +437,7 @@ existing
 exists
 exit
 exited
+expired
 expires_in
 explorer
 factory
@@ -452,6 +464,7 @@ file_twin
 fileidentity
 filename
 files
+files_found_in_folder
 filled
 final
 finalization
@@ -478,6 +491,9 @@ folded
 folder
 folder_count
 folder_id
+folder_missing
+folder_of_another_provider
+folder_unreadable
 folders
 folders_changed
 folders_from_cache
@@ -509,6 +525,7 @@ further
 fuse
 gap
 gate
+gave
 generated
 generation
 get
@@ -516,6 +533,7 @@ getpwuid_r
 getthumbnail
 given
 given-up
+giving
 go
 goes
 going
@@ -550,6 +568,8 @@ history
 hit
 hold
 holds
+holds_backed_up
+holds_sync_folder
 home
 home_dir
 hook_ms
@@ -567,6 +587,7 @@ id
 id_kind
 idempotent
 identity
+identity_unknown
 idle
 ignored
 ignoring
@@ -586,6 +607,8 @@ ingest_ms
 init
 initialized
 inside
+inside_backed_up
+inside_sync_folder
 inspect
 install
 instance
@@ -625,8 +648,10 @@ kept-folder
 key
 key-store
 keys
+keys_not_received
 kind
 known
+known_folder
 landed
 landed_after_ms
 landing
@@ -637,6 +662,7 @@ last
 last_pass_at
 last_refusal
 later
+launch
 launchagent
 layout
 ld-0105
@@ -644,6 +670,7 @@ lease
 leaves_its_share
 left
 leftover
+leftover_files_of_another_account
 legacy
 legacy_state_dir
 len
@@ -698,6 +725,7 @@ macos
 made
 mailbackup
 manifest
+many
 mark
 mark_failed
 marked
@@ -717,6 +745,7 @@ may
 mb
 meanwhile
 media
+megabytes
 member
 memory
 menu
@@ -763,6 +792,7 @@ names
 narrow
 needs
 nested
+network
 neutral
 never
 new
@@ -771,8 +801,11 @@ newer
 next
 no
 no-fetch
+no_access
 no_hash_in_metadata
+no_peer_id
 no_place
+no_sealed_key
 node
 non-absolute
 non-empty
@@ -781,17 +814,27 @@ non-regular
 non-utf8
 none
 not
+not_a_folder
+not_a_full_path
 not_a_placeholder
+not_chosen
 not_found
 not_here
 not_in_sync
+not_kept
+not_lost
 not_moved
 not_queued
+not_signed_in
+not_stored
 not_there
+not_this_accounts
 not_wholly_on_disk
+not_yours
 note
 noted
 nothing
+nothing_synced
 notice
 notices
 notification
@@ -812,6 +855,7 @@ number
 object
 of
 off
+offer
 offered
 office
 offline
@@ -854,12 +898,15 @@ oplock
 ops
 opus
 or
+ordinary
 original
 original_removed
 orphaned
 os
 os_error
 other
+other_account
+other_accounts_data
 others
 ours
 out
@@ -867,15 +914,18 @@ outcome
 outside
 outside_root
 over
+over_limit
 overlapped
 overlay
 overlays
 override
 overrides
+overtaken
 overwriting
 owed
 own
 own-tree
+own_data
 own_placement
 owner
 ownership
@@ -898,6 +948,7 @@ parent_resolved
 parked
 parked_op_id
 parking
+part
 partly
 partly_on_disk
 parts
@@ -973,6 +1024,7 @@ priority
 proactive
 probe
 problem
+proceed
 process
 processed
 processing
@@ -1007,6 +1059,7 @@ purged
 push
 put
 put_count
+puts
 query
 question
 queue
@@ -1067,6 +1120,7 @@ refusing
 register
 registered
 registration
+registration_failed
 rehomed
 reimport
 rejected
@@ -1161,6 +1215,7 @@ scaffolded
 scan
 scan_interval_secs
 scanning
+scheduled
 scheduling
 scope
 screen
@@ -1169,6 +1224,7 @@ sealed-key
 search
 search-index
 second
+seconds
 secs
 see
 seeded
@@ -1178,6 +1234,7 @@ seen_ms
 self-minted
 send
 sender
+sending
 sent
 sent_ms
 seq_id
@@ -1187,6 +1244,8 @@ server
 server_seq
 service
 session
+session_changed
+session_ended
 session_id
 session_moved
 sessions
@@ -1246,6 +1305,7 @@ snapshot
 so
 socket
 something
+soon
 sound
 sound_ms
 source
@@ -1274,6 +1334,7 @@ stat
 state
 state_db
 state_dir
+state_in_use
 state_ms
 stats
 status
@@ -1288,6 +1349,8 @@ still
 still_on
 still_on_disk
 stop
+stop_finishing
+stop_unconfirmed
 stopped
 stops
 storage
@@ -1337,6 +1400,7 @@ the
 their
 theirs
 them
+then
 there
 these
 they
@@ -1377,6 +1441,8 @@ transfer_data
 transferred
 transport
 trash
+trash_refused
+trash_unconfirmed
 trashed
 trashes
 trashing
@@ -1406,10 +1472,12 @@ uninstall
 unjournalled
 unknown
 unknown-content
+unknown_folder
 unknown_item
 unlock
 unlocked
 unnamed
+unowned
 unpin
 unpinned
 unproven
@@ -1418,7 +1486,9 @@ unrecorded
 unregistered
 unresolved
 unsafe
+unsaved
 unsent
+unsent_file_of_another_account
 unsupported
 unsynced
 until
