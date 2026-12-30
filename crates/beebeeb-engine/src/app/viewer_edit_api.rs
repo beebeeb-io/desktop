@@ -33,7 +33,7 @@ use crate::account::SessionGeneration;
 use crate::api_client::ApiClient;
 use crate::engine_bridge::{
     BehindAnotherWrite, CopyPlace, EngineBridge, FinderWriteItemKind, FinderWriteOutcome, FinderWriteTarget, home_name,
-    keep_both_name, place_of_a_copy, went_home,
+    keep_both_name, place_of_a_copy, remember_went, went_home,
 };
 use crate::state_db::{FileContractState, FileEntry, FileStatus, PinState, StateDb};
 use crate::write_token::ChainAfter;
@@ -322,6 +322,18 @@ fn open_saves(store: &ViewerSavesStore, file_id: &str, session: SessionGeneratio
         );
     }
     epoch
+}
+
+/// The opening of `file_id` for `session` that is already there, else a new one: saves of the same file at the top from
+/// the same ended share go on as one opening, each after the one before.
+fn opening_to_continue(store: &ViewerSavesStore, file_id: &str, session: SessionGeneration) -> u64 {
+    if let Ok(all) = store.0.lock()
+        && let Some(saves) = all.get(file_id)
+        && saves.session == session
+    {
+        return saves.epoch;
+    }
+    open_saves(store, file_id, session)
 }
 
 /// `change` on the record of `file_id`, only while it is the record of `session` and `epoch`: never one created
@@ -1486,6 +1498,7 @@ impl<C: CredentialStores> Engine<C> {
                         done: self.acct.auth_resume_done.clone(),
                         pass_wanted: self.acct.reconcile_pass_wanted.clone(),
                         pass_served: self.acct.reconcile_pass_served.clone(),
+                        session: Some(self.acct.session_generation()),
                     },
                 )
             })
@@ -1606,7 +1619,7 @@ impl<C: CredentialStores> Engine<C> {
             if db.get_file(file_id)?.is_some() {
                 return Ok(None);
             }
-            let became = match went_home(file_id) {
+            let became = match went_home(session, file_id) {
                 Some(id) => Some(id),
                 None => db.resolve_alias(file_id)?,
             };
@@ -1623,29 +1636,36 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// `text` as a new file at the account's own top level, called `name` when that is free there, else by the name every
-    /// copy takes: the save of a file that is not here any more, or that the account can not change any more.
+    /// copy takes: the save of a file that is not here any more, or that the account can not change any more. `from`:
+    /// the file the words come from; when this session's saves already put them in an own top-level file that is still
+    /// here, the text is that file's next version instead (a conflict makes a new file beside it).
     pub fn save_text_at_the_top_for(
         &self,
         session: SessionGeneration,
+        from: &str,
         name: &str,
         text: &str,
         device: &str,
         hhmm: &str,
     ) -> Result<NewCopy, EditRefused> {
         let content_type = beebeeb_core::media::guess_mime_type(name).map(str::to_string);
-        self.save_bytes_at_the_top_for(session, name, content_type, text.as_bytes(), device, hhmm)
+        self.save_bytes_at_the_top_for(session, from, name, content_type, text.as_bytes(), device, hhmm, false)
     }
 
     /// [`Self::save_text_at_the_top_for`] for any bytes: `bytes` as a new file at the account's own top level, called
-    /// `name` when that is free there.
+    /// `name` when that is free there, or the next version of the file at the top level that took the words of `from`
+    /// before. `local_first`: as for [`Self::save_bytes_local_first_for`] (the Office save).
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn save_bytes_at_the_top_for(
         &self,
         session: SessionGeneration,
+        from: &str,
         name: &str,
         content_type: Option<String>,
         bytes: &[u8],
         device: &str,
         hhmm: &str,
+        local_first: bool,
     ) -> Result<NewCopy, EditRefused> {
         let credentials = self.edit_credentials(session)?;
         // A save: it waits for the engine's own writes, as every save in the app does.
@@ -1653,13 +1673,61 @@ impl<C: CredentialStores> Engine<C> {
         if state.session() != session {
             return Err(EditRefused::NotSignedIn);
         }
+        // The own top-level file that took the words of `from` in this session, if it is still here, not in the Trash
+        // and the account's own to change: the bytes go on as its next version.
+        let mapped = if let Some(mapped_id) = went_home(session, from) {
+            state
+                .with(|db| {
+                    let Some((contract, row)) = changeable(db, &mapped_id)? else {
+                        return Ok(None);
+                    };
+                    let path = row.path.trim_matches('/');
+                    let own_top = row.parent_id.is_none() && !contract.is_shared() && !path.contains('/');
+                    Ok::<_, rusqlite::Error>(own_top.then_some((
+                        mapped_id,
+                        leaf_of(&row.path).to_string(),
+                        contract.current_version,
+                        contract.can_write(),
+                    )))
+                })
+                .map_err(|_| EditRefused::NotSignedIn)?
+                .map_err(|_| EditRefused::Unavailable)?
+        } else {
+            None
+        };
+        if let Some((mapped_id, mapped_name, base, true)) = mapped {
+            let opening = opening_to_continue(&self.acct.viewer_saves, &mapped_id, session);
+            match self.save_bytes_inner(session, &mapped_id, bytes, base, opening, None, local_first) {
+                Ok(SaveEnd::Conflict { .. }) => {
+                    match self.save_bytes_copy_for(session, &mapped_id, bytes, device, hhmm, opening) {
+                        Ok(copy) => {
+                            remember_went(session, from, &copy.id);
+                            return Ok(copy);
+                        }
+                        Err(EditRefused::Gone | EditRefused::ReadOnly) => {}
+                        Err(refused) => return Err(refused),
+                    }
+                }
+                Ok(SaveEnd::Saved { .. }) => {
+                    return Ok(NewCopy { id: mapped_id, name: mapped_name, only_here: false, elsewhere: false });
+                }
+                Ok(end @ (SaveEnd::Queued { .. } | SaveEnd::OnlyHere { .. } | SaveEnd::Uploading { .. })) => {
+                    let only_here = matches!(end, SaveEnd::OnlyHere { .. });
+                    return Ok(NewCopy { id: mapped_id, name: mapped_name, only_here, elsewhere: false });
+                }
+                Err(EditRefused::Gone | EditRefused::ReadOnly) => {}
+                Err(refused) => return Err(refused),
+            }
+        }
         let taken = state
             .with(|db| db.names_at_the_top())
             .map_err(|_| EditRefused::NotSignedIn)?
             .map_err(|_| EditRefused::Unavailable)?;
         let name = home_name(leaf_of(name), device, hhmm, &taken);
         let target = new_file(None, name.clone(), name, content_type);
-        self.queue_new_file(&state, credentials, target, bytes, None, true)
+        let copy = self.queue_new_file(&state, credentials, target, bytes, None, true)?;
+        remember_went(session, from, &copy.id);
+        Ok(copy)
     }
 
     /// The token and the key of the session `session` is, copied while it still is.

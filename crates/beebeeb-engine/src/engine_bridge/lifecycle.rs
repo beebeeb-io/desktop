@@ -52,6 +52,7 @@ impl EngineBridge {
             gone_from_old_place: Default::default(),
             left_behind: Default::default(),
             resume: crate::runner::ResumeTicket::default(),
+            session: None,
             paused: Arc::new(AtomicBool::new(false)),
             backup_api: std::sync::OnceLock::new(),
             chain_after: crate::write_token::ChainAfter::Any,
@@ -179,7 +180,17 @@ impl EngineBridge {
     /// Share the account's resume and pass requests (spec D11; review P2). [`crate::runner`]'s `run` passes the same
     /// ticket it serves in [`Self::reconcile_then_resume`].
     pub fn with_resume(mut self, resume: crate::runner::ResumeTicket) -> Self {
+        if resume.session.is_some() {
+            self.session = resume.session;
+        }
         self.resume = resume;
+        self
+    }
+
+    /// The session this bridge's work belongs to: the engine's own moves of an ended share's changes to the own top
+    /// level are remembered for it (`share_home::went_home`).
+    pub fn with_session(mut self, session: crate::account::SessionGeneration) -> Self {
+        self.session = Some(session);
         self
     }
 

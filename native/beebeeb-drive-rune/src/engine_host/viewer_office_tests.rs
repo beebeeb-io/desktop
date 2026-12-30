@@ -411,6 +411,8 @@ struct EngineState {
     went: Option<(String, String)>,
     /// Every new file asked for at the account's own top level: its name and its bytes.
     at_the_top: Vec<(String, Vec<u8>)>,
+    /// The `from` file each save at the top named.
+    top_from: Vec<String>,
 }
 
 struct TestEngine {
@@ -453,6 +455,7 @@ impl TestEngine {
                 gone: false,
                 went: None,
                 at_the_top: Vec::new(),
+                top_from: Vec::new(),
             }),
         })
     }
@@ -716,6 +719,7 @@ impl ViewerEngine for TestEngine {
     fn save_at_the_top(
         &self,
         _session: SessionGeneration,
+        from: &str,
         name: &str,
         bytes: AtTheTop<'_>,
         _device: &str,
@@ -725,7 +729,9 @@ impl ViewerEngine for TestEngine {
             AtTheTop::Text(text) => text.as_bytes().to_vec(),
             AtTheTop::Office(bytes) => bytes.to_vec(),
         };
-        self.s().at_the_top.push((name.to_string(), bytes));
+        let mut s = self.s();
+        s.at_the_top.push((name.to_string(), bytes));
+        s.top_from.push(from.to_string());
         Ok(NewCopy {
             id: "top1".into(),
             name: name.into(),

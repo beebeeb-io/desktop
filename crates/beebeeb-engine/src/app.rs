@@ -1123,6 +1123,7 @@ impl<C: CredentialStores> Engine<C> {
                     done: self.acct.auth_resume_done.clone(),
                     pass_wanted: self.acct.reconcile_pass_wanted.clone(),
                     pass_served: self.acct.reconcile_pass_served.clone(),
+                    session: Some(self.acct.session_generation()),
                 },
             ));
             Ok(SyncStart::Started)

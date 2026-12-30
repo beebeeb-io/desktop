@@ -11,6 +11,7 @@
 //! Must not: log a name, a path or an id; send anything into a share; take a change of which the bytes are not whole.
 
 use super::*;
+use crate::account::SessionGeneration;
 use crate::state_db::{EndedShares, NewItemHome, PlaceOfNew, RestingSave, RetireParked};
 use std::io::{Seek, Write};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -95,8 +96,8 @@ struct Tried {
 /// Of this run of the app; ids only.
 #[derive(Default)]
 struct Memory {
-    /// The old file and the new one, the oldest first.
-    went: VecDeque<(String, String)>,
+    /// The session, the old file and the new one, the oldest first.
+    went: VecDeque<(SessionGeneration, String, String)>,
     /// By the id of the operation.
     tried: HashMap<String, Tried>,
 }
@@ -131,20 +132,30 @@ pub(crate) fn set_shares_read_for_test(at: Instant) {
     shares_were_read_at(at);
 }
 
-/// The own file the last change of `file_id` became in this run of the app.
-pub(crate) fn went_home(file_id: &str) -> Option<String> {
+/// The own file the last change of `file_id` became in this run of the app, for `session`.
+pub(crate) fn went_home(session: SessionGeneration, file_id: &str) -> Option<String> {
     let memory = memory();
     let went = &memory.as_ref()?.went;
-    went.iter().rev().find(|(old, _)| old == file_id).map(|(_, new)| new.clone())
+    went.iter()
+        .rev()
+        .find(|(of_session, old, _)| *of_session == session && old == file_id)
+        .map(|(_, _, new)| new.clone())
 }
 
-fn remember_went(file_id: &str, new_id: &str) {
+/// The file at the account's own top level that took the words of `file_id` in `session`: the engine's own move of an
+/// ended share's change, or a save at the top made from that file.
+pub(crate) fn remember_went(session: SessionGeneration, file_id: &str, new_id: &str) {
     let mut memory = memory();
     let went = &mut memory.get_or_insert_default().went;
-    while went.len() >= MOST_REMEMBERED {
-        went.pop_front();
+    let mut of_session = went.iter().filter(|(of_session, _, _)| *of_session == session).count();
+    while of_session >= MOST_REMEMBERED {
+        let Some(at) = went.iter().position(|(of_session, _, _)| *of_session == session) else {
+            break;
+        };
+        went.remove(at);
+        of_session -= 1;
     }
-    went.push_back((file_id.to_string(), new_id.to_string()));
+    went.push_back((session, file_id.to_string(), new_id.to_string()));
 }
 
 /// What one refresh made.
@@ -307,7 +318,9 @@ impl EngineBridge {
                     self.tell_it_is_home(&new_id, now);
                     memory().get_or_insert_default().tried.remove(&save.op_id);
                     if !behind_a_newer {
-                        remember_went(file_id, &new_id);
+                        if let Some(session) = self.session {
+                            remember_went(session, file_id, &new_id);
+                        }
                     }
                     made.files += 1;
                     made.bytes += self.db.get_file(&new_id).ok().flatten().map_or(0, |row| row.size_bytes);

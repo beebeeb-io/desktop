@@ -169,10 +169,12 @@ impl<C: CredentialStores> Engine<C> {
         self.save_bytes_copy_for(session, file_id, bytes, device, hhmm, opening)
     }
 
-    /// See the module's doc. `name`, `device` and `hhmm`: as for [`Self::save_text_at_the_top_for`].
+    /// See the module's doc. `from`: the file the words come from; `name`, `device` and `hhmm`: as for
+    /// [`Self::save_text_at_the_top_for`].
     pub fn save_office_at_the_top_for(
         &self,
         session: SessionGeneration,
+        from: &str,
         name: &str,
         bytes: &Zeroizing<Vec<u8>>,
         device: &str,
@@ -180,7 +182,7 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Result<NewCopy, EditRefused> {
         check_package(bytes).map_err(|_| EditRefused::Failed)?;
         let content_type = content_type_of(name).map(str::to_string);
-        self.save_bytes_at_the_top_for(session, name, content_type, bytes, device, hhmm)
+        self.save_bytes_at_the_top_for(session, from, name, content_type, bytes, device, hhmm, true)
     }
 
     /// See the module's doc: a new document called `name` in the folder `folder` (`None`: the top). Its id.

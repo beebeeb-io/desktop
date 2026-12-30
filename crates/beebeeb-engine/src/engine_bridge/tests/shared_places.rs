@@ -1071,7 +1071,7 @@ async fn a_change_made_in_the_app_goes_to_the_own_files_when_its_share_ends() {
         assert!(pc.bridge.db.get_file("home-2").unwrap().is_none());
         assert_eq!(pc.own_files(), BTreeMap::from([("1.txt".to_string(), "my words".to_string())]));
         assert!(pc.is_gone("home-save") && !copy.exists());
-        let new_id = crate::engine_bridge::went_home("home-1").expect("the file it became");
+        let new_id = crate::engine_bridge::went_home(crate::account::SessionGeneration::for_test(1),"home-1").expect("the file it became");
         assert_eq!(pc.path(&new_id), "1.txt");
         assert_eq!(beebeeb_core::item_id::item_class(&new_id).unwrap(), beebeeb_core::item_id::ItemClass::Owner);
         assert_eq!(first.get_or_insert_with(|| new_id.clone()), &new_id);
@@ -1126,7 +1126,7 @@ async fn two_saves_of_an_ended_share_are_one_file_only_when_the_second_names_the
         assert!(pc.is_gone(&one) && pc.is_gone(&two));
         assert!(!first.exists() && !second.exists());
         assert!(pc.bridge.db.get_file(&file).unwrap().is_none());
-        let went = crate::engine_bridge::went_home(&file).unwrap();
+        let went = crate::engine_bridge::went_home(crate::account::SessionGeneration::for_test(1),&file).unwrap();
         assert_eq!(pc.path(&went), "1.txt", "the file is the newest one's");
         drop(pc.server.finish());
     }
@@ -1471,7 +1471,7 @@ async fn a_save_that_went_to_the_own_files_is_told_once_and_in_the_history() {
     pc.refresh().await;
     assert!(crate::engine_bridge::take_home_untold());
     assert!(!crate::engine_bridge::take_home_untold());
-    let new_id = crate::engine_bridge::went_home("told-1").expect("the file it became");
+    let new_id = crate::engine_bridge::went_home(crate::account::SessionGeneration::for_test(1),"told-1").expect("the file it became");
     let line = (new_id, "1.txt".to_string(), Some("1.txt".to_string()));
     assert_eq!(pc.told_in_the_history(), std::slice::from_ref(&line));
 
