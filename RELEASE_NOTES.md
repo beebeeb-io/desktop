@@ -10,6 +10,7 @@
 - **Moving or deleting what somebody shared with you:** only the owner can move or delete the shared file or folder itself for now. Moving items between your own folders and somebody else's folder is not possible yet either.
 - **Files that are only online in OneDrive (Windows):** they are not backed up. The Backups page names what could not be backed up.
 - **Names with an unfinished ending (Windows):** a file you rename to a name ending in `.tmp`, `.part` or `~` while Beebeeb is closed is listed as not sent. It keeps its old name in your account, and you can upload it as a new file from the list.
+- **A copy with a time in its name (Windows):** when Beebeeb saves a copy beside a file that has the same name, the copy's name gets a time with a colon, which Windows does not allow. The copy is in Beebeeb and in your account, but not in File Explorer. Give it another name in Beebeeb and it appears there.
 - **Linux:** the Linux app cannot sign in yet.
 
 ### What's New
@@ -39,7 +40,10 @@
 
 ### Verification
 
-- Counts and by-hand steps to be filled in after the one test: <!-- lead: counts of the one test -->
+- Tests on macOS, on the final code: the sync engine's library 4505 pass / 0 fail (`test result: ok. 4505 passed`), with its other tests 4639 pass / 0 fail, app 4721 pass / 0 fail, the Finder extension's part 146 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4694 pass / 0 fail, app 4469 pass / 0 fail. On Windows: sync engine 4584 pass / 0 fail.
+- By hand on a Mac, with test accounts and a server that takes files straight to storage: a 3.2 GB upload over the update from 0.9.10, whole on the other side; 3.1 GB straight to storage with the app stopped on the way, and the same with that way switched off on the way; a text of an ended share saved twice; a small file from elsewhere while a large one went up; a 3.2 GB backup stopped on the way; the key of an earlier account shown and removed, with the account that is signed in untouched; a saved document that waits, opened from Finder without a connection; a new document in a folder just made, without a connection; a damaged list made again, with Finder after it; a login item removed in System Settings. Every step was right.
+- By hand on Windows 11, with test accounts and the same kind of server: a 600 MB upload over the update from 0.9.10, whole on the other side; 300 MB straight to storage with the app stopped on the way, and the same with that way switched off on the way; a small file from elsewhere while a large one went up; a share that ended while the app was offline, with a changed file, a new folder and an open text saved twice; the key of an earlier account shown and removed; files and folders deleted, moved and put back from the Recycle Bin; a file put back and held open by a program, and a folder deleted for good while a program was in it; changes made while the app was closed, stopped or offline; a computer switched off hard right after a save in a program that kept the file open; a sheet saved, locked at once and saved again; signing out and in. Every step was right but one, which is under Known limitations.
+- Read and compiled, not tried by hand: Low Power Mode on a Mac, and the other points under What's New and Bug Fixes / Hardening.
 - Not measured yet: how much the app reads and how much memory it holds in a very large account.
 - Not verified: Linux on real hardware.
 
