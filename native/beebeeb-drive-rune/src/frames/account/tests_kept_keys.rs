@@ -132,4 +132,7 @@ fn a_removal_that_left_a_key_says_so_in_the_rows_place() {
     assert!(find(&rt, "row-account-kept-keys").is_none());
     assert!(find(&rt, "notice-account-kept-keys-failed").is_some());
     assert!(every_text(&rt).contains("Not everything could be removed. Try again."));
+    // Trying again asks the same question.
+    click(&mut rt, "notice-account-kept-keys-failed-action");
+    assert_eq!(name(&rt, "dlg"), "Remove the keys of 3 accounts?");
 }

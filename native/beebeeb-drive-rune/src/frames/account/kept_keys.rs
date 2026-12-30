@@ -5,6 +5,7 @@
 use crate::theme::icons_settings as ic;
 use crate::theme::tokens::Theme;
 use crate::ui::account_set::{self as set, Look, Size};
+use crate::ui::button::{self, ButtonState, Variant};
 use crate::ui::settings_grid::{notice, row, End, Notice, NoticeTone, Row};
 use crate::ui::skin::{self, Skin};
 use crate::State;
@@ -55,12 +56,23 @@ pub(super) fn question_words(n: usize) -> &'static str {
 pub(super) fn row_el(source: &dyn AccountSource, t: &Theme) -> Option<El> {
     let n = source.kept_keys().filter(|n| *n > 0)?;
     if source.kept_keys_failed() {
+        // Asks the same question again, as the row did.
+        let again = button::button(
+            button::keys("notice-account-kept-keys-failed-action"),
+            "Remove\u{2026}",
+            None,
+            Variant::Secondary,
+            button::Size::Md,
+            ButtonState::Enabled,
+            t,
+        )
+        .on_press(move |s: &mut State| super::ask(s, Dialog::RemoveKeptKeys(n)));
         return Some(notice(
             "notice-account-kept-keys-failed",
             Notice {
                 tone: NoticeTone::Error,
                 text: NOT_ALL_REMOVED.into(),
-                action: None,
+                action: Some(again),
             },
             t,
         ));
