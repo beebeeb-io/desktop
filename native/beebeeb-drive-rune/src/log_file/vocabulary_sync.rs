@@ -242,6 +242,8 @@ fn marked_item_words(toks: &[Tok], at: usize) -> (BTreeSet<String>, usize) {
     let mut kind = None;
     while j < toks.len() {
         match &toks[j] {
+            // `const fn` and `const unsafe fn` are functions: only a constant's own name and `:` follow its `const`.
+            Tok::Ident(name) if name == "const" && toks.get(j + 2) != Some(&Tok::Punct(':')) => {}
             Tok::Ident(name) if name == "fn" || name == "const" || name == "static" => {
                 kind = Some(name.as_str());
                 break;
@@ -488,6 +490,9 @@ fn the_scan_reads_marked_functions_and_constants_only() {
         pub fn marked(x: bool) -> &'static str { if x { "alpha beta" } else { "gamma: {n}" } }
         fn unmarked() -> &'static str { "delta epsilon" }
         // words for the log
+        pub(crate) const fn also(x: bool) -> &'static str { if x { "eta" } else { "theta" } }
+        const UNMARKED: &str = "iota";
+        // words for the log
         const MARKED: &str = "zeta";
         fn call() { log(marked(true)); }
         #[cfg(test)]
@@ -497,5 +502,5 @@ fn the_scan_reads_marked_functions_and_constants_only() {
         }
     "##;
     let found: Vec<String> = log_call_words(src, true).into_iter().collect();
-    assert_eq!(found, ["alpha", "beta", "gamma", "zeta"]);
+    assert_eq!(found, ["alpha", "beta", "eta", "gamma", "theta", "zeta"]);
 }
