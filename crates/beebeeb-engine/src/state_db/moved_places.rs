@@ -407,6 +407,10 @@ pub(super) const MOVED_ROW_PATHS_SQL: &str =
 pub(super) const MOVED_ENTRIES_SQL: &str =
     "SELECT m.file_id, TRIM(f.path, '/') FROM moved_places AS m CROSS JOIN files AS f ON f.file_id = m.file_id";
 
+/// [`StateDb::is_the_only_folder_at`]: the live folders in one folder, by `idx_files_parent_id`.
+const FOLDERS_IN_SQL: &str =
+    "SELECT TRIM(path, '/') FROM files WHERE parent_id IS ?1 AND status != 'trashing' AND item_kind = 'folder'";
+
 impl StateDb {
     /// Whether any entry is not at its row's place. The one lookup an idle tick makes.
     pub fn any_moved_place(&self) -> Result<bool> {
@@ -638,6 +642,29 @@ impl StateDb {
             })
             .collect()
     }
+    /// Whether the folder at `disk` in the sync folder is that of one live row, also when case does not count. `false` too
+    /// when no row is known for it, or its row does not say which folder it is in. Reads the folders beside it.
+    pub(crate) fn is_the_only_folder_at(&self, disk: &str) -> Result<bool> {
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        let (_, Some(id)) = row_side_conn(&conn, disk.trim_matches('/'))? else {
+            return Ok(false);
+        };
+        let Some(row) = get_file_conn(&conn, &id)? else {
+            return Ok(false);
+        };
+        let path = row.path.trim_matches('/');
+        if !row.is_dir() || (row.parent_id.is_none() && path.contains('/')) {
+            return Ok(false);
+        }
+        let place = path.to_lowercase();
+        let mut beside = conn.prepare_cached(FOLDERS_IN_SQL)?;
+        let mut beside = beside.query(params![row.parent_id])?;
+        let mut here = 0;
+        while let Some(folder) = beside.next()? {
+            here += usize::from(folder.get::<_, String>(0)?.to_lowercase() == place);
+        }
+        Ok(here == 1)
+    }
     /// The entries that wait for something a person can see: the ones that need the person first, then the ones that are
     /// in use, oldest first.
     pub fn waiting_places(&self, limit: u32) -> Result<Vec<WaitingPlace>> {
@@ -810,7 +837,7 @@ pub fn first_walk_can_begin() {
 
 /// Whether, since the last call, the first walk ended (or its time was up), or rows became online only
 /// ([`note_places_freed`]): rows that were held back may have an entry made now, though nothing on disk or in the account
-/// changed.
+/// changed. Which rows, it does not say (`runner::Freed::Unknown`).
 pub fn take_places_freed() -> bool {
     let time_is_up = {
         let mut owed = first_walk();

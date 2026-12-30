@@ -4,6 +4,7 @@
 #![cfg(target_os = "windows")]
 
 use crate::follow_places::{Disk, Renamed, Seen};
+use crate::runner::Freed;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
@@ -16,14 +17,14 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 /// The entries of items renamed or moved elsewhere go to their rows' places: the lines that are due, at most a bounded
-/// number. Returns how many lines ended: their rows may need an entry now. Under the tick's pull lock, off the
-/// async workers; the placeholder passes wait (`placed_memo`), so no entry is made for an item halfway.
-pub fn follow_moved_places(sync_root: &Path) -> usize {
-    super::bridge().map_or(0, |bridge| follow_for(&bridge, sync_root))
+/// number. Returns the places that were left and filled: rows there may need an entry now. Under the tick's pull lock, off
+/// the async workers; the placeholder passes wait (`placed_memo`), so no entry is made for an item halfway.
+pub fn follow_moved_places(sync_root: &Path) -> Freed {
+    super::bridge().map_or(Freed::Nothing, |bridge| follow_for(&bridge, sync_root))
 }
 
 /// [`follow_moved_places`] for `bridge`.
-pub(super) fn follow_for(bridge: &crate::engine_bridge::EngineBridge, sync_root: &Path) -> usize {
+pub(super) fn follow_for(bridge: &crate::engine_bridge::EngineBridge, sync_root: &Path) -> Freed {
     let _no_placeholder_pass = super::placed_memo();
     let disk = SyncFolder {
         root: sync_root,
@@ -33,7 +34,7 @@ pub(super) fn follow_for(bridge: &crate::engine_bridge::EngineBridge, sync_root:
     };
     // The sync folder is not there (a drive that is not connected): nothing in it is concluded to be gone.
     if !sync_root.is_dir() {
-        return 0;
+        return Freed::Nothing;
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -46,11 +47,15 @@ pub(super) fn follow_for(bridge: &crate::engine_bridge::EngineBridge, sync_root:
                 waiting = done.waiting,
                 "items renamed elsewhere: pass done"
             );
-            done.moved + done.ended
+            if done.unsure {
+                return Freed::Unknown;
+            }
+            Freed::at(done.left.iter().chain(&done.filled).map(|rel| disk.path(rel)))
         }
         Err(error) => {
             tracing::warn!(%error, "items renamed elsewhere: the pass did not complete; next tick retries");
-            0
+            // Some entries may have been moved before it stopped.
+            Freed::Unknown
         }
     }
 }

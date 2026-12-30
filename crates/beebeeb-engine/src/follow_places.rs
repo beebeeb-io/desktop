@@ -27,7 +27,7 @@
 
 use crate::drive_v2::case_place::CaseRule;
 use crate::state_db::{FileEntry, FileStatus, MovedPlace, PlaceWait, StateDb, first_walk_owed};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Lines one pass looks at, at most: the pull and the placeholder pass wait for it. The rest is due the next tick.
 const LINES_PER_PASS: usize = 1_000;
@@ -35,6 +35,9 @@ const LINES_PER_PASS: usize = 1_000;
 const LONGEST_WAIT_SECS: i64 = 600;
 /// The pause before the second look for an entry that was at neither place.
 const SECOND_LOOK_SECS: i64 = 60;
+
+/// More folders than this around the places of one pass: which rows are in them is not asked.
+const FOLDERS_PER_PASS: usize = 200;
 
 const TEMPORARY_PREFIX: &str = ".bb-moving-";
 const TEMPORARY_SUFFIX: &str = ".tmp";
@@ -156,13 +159,42 @@ pub trait Disk {
     fn let_go(&self, row: &FileEntry) -> bool;
 }
 
-/// What a pass did (counts only).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// What a pass did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Followed {
     pub moved: usize,
     /// Lines that ended without a rename: the entry was there already, or there is none.
     pub ended: usize,
     pub waiting: usize,
+    /// The places in the sync folder that an entry left, or that a line which ended had held.
+    pub left: BTreeSet<String>,
+    /// The places an entry was put at, and those of the rows whose line ended without a move.
+    pub filled: BTreeSet<String>,
+    /// These places do not say everything that may get an entry now.
+    pub unsure: bool,
+}
+
+impl Followed {
+    /// An entry went from `from` to `to`. What is in a folder went with it.
+    fn renamed(&mut self, from: &str, to: &str, is_dir: bool) {
+        if is_dir && !self.unsure {
+            // A place noted in that folder has another path now.
+            let inside = format!("{}/", from.to_lowercase());
+            let mut noted = self.left.iter().chain(&self.filled);
+            self.unsure = noted.any(|place| place.to_lowercase().starts_with(&inside));
+        }
+        self.leaves(from);
+        if !is_temporary_name(split(to).1) {
+            self.filled.insert(to.to_string());
+        }
+    }
+
+    /// `place` is free, or was not taken. No row waits for a temporary name, or for one Windows does not allow.
+    fn leaves(&mut self, place: &str) {
+        if allowed(place) && !is_temporary_name(split(place).1) {
+            self.left.insert(place.to_string());
+        }
+    }
 }
 
 /// Whether Windows lets an entry have every name on `rel`: the one rule every place in the sync folder is asked by.
@@ -226,7 +258,7 @@ pub fn follow(db: &StateDb, disk: &dyn Disk, now: i64, stopping: &dyn Fn() -> bo
                 break 'round true;
             }
             blocked_by.remove(&id);
-            let step = match pass.one(&id) {
+            let step = match pass.look(&id, &mut done) {
                 Ok(step) => step,
                 Err(e) => {
                     failed = Some(e);
@@ -234,11 +266,7 @@ pub fn follow(db: &StateDb, disk: &dyn Disk, now: i64, stopping: &dyn Fn() -> bo
                 }
             };
             match step {
-                step @ (Step::Moved | Step::Ended) => {
-                    match step {
-                        Step::Moved => done.moved += 1,
-                        _ => done.ended += 1,
-                    }
+                Step::Moved | Step::Ended => {
                     todo.extend(behind.remove(&id).unwrap_or_default());
                 }
                 Step::Waits => done.waiting += 1,
@@ -256,7 +284,7 @@ pub fn follow(db: &StateDb, disk: &dyn Disk, now: i64, stopping: &dyn Fn() -> bo
         let Some(id) = ring_member(&blocked_by, &aside) else {
             break false;
         };
-        let step = match pass.step_aside(&id) {
+        let step = match pass.step_aside(&id, &mut done) {
             Ok(Some(old)) => {
                 aside.insert(id.clone(), old);
                 todo.extend(behind.remove(&id).unwrap_or_default());
@@ -276,7 +304,7 @@ pub fn follow(db: &StateDb, disk: &dyn Disk, now: i64, stopping: &dyn Fn() -> bo
         }
     };
     for (id, old) in &aside {
-        if let Err(e) = pass.put_back(id, old) {
+        if let Err(e) = pass.put_back(id, old, &mut done) {
             failed = failed.or(Some(e));
         }
     }
@@ -284,6 +312,7 @@ pub fn follow(db: &StateDb, disk: &dyn Disk, now: i64, stopping: &dyn Fn() -> bo
         return Err(e);
     }
     if stopped {
+        done.unsure = true;
         return Ok(done);
     }
     for id in blocked_by.keys() {
@@ -294,7 +323,26 @@ pub fn follow(db: &StateDb, disk: &dyn Disk, now: i64, stopping: &dyn Fn() -> bo
         // What waited for one of these (its folder, its name) need not sit out its pause.
         db.wake_quiet_places()?;
     }
+    done.unsure = done.unsure || !folders_are_known(db, &done)?;
     Ok(done)
+}
+
+/// Whether every folder around the places of `done` is one folder with one row. Two rows whose paths differ only in case
+/// share a folder on disk: a row in the other one can wait for a name in it, and no place of `done` leads to that row.
+fn folders_are_known(db: &StateDb, done: &Followed) -> rusqlite::Result<bool> {
+    let mut folders: BTreeSet<&str> = BTreeSet::new();
+    for place in done.left.iter().chain(&done.filled) {
+        folders.extend(place.match_indices('/').map(|(at, _)| &place[..at]));
+        if folders.len() > FOLDERS_PER_PASS {
+            return Ok(false);
+        }
+    }
+    for folder in folders {
+        if !db.is_the_only_folder_at(folder)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// An item of a ring (each waits for the next one's name), in which none stepped aside yet.
@@ -324,9 +372,49 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
+    /// [`Self::one`], with what it came to in `done`.
+    fn look(&self, file_id: &str, done: &mut Followed) -> rusqlite::Result<Step> {
+        let was_at = match self.db.get_file(file_id)? {
+            Some(row) => Some(self.db.disk_path_of(file_id, &row.path)?),
+            None => None,
+        };
+        let step = self.one(file_id, done)?;
+        match step {
+            Step::Moved => done.moved += 1,
+            Step::Ended => {
+                done.ended += 1;
+                self.ended(file_id, done)?;
+            }
+            Step::Waits | Step::Behind(_) | Step::Again => return Ok(step),
+        }
+        if let Some(was_at) = was_at {
+            // Also when the entry was found beside it, or nowhere.
+            done.leaves(was_at.trim_matches('/'));
+        }
+        Ok(step)
+    }
+
+    /// The line of `file_id` ended without a move: its row's place may need an entry. What is in a folder can have waited
+    /// with it, or have been made online only ([`Disk::let_go`]), so that asks for everything, as a row that is gone does.
+    fn ended(&self, file_id: &str, done: &mut Followed) -> rusqlite::Result<()> {
+        let Some(row) = self.db.get_file(file_id)? else {
+            done.unsure = true;
+            return Ok(());
+        };
+        let place = self.db.disk_path_of(file_id, &row.path)?;
+        let place = place.trim_matches('/');
+        if row.is_dir() || !allowed(place) {
+            done.unsure = true;
+        }
+        if allowed(place) {
+            done.filled.insert(place.to_string());
+        }
+        Ok(())
+    }
+
     /// Look at one item and move its entry when it can be. Holds the lock of a trash that lands: between the mark on
     /// the row and the removal on disk, the entry stays where the removal looks for it.
-    fn one(&self, file_id: &str) -> rusqlite::Result<Step> {
+    fn one(&self, file_id: &str, done: &mut Followed) -> rusqlite::Result<Step> {
         let _landing = crate::engine_bridge::trash_landing();
         let Some(mut seen) = self.db.moved_place(file_id)? else {
             return Ok(Step::Ended);
@@ -425,7 +513,10 @@ impl Pass<'_> {
             self.is_item(found, &row, &at).unwrap_or(false)
         });
         match renamed {
-            Renamed::Done => self.is_there(&seen, &row, Step::Moved, true),
+            Renamed::Done => {
+                done.renamed(&at, &to, row.is_dir());
+                self.is_there(&seen, &row, Step::Moved, true)
+            }
             Renamed::Gone | Renamed::NoFolder => self.waits(&seen, None),
             Renamed::Taken => self.waits(&seen, Some(PlaceWait::NameTaken)),
             Renamed::Refused => self.waits(&seen, Some(PlaceWait::NameRefused)),
@@ -637,7 +728,7 @@ impl Pass<'_> {
 
     /// Give the entry of `file_id` its temporary name, so the next one of its ring can take its place. The place it had;
     /// `None`: it could not be done.
-    fn step_aside(&self, file_id: &str) -> rusqlite::Result<Option<MovedPlace>> {
+    fn step_aside(&self, file_id: &str, done: &mut Followed) -> rusqlite::Result<Option<MovedPlace>> {
         let _landing = crate::engine_bridge::trash_landing();
         let (Some(mut seen), Some(row)) = (self.db.moved_place(file_id)?, self.db.get_file(file_id)?) else {
             return Ok(None);
@@ -658,13 +749,14 @@ impl Pass<'_> {
         if renamed != Renamed::Done {
             return Ok(None);
         }
+        done.renamed(&at, &beside, row.is_dir());
         self.put_aside(&seen)?;
         Ok(Some(seen))
     }
 
     /// An entry that stepped aside and could not go on (another one of its ring is open) gets its name back, when that
     /// is still free. Else it keeps the temporary one until the next pass.
-    fn put_back(&self, file_id: &str, old: &MovedPlace) -> rusqlite::Result<()> {
+    fn put_back(&self, file_id: &str, old: &MovedPlace, done: &mut Followed) -> rusqlite::Result<()> {
         let _landing = crate::engine_bridge::trash_landing();
         let (Some(mut seen), Some(row)) = (self.db.moved_place(file_id)?, self.db.get_file(file_id)?) else {
             return Ok(());
@@ -683,8 +775,16 @@ impl Pass<'_> {
             self.is_item(found, &row, &at).unwrap_or(false)
         });
         if renamed == Renamed::Done {
+            done.renamed(&at, &back, row.is_dir());
+            // As it was: nothing became free, and nothing new is there.
+            done.left.remove(&back);
+            done.filled.remove(&back);
             self.db.set_moved_place(file_id, old.parent_id.as_deref(), &old.name)?;
         }
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "follow_places_tests.rs"]
+mod tests;

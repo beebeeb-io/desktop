@@ -17,7 +17,7 @@
 //! does not wait for the old one.
 //!
 //! What they look at is a [`Scope`]: after a change, and on the tick after that, only the folders around the paths the feed
-//! named and the rows written since the last passes; everything in all the other cases. A pass that was asked for a few places and could not be sure
+//! named or the mover left and filled ([`Freed`]), and the rows written since the last passes; everything in all the other cases. A pass that was asked for a few places and could not be sure
 //! of them looks at everything, and says so ([`PassOutcome::narrow`]).
 
 use std::collections::BTreeSet;
@@ -64,16 +64,39 @@ impl Scope {
     }
 }
 
+/// Where rows may get their place now, though no path of the feed and no written row names them: items were moved to their
+/// rows' places, or places became free.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Freed {
+    #[default]
+    Nothing,
+    /// Around these paths, as the feed names them.
+    Places(BTreeSet<PathBuf>),
+    /// It is not known where: everything is looked at.
+    Unknown,
+}
+
+impl Freed {
+    /// At `paths`; [`Freed::Nothing`] when there are none.
+    pub fn at(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        let paths: BTreeSet<PathBuf> = paths.into_iter().collect();
+        if paths.is_empty() {
+            Freed::Nothing
+        } else {
+            Freed::Places(paths)
+        }
+    }
+}
+
 /// What this tick did besides the passes, as far as the gate cares.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickWork {
     /// Items the pull applied (`tick.applied_item_ids`).
     pub applied_items: usize,
     /// Queued operations that finished (the queue step's count).
     pub finished_ops: usize,
-    /// Items that were moved to their rows' places, or places that became free: rows anywhere may get their place now, and
-    /// no path and no written row names them.
-    pub places_freed: usize,
+    /// The places that were left or filled this tick.
+    pub places_freed: Freed,
 }
 
 /// What one gated run of the passes reported back: whether something is left to retry, and how much.
@@ -165,7 +188,7 @@ impl PassGate {
         if self.owed == Some(Scope::All) || self.retry_at.is_some_and(|at| now >= at) {
             return Some((RunWhy::Owed, Scope::All));
         }
-        let (named, any_named) = match changes {
+        let (mut named, any_named) = match changes {
             Changes::Unknown => return Some((RunWhy::FeedUnknown, Scope::All)),
             Changes::Paths(paths) => (paths, true),
             Changes::Nothing => (BTreeSet::new(), false),
@@ -174,16 +197,24 @@ impl PassGate {
             Some((RunWhy::Slept, Scope::All))
         } else if self.last_full.is_none_or(|at| now.duration_since(at) >= PASS_BACKSTOP) {
             Some((RunWhy::Backstop, Scope::All))
-        } else if work.places_freed > 0 {
+        } else if work.places_freed == Freed::Unknown {
             Some((RunWhy::TickWork, Scope::All))
-        } else if let Some(Scope::Around(before)) = &self.owed {
-            Some((RunWhy::Owed, Scope::around(before.union(&named).cloned().collect())))
-        } else if work.applied_items > 0 || work.finished_ops > 0 {
-            Some((RunWhy::TickWork, Scope::around(named)))
-        } else if any_named {
-            Some((RunWhy::FeedNamed, Scope::around(named)))
         } else {
-            None
+            let freed = match work.places_freed {
+                Freed::Places(places) => places,
+                Freed::Nothing | Freed::Unknown => BTreeSet::new(),
+            };
+            let any_freed = !freed.is_empty();
+            named.extend(freed);
+            if let Some(Scope::Around(before)) = &self.owed {
+                Some((RunWhy::Owed, Scope::around(before.union(&named).cloned().collect())))
+            } else if any_freed || work.applied_items > 0 || work.finished_ops > 0 {
+                Some((RunWhy::TickWork, Scope::around(named)))
+            } else if any_named {
+                Some((RunWhy::FeedNamed, Scope::around(named)))
+            } else {
+                None
+            }
         }
     }
 

@@ -1100,19 +1100,24 @@ async fn run(
                         // Off the async workers, under the pull's lock.
                         #[cfg(target_os = "windows")]
                         let followed = {
-                            let ended = if db.any_moved_place().unwrap_or(true) {
+                            let moved = if db.any_moved_place().unwrap_or(true) {
                                 let follow_root = sync_root.clone();
                                 tokio::task::spawn_blocking(move || crate::windows_cf::follow_moved_places(&follow_root))
                                     .await
                                     .unwrap_or_else(|e| {
                                         tracing::warn!(error = %e, "items renamed elsewhere: the pass panicked; next tick retries");
-                                        0
+                                        Freed::Unknown
                                     })
                             } else {
-                                0
+                                Freed::Nothing
                             };
                             // What was held back for these, or for the first walk of the sync folder, is placed now.
-                            ended + usize::from(crate::state_db::take_places_freed())
+                            // Which rows those are is not said.
+                            if crate::state_db::take_places_freed() {
+                                Freed::Unknown
+                            } else {
+                                moved
+                            }
                         };
                         // Task 10 — surface freshly detected conflicts.
                         // The engine bridge already flipped status to
@@ -1914,7 +1919,7 @@ use tick_loop::*;
 // RC2-6b: the tick's placeholder passes run only when something can have changed.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod pass_gate;
-pub use pass_gate::{PassGate, PassOutcome, RunWhy, Scope, TickWork};
+pub use pass_gate::{Freed, PassGate, PassOutcome, RunWhy, Scope, TickWork};
 
 mod working_set_signal;
 #[cfg(any(target_os = "macos", any(test, feature = "test-support")))]

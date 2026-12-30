@@ -320,24 +320,24 @@ fn a_named_path_is_looked_at_twice_and_nothing_else_is() {
         Changes::Paths(paths(&["y"])),
     ]);
     let none = TickWork::default();
-    assert_eq!(asked(&mut gate, &mut feed, none, s(0), 0), Some((RunWhy::Owed, Scope::All)));
+    assert_eq!(asked(&mut gate, &mut feed, none.clone(), s(0), 0), Some((RunWhy::Owed, Scope::All)));
     assert_eq!(
-        asked(&mut gate, &mut feed, none, s(1), 0),
+        asked(&mut gate, &mut feed, none.clone(), s(1), 0),
         Some((RunWhy::FeedNamed, Scope::Around(paths(&["d/x"]))))
     );
     // The second look takes along what was named since.
     assert_eq!(
-        asked(&mut gate, &mut feed, none, s(2), 0),
+        asked(&mut gate, &mut feed, none.clone(), s(2), 0),
         Some((RunWhy::Owed, Scope::Around(paths(&["d/x", "y"]))))
     );
-    assert_eq!(asked(&mut gate, &mut feed, none, s(3), 0), None);
+    assert_eq!(asked(&mut gate, &mut feed, none.clone(), s(3), 0), None);
 
     let applied = TickWork {
         applied_items: 1,
-        ..none
+        ..none.clone()
     };
     assert_eq!(
-        asked(&mut gate, &mut feed, applied, s(4), 0),
+        asked(&mut gate, &mut feed, applied.clone(), s(4), 0),
         Some((RunWhy::TickWork, Scope::Around(paths(&[]))))
     );
 }
@@ -351,7 +351,7 @@ fn a_pass_over_a_few_places_does_not_put_off_the_hour() {
     }));
     let none = TickWork::default();
     let ran: Vec<_> = (0..=121)
-        .filter_map(|tick| asked(&mut gate, &mut feed, none, s(tick), 0).map(|(why, scope)| (tick, why, scope)))
+        .filter_map(|tick| asked(&mut gate, &mut feed, none.clone(), s(tick), 0).map(|(why, scope)| (tick, why, scope)))
         .collect();
     let around = || Scope::Around(paths(&["x"]));
     assert_eq!(
@@ -372,20 +372,20 @@ fn a_row_that_waits_for_its_next_try_is_not_forgotten_by_a_pass_over_a_few_place
     let none = TickWork::default();
     // One row is left four times: the next try is a minute after the last.
     for tick in 0..=3 {
-        assert_eq!(asked(&mut gate, &mut feed, none, s(tick), 1), Some((RunWhy::Owed, Scope::All)));
+        assert_eq!(asked(&mut gate, &mut feed, none.clone(), s(tick), 1), Some((RunWhy::Owed, Scope::All)));
     }
     feed.0.push_back(Changes::Paths(paths(&["x"])));
     assert_eq!(
-        asked(&mut gate, &mut feed, none, s(4), 0),
+        asked(&mut gate, &mut feed, none.clone(), s(4), 0),
         Some((RunWhy::FeedNamed, Scope::Around(paths(&["x"]))))
     );
-    assert_eq!(asked(&mut gate, &mut feed, none, s(5), 0), Some((RunWhy::Owed, Scope::All)));
-    assert_eq!(asked(&mut gate, &mut feed, none, s(6), 0), None);
+    assert_eq!(asked(&mut gate, &mut feed, none.clone(), s(5), 0), Some((RunWhy::Owed, Scope::All)));
+    assert_eq!(asked(&mut gate, &mut feed, none.clone(), s(6), 0), None);
 
     // One that left work itself: everything at the next tick.
     feed.0.push_back(Changes::Paths(paths(&["x"])));
-    assert_eq!(asked(&mut gate, &mut feed, none, s(7), 1).map(|(why, _)| why), Some(RunWhy::FeedNamed));
-    assert_eq!(asked(&mut gate, &mut feed, none, s(8), 0), Some((RunWhy::Owed, Scope::All)));
+    assert_eq!(asked(&mut gate, &mut feed, none.clone(), s(7), 1).map(|(why, _)| why), Some(RunWhy::FeedNamed));
+    assert_eq!(asked(&mut gate, &mut feed, none.clone(), s(8), 0), Some((RunWhy::Owed, Scope::All)));
 }
 
 #[test]
@@ -393,23 +393,68 @@ fn freed_places_an_unknown_change_and_too_many_paths_ask_for_everything() {
     let none = TickWork::default();
     let mut gate = PassGate::default();
     let mut feed = told([]);
-    asked(&mut gate, &mut feed, none, s(0), 0);
+    asked(&mut gate, &mut feed, none.clone(), s(0), 0);
     let freed = TickWork {
-        places_freed: 1,
-        ..none
+        places_freed: Freed::Unknown,
+        ..none.clone()
     };
-    assert_eq!(asked(&mut gate, &mut feed, freed, s(1), 0), Some((RunWhy::TickWork, Scope::All)));
+    assert_eq!(asked(&mut gate, &mut feed, freed.clone(), s(1), 0), Some((RunWhy::TickWork, Scope::All)));
 
     // During a second look.
     let mut gate = PassGate::default();
     let mut feed = told([Changes::Nothing, Changes::Paths(paths(&["x"])), Changes::Unknown]);
-    asked(&mut gate, &mut feed, none, s(0), 0);
-    asked(&mut gate, &mut feed, none, s(1), 0);
-    assert_eq!(asked(&mut gate, &mut feed, none, s(2), 0), Some((RunWhy::FeedUnknown, Scope::All)));
+    asked(&mut gate, &mut feed, none.clone(), s(0), 0);
+    asked(&mut gate, &mut feed, none.clone(), s(1), 0);
+    assert_eq!(asked(&mut gate, &mut feed, none.clone(), s(2), 0), Some((RunWhy::FeedUnknown, Scope::All)));
 
     let many = (0..=PATHS_CAP).map(|n| PathBuf::from(n.to_string())).collect();
     let mut gate = PassGate::default();
     let mut feed = told([Changes::Nothing, Changes::Paths(many)]);
-    asked(&mut gate, &mut feed, none, s(0), 0);
-    assert_eq!(asked(&mut gate, &mut feed, none, s(1), 0), Some((RunWhy::FeedNamed, Scope::All)));
+    asked(&mut gate, &mut feed, none.clone(), s(0), 0);
+    assert_eq!(asked(&mut gate, &mut feed, none.clone(), s(1), 0), Some((RunWhy::FeedNamed, Scope::All)));
+}
+
+#[test]
+fn places_the_mover_left_and_filled_are_looked_at_alone() {
+    let none = TickWork::default();
+    let moved = |names: &[&str]| TickWork {
+        places_freed: Freed::at(paths(names)),
+        ..none.clone()
+    };
+    assert_eq!(Freed::at(paths(&[])), Freed::Nothing);
+    let mut gate = PassGate::default();
+    let mut feed = told([Changes::Nothing, Changes::Paths(paths(&["x"]))]);
+    // The first look of a run is over everything, whatever was moved.
+    assert_eq!(asked(&mut gate, &mut feed, moved(&["a"]), s(0), 0), Some((RunWhy::Owed, Scope::All)));
+    // With what the feed named.
+    assert_eq!(
+        asked(&mut gate, &mut feed, moved(&["d/new", "d/old"]), s(1), 0),
+        Some((RunWhy::TickWork, Scope::Around(paths(&["d/new", "d/old", "x"]))))
+    );
+    // And with what the tick before looked at.
+    assert_eq!(
+        asked(&mut gate, &mut feed, moved(&["e"]), s(2), 0),
+        Some((RunWhy::Owed, Scope::Around(paths(&["d/new", "d/old", "e", "x"]))))
+    );
+    assert_eq!(asked(&mut gate, &mut feed, none.clone(), s(3), 0), None);
+
+    // More than one set holds.
+    let many = TickWork {
+        places_freed: Freed::at((0..=PATHS_CAP).map(|n| PathBuf::from(n.to_string()))),
+        ..none.clone()
+    };
+    assert_eq!(asked(&mut gate, &mut feed, many, s(4), 0), Some((RunWhy::TickWork, Scope::All)));
+}
+
+#[test]
+fn places_not_known_ask_for_everything_during_a_second_look_too() {
+    let mut gate = PassGate::default();
+    let mut feed = told([Changes::Nothing, Changes::Paths(paths(&["x"]))]);
+    let unknown = TickWork {
+        places_freed: Freed::Unknown,
+        ..Default::default()
+    };
+    asked(&mut gate, &mut feed, TickWork::default(), s(0), 0);
+    asked(&mut gate, &mut feed, TickWork::default(), s(1), 0);
+    assert_eq!(asked(&mut gate, &mut feed, unknown, s(2), 0), Some((RunWhy::TickWork, Scope::All)));
 }
