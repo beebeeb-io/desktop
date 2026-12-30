@@ -127,6 +127,16 @@ fn a_key_that_stays_is_told() {
 }
 
 #[test]
+fn an_account_that_waits_in_the_account_list_keeps_its_key() {
+    let pc = Pc::new();
+    let session = SessionToken::new("another-invented-token").unwrap();
+    pc.engine.parked_store(B).unwrap().save_session_token(&session).unwrap();
+    assert_eq!(pc.engine.other_accounts_with_a_key(), Some(1));
+    assert_eq!(pc.forget(), Ok(1));
+    assert_eq!(pc.kept(), [ME, B]);
+}
+
+#[test]
 fn an_account_whose_changes_wait_here_keeps_its_key() {
     let pc = Pc::new();
     pc.waiting_changes_of(&Identity::new(Some(B), Some("b@example.eu")));

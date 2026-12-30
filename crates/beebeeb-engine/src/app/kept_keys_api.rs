@@ -10,6 +10,9 @@
 //! in a document was put aside at a switch. Waiting work that names no account, or a database that cannot say, could be
 //! anybody's: then no account is counted and no key goes.
 //!
+//! An account that waits in the list of accounts on this computer (`account_switch`) is still signed in here: it is in
+//! neither answer. Its own Sign out in that list takes its key.
+//!
 //! Must not: read, copy or log a key; touch the working key, the session, a lock entry or anything of the account that is
 //! signed in; log an id or a number of accounts.
 
@@ -18,6 +21,7 @@ use std::path::Path;
 use super::lost_folder_keep::has_unsent_changes;
 use super::{CredentialStores, Engine};
 use crate::account::SessionGeneration;
+use crate::keychain::AuthSecretStore;
 use crate::moved_aside::{self, Why};
 use crate::state_db::{ReadOnlyOpenError, StateDb};
 
@@ -62,6 +66,10 @@ impl<C: CredentialStores> Engine<C> {
     fn other_accounts_keys(&self) -> Result<Vec<String>, ()> {
         let vault = self.vault();
         let mut others = vault.other_kept_keys().map_err(|_| ())?;
+        // One that waits in the account list is still signed in; a store that cannot say counts as that.
+        others.retain(|user_id| {
+            self.parked_store(user_id).is_some_and(|store| matches!(store.holds_session_token(), Ok(false)))
+        });
         if others.is_empty() {
             return Ok(others);
         }
