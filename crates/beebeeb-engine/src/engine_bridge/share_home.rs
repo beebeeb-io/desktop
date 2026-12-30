@@ -317,10 +317,10 @@ impl EngineBridge {
                 Ok(Some(new_id)) => {
                     self.tell_it_is_home(&new_id, now);
                     memory().get_or_insert_default().tried.remove(&save.op_id);
-                    if !behind_a_newer {
-                        if let Some(session) = self.session {
-                            remember_went(session, file_id, &new_id);
-                        }
+                    if !behind_a_newer
+                        && let Some(session) = self.session
+                    {
+                        remember_went(session, file_id, &new_id);
                     }
                     made.files += 1;
                     made.bytes += self.db.get_file(&new_id).ok().flatten().map_or(0, |row| row.size_bytes);

@@ -690,17 +690,17 @@ impl<C: CredentialStores> Engine<C> {
                 }
                 _ => None,
             };
-            if let (Some(before), Some(after)) = (upto_before, upto_after) {
-                if before == after {
-                    *NOTHING_LEFT.lock().unwrap_or_else(PoisonError::into_inner) = Some(NothingLeft {
-                        session,
-                        account: self.config.account_id.clone(),
-                        api_base: self.config.api_base.clone(),
-                        setting,
-                        mark,
-                        upto: after,
-                    });
-                }
+            if let (Some(before), Some(after)) = (upto_before, upto_after)
+                && before == after
+            {
+                *NOTHING_LEFT.lock().unwrap_or_else(PoisonError::into_inner) = Some(NothingLeft {
+                    session,
+                    account: self.config.account_id.clone(),
+                    api_base: self.config.api_base.clone(),
+                    setting,
+                    mark,
+                    upto: after,
+                });
             }
         }
         tracing::info!(

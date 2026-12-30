@@ -93,7 +93,7 @@ struct Refused {
 /// The helper's own count from its last answer that had one, and how many such answers came.
 #[derive(Clone, Copy, Default)]
 struct HelperCount {
-    gen: u64,
+    generation: u64,
     count: u32,
 }
 
@@ -103,7 +103,7 @@ thread_local! {
     /// Slide changes the editor refused, oldest first, until the poll takes them back ([`settle`]).
     static REFUSED: RefCell<VecDeque<Refused>> = const { RefCell::new(VecDeque::new()) };
     /// The helper's own slide count, when an answer had one.
-    static HELPER: RefCell<HelperCount> = const { RefCell::new(HelperCount { gen: 0, count: 0 }) };
+    static HELPER: RefCell<HelperCount> = const { RefCell::new(HelperCount { generation: 0, count: 0 }) };
 }
 
 /// What one of the four slide changes does to the deck's count; `None`: not one of them.
@@ -130,7 +130,7 @@ pub(crate) fn sending() -> Option<Sent> {
 pub(crate) fn helper_count(count: u32) {
     HELPER.with(|h| {
         let mut h = h.borrow_mut();
-        h.gen = h.gen.wrapping_add(1);
+        h.generation = h.generation.wrapping_add(1);
         h.count = count;
     });
 }
@@ -160,7 +160,7 @@ pub(crate) fn settle(ui: &mut viewers::Ui) -> bool {
     let helper = HELPER.with(|h| *h.borrow());
     let mut changed = false;
     for r in refused.into_iter().rev() {
-        let count = if helper.gen > r.sent.helper_gen {
+        let count = if helper.generation > r.sent.helper_gen {
             helper.count.max(1)
         } else {
             (i64::from(deck.view.count) - i64::from(r.sent.delta)).max(1) as u32
@@ -183,7 +183,7 @@ pub fn send(s: &mut State, op: EditOp) -> bool {
     let id = id.to_string();
     let slides_change = delta.is_some();
     if let (Some(delta), Some(l)) = (delta, before) {
-        let helper_gen = HELPER.with(|h| h.borrow().gen);
+        let helper_gen = HELPER.with(|h| h.borrow().generation);
         let sent = Sent {
             count: l.count,
             current: l.current,

@@ -208,7 +208,7 @@ fn pass_over_all(db: &StateDb, sync_root: &std::path::Path, memo: &mut PlacedMem
     }
     let reconciled = match rows {
         Ok(rows) => reconcile_rows_after(db, sync_root, rows),
-        Err(_) => super::reconcile_placeholder_state_over(db, sync_root, None),
+        Err(_) => super::reconcile_placeholder_state(db, sync_root, None),
     };
     let counts = reconciled.counts;
     if placed.whole && rows_were_read(&counts) {
@@ -275,7 +275,7 @@ fn reconcile_rows_after(
     sync_root: &std::path::Path,
     rows: Vec<(FileEntry, bool)>,
 ) -> crate::os_state_reconcile::ReconcilePlan {
-    super::reconcile_placeholder_state_over(db, sync_root, rows_for_reconcile(db, rows))
+    super::reconcile_placeholder_state(db, sync_root, rows_for_reconcile(db, rows))
 }
 
 /// Every folder the pass made was among its rows with everything below it: its own row was in the rows and not on
@@ -691,7 +691,7 @@ fn populate_placeholders_with_rows(
     // synced before gets no new entry until the first walk ended (at most 15 minutes). Its end wakes the tick's pass. An
     // item that came in since the start has none yet, and gets it at once: a file saved under its name would be held.
     match db.placeable_before_the_walk() {
-        Ok(only) => populate_only_with_rows(db, sync_root, memo, mode, only, rows),
+        Ok(only) => populate_only(db, sync_root, memo, mode, only, rows),
         Err(e) => {
             tracing::warn!(error = %e, "could not read which items came in since the start; no placeholder is made this pass");
             PopulateStats {
@@ -702,19 +702,9 @@ fn populate_placeholders_with_rows(
     }
 }
 
-/// The online-only rows, or while the first walk is owed those of them in `only`.
+/// The online-only rows, or while the first walk is owed those of them in `only`; from `rows` read already (`None`: read
+/// them here).
 fn populate_only(
-    db: &StateDb,
-    sync_root: &std::path::Path,
-    memo: &mut PlacedMemo,
-    mode: Mode,
-    only: Option<std::collections::HashSet<String>>,
-) -> PopulateStats {
-    populate_only_with_rows(db, sync_root, memo, mode, only, None)
-}
-
-/// [`populate_only`] over `rows` read already (`None`: read the online-only ones here).
-fn populate_only_with_rows(
     db: &StateDb,
     sync_root: &std::path::Path,
     memo: &mut PlacedMemo,

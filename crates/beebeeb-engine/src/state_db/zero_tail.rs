@@ -219,10 +219,10 @@ impl StateDb {
     /// The lines sent before `cutoff` (seconds) go: at a start after a stop, lines older than a day. How many went.
     pub fn forget_sent_while_open_before(&self, cutoff: i64) -> Result<usize> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
-        Ok(conn.execute(
+        conn.execute(
             "DELETE FROM sent_while_open WHERE sent_at < ?1",
             params![cutoff],
-        )?)
+        )
     }
 
     /// Every line of `sent_while_open`, in file id order.

@@ -477,6 +477,7 @@ impl EngineBridge {
                     let members = self.for_members(op.parent_id.as_deref(), place.as_deref());
                     self.owe_member_keys(&members, &proposed_id, crate::owner_keys::publish::Added::Made);
                 }
+                let direct = upload.is_direct();
                 let session = UploadResume {
                     op_id: op.op_id.clone(),
                     payload_path: payload_path_str.clone(),
@@ -493,7 +494,7 @@ impl EngineBridge {
                     is_create,
                     // Every session this code opens sends an id it chose itself.
                     self_minted: true,
-                    direct: upload.is_direct(),
+                    direct,
                     completed_version: None,
                     completed_object_version_id: None,
                     completed_mime_type: None,
@@ -581,7 +582,7 @@ impl EngineBridge {
                 }
             }
         };
-        match body {
+        return match body {
             Ok(completed) => {
                 // §8.6.1: the version this upload produced, from the server's reply. An
                 // idempotent repeat answers `already_completed` with neither field; its version
@@ -710,7 +711,7 @@ impl EngineBridge {
                 }
                 Err(error.into())
             }
-        }
+        };
         }
     }
 

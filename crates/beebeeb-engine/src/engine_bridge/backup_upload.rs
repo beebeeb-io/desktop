@@ -13,7 +13,7 @@
 
 use super::*;
 use sha2::{Digest as _, Sha256};
-use std::io::Read;
+use std::io::{Read, Seek as _};
 use crate::state_db::{BackupContentSeen, BackupDropNote, BackupEnqueue, BackupUploadOp, BackupUploadResume, NewBackupUpload};
 
 /// Why a backup op was dropped without a record. The next pass plans the file again.
@@ -104,17 +104,20 @@ pub fn open_source_read_only(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// The digest of a file from its start, and how many bytes went into it.
+type HashSoFar = std::sync::Arc<std::sync::Mutex<(Sha256, u64)>>;
+
 /// A reader of a person's file for a backup upload that goes on: it seeks as core's writer does, and on Windows it
 /// digests the bytes from the start of the file (the prefix it seeks over included), so the M12 digest is the whole
 /// file's. Elsewhere it only passes reads and seeks on.
 struct HashingSeekReader {
     inner: std::fs::File,
     position: u64,
-    state: Option<std::sync::Arc<std::sync::Mutex<(Sha256, u64)>>>,
+    state: Option<HashSoFar>,
 }
 
 impl HashingSeekReader {
-    fn new(inner: std::fs::File) -> (Self, Option<std::sync::Arc<std::sync::Mutex<(Sha256, u64)>>>) {
+    fn new(inner: std::fs::File) -> (Self, Option<HashSoFar>) {
         let state = cfg!(target_os = "windows")
             .then(|| std::sync::Arc::new(std::sync::Mutex::new((Sha256::new(), 0u64))));
         (Self { inner, position: 0, state: state.clone() }, state)

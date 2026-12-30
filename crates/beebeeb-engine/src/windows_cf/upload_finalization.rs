@@ -339,7 +339,7 @@ pub(super) fn settle_sent_while_open(db: &StateDb, root: &Path) {
         // The mark succeeded later: the file is in sync again.
         if let Ok(Some(row)) = db.get_file(&line.file_id)
             && let Some(place) = crate::engine_bridge::entry_place(db, root, &line.file_id, &row.path)
-            && placeholders::placeholder_in_sync(&place) == Some(true)
+            && super::placeholders::placeholder_in_sync(&place) == Some(true)
         {
             forget_sent_while_open(db, &line.file_id);
         }

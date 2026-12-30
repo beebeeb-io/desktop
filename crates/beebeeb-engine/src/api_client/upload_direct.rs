@@ -72,7 +72,7 @@ pub(super) fn upload_may_start(base_url: &str, token: &str) -> bool {
     let registry = health_registry().lock().unwrap_or_else(|e| e.into_inner());
     registry
         .get(&health_key(base_url, token))
-        .map_or(true, |health| health.may_start(dt::Direction::Upload, now))
+        .is_none_or(|health| health.may_start(dt::Direction::Upload, now))
 }
 
 /// Note that the upload direction gave up for this account (`DirectHealth::gave_up`).
@@ -81,7 +81,7 @@ pub(super) fn note_upload_gave_up(base_url: &str, token: &str) {
     let mut registry = health_registry().lock().unwrap_or_else(|e| e.into_inner());
     registry
         .entry(health_key(base_url, token))
-        .or_insert_with(dt::DirectHealth::new)
+        .or_default()
         .gave_up(dt::Direction::Upload, now);
 }
 
@@ -161,7 +161,7 @@ impl ApiClient {
     /// Every failure goes through core's `UploadChunkState`: wait, a new link, the commit again, or
     /// the file over the API. `GaveUp` means the session cannot finish direct; `Failed` is a
     /// failure the API path would meet too. Neither text carries a URL or a token.
-    pub async fn upload_part_direct(
+    pub(crate) async fn upload_part_direct(
         &self,
         session: &str,
         index: u32,

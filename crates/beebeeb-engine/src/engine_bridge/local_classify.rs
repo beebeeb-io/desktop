@@ -59,7 +59,7 @@ impl EngineBridge {
     pub fn classify_local_path(&self, sync_root: &Path, path: &Path) -> Option<FinderWriteTarget> {
         match self.classify_local_path_verdict(sync_root, path) {
             LocalPathVerdict::Write(target) => Some(target),
-            LocalPathVerdict::Settled | LocalPathVerdict::Skip => None,
+            LocalPathVerdict::Settled | LocalPathVerdict::NotRead | LocalPathVerdict::Skip => None,
         }
     }
 

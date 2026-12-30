@@ -409,10 +409,10 @@ fn a_pass_before_the_first_walk_ended_is_not_whole() {
     track(&r.db, "old.txt", ItemKind::File);
     let mut memo = PlacedMemo::default();
     // As while the walk is owed: only what came in since the start.
-    let s = populate_only(&r.db, &r.root, &mut memo, Mode::Full, Some(["new.txt".to_string()].into()));
+    let s = populate_only(&r.db, &r.root, &mut memo, Mode::Full, Some(["new.txt".to_string()].into()), None);
     assert_eq!((s.created, s.whole), (1, false), "{s:?}");
     assert!(!memo.is_whole);
-    let s = populate_only(&r.db, &r.root, &mut memo, Mode::Full, None);
+    let s = populate_only(&r.db, &r.root, &mut memo, Mode::Full, None, None);
     assert_eq!((s.created, s.whole), (1, true), "{s:?}");
 }
 

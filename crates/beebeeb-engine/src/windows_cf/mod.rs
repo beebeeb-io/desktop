@@ -1479,28 +1479,20 @@ fn placed_memo() -> std::sync::MutexGuard<'static, populate::PlacedMemo> {
 /// ## Zero-knowledge
 ///
 /// Never logs a path or filename — only counts and milliseconds.
+///
+/// Over `rows` the pass already read (`None`: read them all here).
 #[cfg(target_os = "windows")]
-fn reconcile_placeholder_state(
-    db: &crate::state_db::StateDb,
-    sync_root: &std::path::Path,
-) -> crate::os_state_reconcile::ReconcilePlan {
-    reconcile_placeholder_state_with(db, sync_root, &RECONCILE_CURSOR, None)
-}
-
-/// Where the sentinel window of the next pass over every row starts.
-#[cfg(target_os = "windows")]
-static RECONCILE_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// [`reconcile_placeholder_state_with`] over `rows` the pass already read (`None`: read them all here), with the
-/// sentinel window cursor of the pass over every row.
-#[cfg(target_os = "windows")]
-pub(super) fn reconcile_placeholder_state_over(
+pub(super) fn reconcile_placeholder_state(
     db: &crate::state_db::StateDb,
     sync_root: &std::path::Path,
     rows: Option<Vec<(crate::state_db::FileEntry, bool)>>,
 ) -> crate::os_state_reconcile::ReconcilePlan {
     reconcile_placeholder_state_with(db, sync_root, &RECONCILE_CURSOR, rows)
 }
+
+/// Where the sentinel window of the next pass over every row starts.
+#[cfg(target_os = "windows")]
+static RECONCILE_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// [`reconcile_placeholder_state`] with a cursor of the caller's, over `rows` as `file_overview_rows` gives them
 /// (`None`: all of them). Writes the deltas, logs one counts line, and returns what it decided.

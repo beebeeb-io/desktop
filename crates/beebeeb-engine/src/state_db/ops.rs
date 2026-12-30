@@ -3,6 +3,9 @@
 use super::local_moves::MoveOut;
 use super::*;
 
+/// The staged copy a held write serves: `(op_id, write_id, payload_path, parked, sealed)`.
+pub type FetchSource = (String, String, String, bool, bool);
+
 impl StateDb {
     pub fn enqueue_operation(&self, op: &PendingOperation) -> Result<()> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -970,7 +973,7 @@ impl StateDb {
     /// W286: `(op_id, write_id, payload_path, parked, sealed)` — the op's id, its write id, and whether the staged
     /// copy is a sealed Office save (opened in memory on its way to the place, never written sealed).
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub fn queue_fetch_source(&self, file_id: &str) -> Result<Option<(String, String, String, bool, bool)>> {
+    pub fn queue_fetch_source(&self, file_id: &str) -> Result<Option<FetchSource>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         let found = conn
             .query_row(

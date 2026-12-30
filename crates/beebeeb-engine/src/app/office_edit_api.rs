@@ -307,10 +307,10 @@ impl<C: CredentialStores> Engine<C> {
 /// Why the queue refused a new document, by the error it carries (never a name or a byte).
 fn new_document_queue_refused(err: &anyhow::Error) -> EditRefused {
     for cause in err.chain() {
-        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            if io.kind() == std::io::ErrorKind::StorageFull {
-                return EditRefused::NoRoom;
-            }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::StorageFull
+        {
+            return EditRefused::NoRoom;
         }
         let text = cause.to_string().to_ascii_lowercase();
         if text.contains("read-only") || text.contains("read only") {

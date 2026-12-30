@@ -70,14 +70,6 @@ pub(super) fn settle_children_sql(count: usize) -> String {
     )
 }
 
-/// Sets the inherited mark of these rows to `state`, where the row follows its folder.
-pub(super) fn settle_set_sql(state: &str, count: usize) -> String {
-    let marks = vec!["?"; count].join(",");
-    format!(
-        "UPDATE files SET inherited_pin_state = '{state}' WHERE file_id IN ({marks}) AND pin_state = 'inherit'"
-    )
-}
-
 /// The rows below a switched folder by path prefix whose inherited mark or time is not the switched state yet, at most
 /// [`SETTLE_PART`], in path order: a folder comes before its contents.
 pub(super) fn settle_path_ids_sql(own_only: bool) -> String {
@@ -123,15 +115,6 @@ pub(super) fn settle_unpin_sql() -> String {
             AND (EXISTS (SELECT 1 FROM files p WHERE p.file_id = f.parent_id AND NOT ({PINNED_SQL}))
                  OR (f.parent_id IS NULL AND (instr(trim(f.path, '/'), '/') = 0 OR f.shared_root_id = f.file_id)))
           LIMIT {SETTLE_PART}"
-    )
-}
-
-/// The rows a folder was switched before a Mac's keep could be logged: kept, or said to be, and the log does not agree.
-pub(super) fn settle_untold_sql() -> String {
-    format!(
-        "SELECT file_id FROM files
-          WHERE ({PINNED_SQL} OR kept_told = 1) AND ({PINNED_SQL}) IS NOT COALESCE(kept_told, 0)
-          ORDER BY file_id"
     )
 }
 
@@ -366,7 +349,7 @@ impl StateDb {
                       WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0'{own})
                       ORDER BY file_id ASC"
                 ))?;
-                let rows = stmt.query_map(params![root_path], |row| row.get::<_, String>(0))?;
+                let rows = stmt.query_map(params![path], |row| row.get::<_, String>(0))?;
                 rows.collect::<Result<Vec<_>>>()?
             };
             tx.execute(
@@ -557,7 +540,7 @@ impl StateDb {
         let cursor_now = touched_seq(&tx)?.unwrap_or(0);
         tx.commit()?;
         drop(conn);
-        let _ = self.0.let_one_in();
+        self.0.let_one_in();
         remember_settle_cursor(&key.0, key.1, cursor_now);
         Ok(changed)
     }

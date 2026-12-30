@@ -118,7 +118,6 @@ pub struct DesktopUploadInitResponse {
 
 impl DesktopUploadInitResponse {
     /// Did the server open this session for direct upload (presigned PUTs straight to storage)?
-    #[allow(dead_code)]
     pub fn is_direct(&self) -> bool {
         beebeeb_core::direct_transfer::upload_init_selects_direct(self.transport.as_deref())
     }
