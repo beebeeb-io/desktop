@@ -113,7 +113,8 @@ impl StagedPlain {
         refuse_link(&self.dir, &self.leaf)?;
 
         // The copy is on disk before the last look names the place: an error here is the copy's error, and nothing is renamed.
-        self.file.sync_data()?;
+        // On a Mac in that order only, without emptying the whole drive's cache for every file and thumbnail Finder asks for.
+        crate::staged_payload::flush_file(&self.file)?;
 
         // Task 2523 (review P2-1): the last look, after the whole copy is written and right before the place is replaced.
         if !place_unchanged() {
