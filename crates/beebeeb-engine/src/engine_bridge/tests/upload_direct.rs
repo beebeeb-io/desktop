@@ -387,10 +387,13 @@ async fn a_give_up_at_the_second_part_starts_over_the_api_and_lands_once() {
     let payload = sparse_payload(dir.path(), LARGE_SIZE);
     let server = DirectMock::start(true, Some(1));
     let bridge = test_bridge_with_api(&dir.path().join("state.db"), server.base_url.clone(), [42u8; 32]);
-    bridge.db.enqueue_operation(&large_create_op(&payload)).unwrap();
+    // An op that gave direct transfer up is remembered by its id for the whole run: this test's own id keeps it from
+    // the other tests.
+    let op = PendingOperation { op_id: "op-upload-gives-up".into(), ..large_create_op(&payload) };
+    bridge.db.enqueue_operation(&op).unwrap();
 
     let outcome = bridge.process_due_operations(dir.path(), 200).await.unwrap();
-    assert_eq!(outcome.completed_op_ids, vec![OP_ID.to_string()], "lands once");
+    assert_eq!(outcome.completed_op_ids, vec![op.op_id.clone()], "lands once");
     assert!(outcome.retried_op_ids.is_empty(), "a give-up is no failed try");
 
     let requests = server.finish();
