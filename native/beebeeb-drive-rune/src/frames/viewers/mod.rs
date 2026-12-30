@@ -815,11 +815,7 @@ impl Ui {
             doc.keep_place();
         }
         if self.editor.is_some() {
-            self.text_top = Some(
-                (crate::frames::editor_minimap::current_scroll() / place::TEXT_LINE_H)
-                    .round()
-                    .max(0.0) as usize,
-            );
+            self.text_top = Some(place::editor_first_line());
         }
         self.caret_to_show = self.editor.is_some();
         self.stand = matches!(self.file.body, Body::Sheet(_));

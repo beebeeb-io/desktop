@@ -287,12 +287,14 @@ impl BoardAccount {
             }
         }
     }
-    /// W285: how many accounts other than this one keep a key here (`None`: not known).
+    /// How many accounts other than this one keep a key here (`None`: not known).
+    #[cfg(test)]
     pub fn keeping_keys(mut self, count: Option<usize>) -> Self {
         self.kept_keys = count;
         self
     }
-    /// W285: a removal leaves a key behind.
+    /// A removal leaves a key behind.
+    #[cfg(test)]
     pub fn kept_keys_stay(mut self) -> Self {
         self.kept_keys_stay = true;
         self

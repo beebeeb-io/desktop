@@ -502,8 +502,6 @@ pub fn open<C: CredentialStores>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     fn squeezed(text: &str) -> String {
         text.chars().filter(|c| !c.is_whitespace()).collect()
     }

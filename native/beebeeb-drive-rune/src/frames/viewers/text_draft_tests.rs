@@ -258,7 +258,7 @@ fn a_draft_of_this_window_is_put_back_by_itself() {
     let editor = ui.editor.as_ref().expect("the editor is back");
     assert!(editor.from.is_none(), "typed on the version on screen");
     assert!(ui.toast.is_none(), "nothing is said about it");
-    assert_eq!(ui.focus.as_deref(), Some(EDITOR_KEY));
+    assert_eq!(ui.focus, Some(EDITOR_KEY));
     assert_eq!(*seen.calls.borrow(), ["begin from 3, restored: true"]);
     ui.save();
     assert_eq!(

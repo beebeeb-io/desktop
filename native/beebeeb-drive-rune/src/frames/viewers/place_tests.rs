@@ -457,7 +457,7 @@ fn a_text_comes_back_in_its_editor_at_its_caret_and_its_line() {
             }
         );
         assert!(!format!("{here:?}").contains("line 4"), "numbers only, no word of the text");
-        assert_eq!(ui.place_now(), here);
+        assert_eq!(ui.place_now(), Some(here.clone()));
 
         // Away (the window closed, the editor with it) and back on the same text.
         ui.editor = None;
@@ -467,7 +467,7 @@ fn a_text_comes_back_in_its_editor_at_its_caret_and_its_line() {
         assert_eq!(editor.caret_line(), 4);
         assert_eq!(caret_col(editor), 2);
         assert_eq!(ui.text_top, Some(5), "the line at the top");
-        assert_eq!(ui.focus.as_deref(), Some(EDITOR_KEY));
+        assert_eq!(ui.focus, Some(EDITOR_KEY));
         assert!(ui.text_restore.is_none());
     });
 }

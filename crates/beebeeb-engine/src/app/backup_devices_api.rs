@@ -162,6 +162,7 @@ pub enum DevicesRefused {
 
 impl DevicesRefused {
     /// The refusal's name, for a log line.
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::NotSignedIn => "not_signed_in",

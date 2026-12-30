@@ -2,7 +2,7 @@
 //! of the helper, Settings in front). Numbers only, in the window's memory: nothing of the file's content, nothing on the
 //! disk, nothing in a log. A sign-out and a close by the person drop it.
 
-use std::cell::Cell;
+use std::cell::Cell as Kept;
 
 use beebeeb_office_protocol::office::{EditOp, HitMode, PageRect};
 
@@ -17,7 +17,7 @@ pub(super) const TEXT_LINE_H: f32 = 21.0;
 
 thread_local! {
     /// The line at the top of the reader's text as it was last scrolled (`note_read_scroll`), on this thread.
-    static READ_LINE: Cell<usize> = Cell::new(0);
+    static READ_LINE: Kept<usize> = const { Kept::new(0) };
 }
 
 /// The text reader's scroll offset was reported: the line at its top is kept.
@@ -28,7 +28,7 @@ pub(super) fn note_read_scroll(at: rune::ScrollPos) {
 
 /// The line at the top of the reader last noted.
 fn read_first_line() -> usize {
-    READ_LINE.with(Cell::get)
+    READ_LINE.with(Kept::get)
 }
 
 /// A new file or a new version: its reader starts at the top.
@@ -42,21 +42,15 @@ pub(super) fn set_read_scroll_for_test(line: usize) {
 }
 
 /// The line at the top of the editor as last scrolled (`editor_minimap`).
-fn editor_first_line() -> usize {
-    (crate::frames::editor_minimap::current_scroll() / TEXT_LINE_H)
+pub(super) fn editor_first_line() -> usize {
+    (super::editor_minimap::current_scroll() / TEXT_LINE_H)
         .round()
         .max(0.0) as usize
 }
 
 #[cfg(test)]
 pub(super) fn set_editor_scroll_for_test(line: usize) {
-    crate::frames::editor_minimap::note_scroll(rune::ScrollPos {
-        offset: [0.0, line as f32 * TEXT_LINE_H],
-        max: [0.0, 0.0],
-        viewport: [0.0, 0.0],
-        drawn: [0.0, 0.0],
-        direction: Default::default(),
-    });
+    super::editor_minimap::set_scroll_for_test(line as f32 * TEXT_LINE_H);
 }
 
 /// The place in a text or note, to put back once it is on screen: numbers only, lines and columns from 0.

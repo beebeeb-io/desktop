@@ -513,12 +513,16 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
         self.dirty = true;
     }
 
-    /// Take the kept keys of the other accounts away for the session on screen, on a worker.
+    /// Take the kept keys of the other accounts away for the session their count was read for, on a worker.
     fn remove_kept_keys(&mut self) {
-        if !self.open() || self.kept_keys_removing {
+        let counted_for = self
+            .kept_keys
+            .as_ref()
+            .filter(|held| self.is_now(held.session, &held.account))
+            .map(|held| held.session);
+        let Some(turn) = counted_for.filter(|_| !self.kept_keys_removing) else {
             return;
-        }
-        let turn = self.engine.session_turn();
+        };
         let asked_as = stamp(&self.engine);
         let started = spawn(
             "account-kept-keys-remove",
@@ -703,6 +707,10 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
             }
             Answer::KeptKeys { made_for, count } => {
                 self.kept_keys_reading = false;
+                if count.is_none() && self.kept_keys_failed {
+                    // A removal left a key and how many is not known now: the page goes on saying so.
+                    return;
+                }
                 // Not known, or an answer for another session: no row, and nothing of the earlier one is held.
                 let Some(count) = count.filter(|n| *n > 0) else {
                     self.kept_keys = None;
@@ -736,9 +744,8 @@ impl<C: CredentialStores + 'static> EngineAccountSource<C> {
                     }
                     Err(()) => self.kept_keys_failed = true,
                 }
-                if self.showing == Some(Kind::Overview) {
-                    self.read_kept_keys();
-                }
+                // Counted again while the page shows, after a read from before the removal is in (`pump`).
+                self.kept_keys_asked_for = None;
             }
             Answer::SignedOut {
                 about,
@@ -949,7 +956,8 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         }
         if kind == Kind::Overview {
             self.kept_keys_failed = false;
-            self.kept_keys_asked_for = Some(self.engine.session_turn());
+            // With a read of before still out, `pump` asks once that one is in.
+            self.kept_keys_asked_for = (!self.kept_keys_reading).then(|| self.engine.session_turn());
             self.read_kept_keys();
         }
     }
@@ -1331,9 +1339,8 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
         self.actions.sign_out_result()
     }
 
-    /// Core's step-up for this session, waited for here (see `actions::Actions::step_up`).
     fn kept_keys(&self) -> Option<usize> {
-        self.current(&self.kept_keys).map(|held| held.value)
+        self.current(&self.kept_keys).copied()
     }
     fn kept_keys_failed(&self) -> bool {
         self.kept_keys_failed && self.kept_keys.is_some()
@@ -1341,6 +1348,8 @@ impl<C: CredentialStores + 'static> AccountSource for EngineAccountSource<C> {
     fn remove_kept_keys(&mut self) {
         EngineAccountSource::remove_kept_keys(self);
     }
+
+    /// Core's step-up for this session, waited for here (see `actions::Actions::step_up`).
     fn step_up(&mut self, password: Password<'_>, purpose: Purpose) -> Result<StepUp, Refused> {
         if purpose == Purpose::ChangePassword {
             return self.password.keep(password);

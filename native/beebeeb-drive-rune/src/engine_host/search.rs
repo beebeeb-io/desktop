@@ -102,6 +102,7 @@ impl NotReady {
     }
 
     /// The log's line.
+    // words for the log
     fn words(self) -> &'static str {
         match self {
             NotReady::State(_) => "search: the list on this PC could not be read",

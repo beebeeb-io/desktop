@@ -83,6 +83,7 @@ pub enum ActionError {
 
 impl ActionError {
     /// A few words, for a log line (never a server's own words).
+    // words for the log
     pub fn words(self) -> &'static str {
         match self {
             Self::NotSignedIn => "not signed in",

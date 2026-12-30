@@ -107,6 +107,7 @@ impl AddRefused {
     }
 
     /// The refusal's name, for a log line (no path, no name).
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::InsideSyncFolder => "inside_sync_folder",
@@ -166,6 +167,7 @@ impl RemoveRefused {
     }
 
     /// The refusal's name, for a log line (no path, no name, never the server's words).
+    // words for the log
     pub fn kind(&self) -> &'static str {
         match self {
             Self::NotChosen => "not_chosen",

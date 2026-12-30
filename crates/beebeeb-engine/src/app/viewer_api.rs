@@ -407,6 +407,7 @@ pub enum OpenFileError {
 
 impl OpenFileError {
     /// The kind in a word, for a log line.
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::NotSignedIn => "not_signed_in",

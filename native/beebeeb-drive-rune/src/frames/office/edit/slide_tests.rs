@@ -959,7 +959,7 @@ fn office_slides_edit_a_refused_change_after_one_that_worked_keeps_the_new_count
     assert_eq!(deck(&mut rt), (3, 5), "the one that worked counts on its own");
     {
         let mut log = log.borrow_mut();
-        let pending: Vec<super::Sent> = log.pending_refusals.drain(..).collect();
+        let pending: Vec<super::Sent> = std::mem::take(&mut log.pending_refusals);
         for sent in pending {
             refused(sent);
         }
@@ -987,7 +987,7 @@ fn office_slides_edit_the_helpers_count_wins_over_a_put_back() {
     e.slides = Some(5);
     {
         let mut log = log.borrow_mut();
-        let pending: Vec<super::Sent> = log.pending_refusals.drain(..).collect();
+        let pending: Vec<super::Sent> = std::mem::take(&mut log.pending_refusals);
         for sent in pending {
             refused(sent);
         }

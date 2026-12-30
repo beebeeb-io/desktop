@@ -84,22 +84,18 @@ impl Ui {
     }
 
     /// A draft of this very window, typed on the version on screen: back in its editor by itself, with no question, at
-    /// `spot`. `false`: hand it out as an offer (the band).
-    fn put_own_draft(&mut self, opened: &str, kept: KeptText, spot: Option<TextAt>) -> bool {
-        if kept.base != self.file.version {
-            return false;
-        }
+    /// `spot`.
+    fn put_own_draft(&mut self, opened: &str, kept: KeptText, spot: Option<TextAt>) {
         self.set_aside = false;
         self.text_offer = None;
         self.source.draft_begin(&self.file.id, opened, &kept.text, kept.base, true);
-        let mut editor = Editor::new(kept.text.to_string(), opened);
+        let mut editor = Editor::new(kept.text.to_string(), opened.to_string());
         if let Some(at) = spot {
             self.text_top = Some(Self::apply_spot(&mut editor, at));
         }
         self.editor = Some(editor);
         self.toast = None;
         self.focus = Some(EDITOR_KEY);
-        true
     }
 
     /// Between presses: the source is told what the editor holds; with no editor open, a draft of the text on screen is
@@ -117,17 +113,16 @@ impl Ui {
         };
         self.text_offer_read = true;
         let own = self.own_draft.take();
-        let spot = self.text_restore.take();
+        let mut spot = self.text_restore.take();
         let mut changed = false;
-        let mut spot: Option<TextAt> = spot;
         if let Some(kept) = kept {
-            if own == Some(kept.base) && self.put_own_draft(&text, kept, spot) {
-                spot = None;
-                changed = true;
+            // Only the draft of this very window, typed on the version on screen; any other is offered in the band.
+            if own == Some(kept.base) && kept.base == self.file.version {
+                self.put_own_draft(&text, kept, spot.take());
             } else {
                 self.text_offer = Some(kept);
-                changed = true;
             }
+            changed = true;
         }
         if let Some(at) = spot
             && self.editor.is_none()
@@ -212,7 +207,7 @@ impl Ui {
         let Some(kept) = self.text_offer.take() else { return false };
         self.set_aside = false;
         self.source.draft_begin(&self.file.id, &opened, &kept.text, kept.base, true);
-        let mut editor = Editor::new(kept.text.to_string(), opened);
+        let mut editor = Editor::new(kept.text.to_string(), opened.to_string());
         editor.from = (kept.base != self.file.version).then_some(kept.base);
         if let Some(at) = self.text_restore.take() {
             self.text_top = Some(Self::apply_spot(&mut editor, at));

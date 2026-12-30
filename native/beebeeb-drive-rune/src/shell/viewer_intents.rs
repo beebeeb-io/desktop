@@ -216,6 +216,7 @@ pub fn open_failed_later(s: &mut State, why: ActionError) -> bool {
 }
 
 /// The kind of a failed open, for the log (never a name).
+// words for the log
 fn why_words(why: ActionError) -> &'static str {
     match why {
         ActionError::Unavailable => "sync is not running",

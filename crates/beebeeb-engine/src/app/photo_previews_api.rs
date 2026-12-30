@@ -58,6 +58,7 @@ pub enum PreviewsRefused {
 }
 
 impl PreviewsRefused {
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::NotSignedIn => "not signed in",

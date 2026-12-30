@@ -533,7 +533,7 @@ fn a_renamed_folder_runs_narrow_and_leaves_nothing() {
     assert!(ran.narrow && !ran.retry && ran.left == 0, "{ran:?}");
     assert!(r.db.files_touched().unwrap().unwrap().ids.is_empty(), "nothing left to look at");
     assert!(placeholders::is_cloud_placeholder(&r.root.join("e")));
-    assert!(placeholders::is_cloud_placeholder(&r.root.join("e\f19.txt")));
+    assert!(placeholders::is_cloud_placeholder(&r.root.join(r"e\f19.txt")));
 }
 
 #[test]
@@ -545,8 +545,8 @@ fn a_new_folder_with_files_runs_narrow_and_makes_both() {
     let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&r.root]));
     assert!(ran.narrow && !ran.retry && ran.left == 0, "{ran:?}");
     assert!(placeholders::is_cloud_placeholder(&r.root.join("new")));
-    assert!(placeholders::is_cloud_placeholder(&r.root.join("new\a.txt")));
-    assert!(placeholders::is_cloud_placeholder(&r.root.join("new\b.txt")));
+    assert!(placeholders::is_cloud_placeholder(&r.root.join(r"new\a.txt")));
+    assert!(placeholders::is_cloud_placeholder(&r.root.join(r"new\b.txt")));
 }
 
 #[test]
@@ -576,7 +576,7 @@ fn a_missing_moved_place_runs_over_everything() {
     let (r, mut memo) = placed_root();
     track(&r.db, "a.txt", ItemKind::File);
     r.db.set_moved_place("a.txt", None, "a.txt").unwrap();
-    r.db.moved_place_waits("a.txt", Some(crate::state_db::moved_places::PlaceWait::Missing), 0)
+    r.db.moved_place_waits("a.txt", Some(crate::state_db::PlaceWait::Missing), 0)
         .unwrap();
     let found = rows_around(&r.db, &r.root, &memo, &[r.root.join("top.txt")].into());
     assert!(found.is_none(), "a line that waits for a missing entry looks at everything");

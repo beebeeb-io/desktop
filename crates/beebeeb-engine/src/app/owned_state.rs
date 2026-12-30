@@ -59,6 +59,7 @@ pub enum LocalStateRefused {
 
 impl LocalStateRefused {
     /// The refusal's name, for a log line.
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::SignedOut => "signed_out",

@@ -40,6 +40,7 @@ pub enum SetupRefused {
 
 impl SetupRefused {
     /// The refusal's name, for a log line.
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::SessionMoved => "session_moved",
@@ -228,6 +229,7 @@ pub enum LostFolderRefused {
 
 impl LostFolderRefused {
     /// The refusal's name, for a log line.
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::NotLost => "not_lost",

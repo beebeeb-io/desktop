@@ -134,6 +134,7 @@ pub enum SafetyRefused {
 }
 
 impl SafetyRefused {
+    // words for the log
     pub fn kind(self) -> &'static str {
         match self {
             Self::NotSignedIn => "not_signed_in",
