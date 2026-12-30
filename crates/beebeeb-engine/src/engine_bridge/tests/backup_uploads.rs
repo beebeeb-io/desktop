@@ -805,3 +805,51 @@ async fn a_parked_backup_op_never_holds_its_key_and_a_purged_session_is_abandone
     );
     assert_eq!(count_rows(&bridge, "backup_upload_resume"), 0);
 }
+
+/// W298: a switched-off backup source leaves no plan folder, and a folder of an op that is still there is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turning_off_a_backup_source_leaves_no_plan_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = person_file(dir.path(), "turn-off-plan.bin", b"the folder is switched off");
+    let before = source_state(&source);
+    let server = UploadMockServer::start(true);
+    let (bridge, sync_root) = backup_bridge(dir.path(), server.base_url.clone(), ALICE);
+    let op_id = enqueue(&bridge, &source);
+    bridge.process_due_operations(&sync_root, 200).await.unwrap();
+    assert!(
+        bridge.db.backup_upload_resume(&op_id).unwrap().is_some(),
+        "precondition: a session is open"
+    );
+
+    let state = tempfile::tempdir().unwrap();
+    let going_out = state.path().join("going-out");
+    let live = going_out.join(format!("backup-{op_id}"));
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("plan.json"), b"{}").unwrap();
+    let orphan = going_out.join("backup-00000000-0000-4000-8000-000000000000");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("plan.json"), b"{}").unwrap();
+
+    crate::state_paths::STATE_DIR_OVERRIDE
+        .scope(state.path().to_path_buf(), async {
+            crate::engine_bridge::upload_goes_on::forget_gone(&crate::identity::REAL, &bridge.db);
+            assert!(!orphan.exists(), "a folder without an op goes");
+            assert!(live.exists(), "the folder of a live op stays");
+            assert_eq!(
+                bridge.turn_off_backup_uploads("pictures").await.unwrap(),
+                1,
+                "the folder's op is dropped"
+            );
+            assert!(!live.exists(), "the switched-off source leaves no folder");
+        })
+        .await;
+    assert_eq!(backup_ops(&bridge), 0);
+    assert_eq!(count_rows(&bridge, "backup_upload_resume"), 0);
+    let requests = server.finish();
+    assert_eq!(
+        requests.iter().filter(|r| r.path.ends_with("/upload/abandon")).count(),
+        1,
+        "abandoned"
+    );
+    assert_eq!(source_state(&source), before, "the source is never written");
+}

@@ -9,7 +9,7 @@
 //! Tests: `engine_bridge/tests/upload_goes_on.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use beebeeb_core::chunk_stream::ChunkEncryptor;
@@ -20,7 +20,7 @@ use beebeeb_transfer::background::{
 
 use super::EngineError;
 use super::chunk_lanes::UPLOAD_LANES;
-use crate::state_db::UploadResume;
+use crate::state_db::{BackupUploadResume, UploadResume};
 
 /// From this size on an upload keeps what it needs to go on. A smaller one is sent again in a minute or two.
 const FROM: i64 = 256 * 1024 * 1024;
@@ -29,6 +29,8 @@ const LEFT_FREE: u64 = 2 * 1024 * 1024 * 1024;
 const PLAN: &str = "plan.json";
 /// The folder in the state folder that holds one folder for each upload.
 const GOING_OUT: &str = "going-out";
+/// The folder of a backup op is `backup-<op_id>`: the queue id of a backup op is a plain uuid like any other.
+const BACKUP_PREFIX: &str = "backup-";
 const NOT_WRITTEN: &str = "an upload that goes on could not be written";
 const NOT_READ: &str = "an upload that goes on could not be read";
 
@@ -52,6 +54,11 @@ pub(super) fn folder(identity: &'static crate::identity::EngineIdentity, op_id: 
     Some(state.join(GOING_OUT).join(op_id))
 }
 
+/// The folder of the backup upload `op_id`, in its own folder under `going-out/`.
+pub(super) fn backup_folder(identity: &'static crate::identity::EngineIdentity, op_id: &str) -> Option<PathBuf> {
+    folder(identity, &format!("{BACKUP_PREFIX}{op_id}"))
+}
+
 /// The plan of an upload that begins. `None`: it is a small one, or its folder cannot be made; it is sent without a plan.
 pub(super) fn start(dir: PathBuf, session: &UploadResume, payload: &Path, staged_hash: Option<&str>) -> Option<GoesOn> {
     if session.payload_size < FROM {
@@ -68,32 +75,79 @@ pub(super) fn start_in(
     staged_hash: Option<&str>,
 ) -> Option<GoesOn> {
     forget(&dir);
-    let begun = begin(&dir, session, payload, staged_hash);
+    let begun = begin(
+        &dir,
+        &session.op_id,
+        &session.upload_session_id,
+        &session.server_file_id,
+        session.chunk_size_bytes,
+        session.chunk_count,
+        source(session, staged_hash),
+        payload,
+    );
     if begun.is_none() {
         forget(&dir);
     }
     begun
 }
 
-fn begin(dir: &Path, session: &UploadResume, payload: &Path, staged_hash: Option<&str>) -> Option<GoesOn> {
+/// The plan of a backup upload that begins, with the person's file as its source. `None`: it is smaller than
+/// [`FROM`], or its folder cannot be made; it is sent without a plan.
+pub(super) fn start_backup(dir: PathBuf, session: &BackupUploadResume, source: &Path) -> Option<GoesOn> {
+    if session.fingerprint.size < FROM as u64 {
+        return None;
+    }
+    start_backup_in(dir, session, source)
+}
+
+/// [`start_backup`] for a backup upload of any size.
+pub(super) fn start_backup_in(dir: PathBuf, session: &BackupUploadResume, source: &Path) -> Option<GoesOn> {
+    forget(&dir);
+    let begun = begin(
+        &dir,
+        &session.op_id,
+        &session.upload_session_id,
+        &session.server_file_id,
+        session.chunk_size_bytes,
+        session.chunk_count,
+        backup_source(&session.fingerprint),
+        source,
+    );
+    if begun.is_none() {
+        forget(&dir);
+    }
+    begun
+}
+
+#[allow(clippy::too_many_arguments)]
+fn begin(
+    dir: &Path,
+    upload_id: &str,
+    upload_session_id: &str,
+    file_id: &str,
+    chunk_size_bytes: i64,
+    chunk_count: i64,
+    source: UploadSourceIdentity,
+    payload: &Path,
+) -> Option<GoesOn> {
     std::fs::create_dir_all(dir).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).ok()?;
     }
-    if !has_room(dir, session) {
+    if !has_room(dir, chunk_size_bytes) {
         return None;
     }
     let planner = BackgroundUploadPlanner::new(
-        session.op_id.as_str(),
-        session.upload_session_id.as_str(),
-        session.server_file_id.as_str(),
+        upload_id,
+        upload_session_id,
+        file_id,
         dir.to_path_buf(),
-        room(session),
-        session.chunk_size_bytes as u64,
-        u32::try_from(session.chunk_count).ok()?,
-        source(session, staged_hash),
+        room(chunk_size_bytes),
+        chunk_size_bytes as u64,
+        u32::try_from(chunk_count).ok()?,
+        source,
     )
     .ok()?;
     let mut goes_on = GoesOn {
@@ -115,17 +169,73 @@ pub(super) fn restore(
     payload: &Path,
     staged_hash: Option<&str>,
 ) -> Option<GoesOn> {
+    restore_with(
+        dir,
+        &session.upload_session_id,
+        &session.server_file_id,
+        session.chunk_size_bytes,
+        source(session, staged_hash),
+        payload,
+        staged_hash,
+    )
+}
+
+/// The plan `dir` holds for a backup `session`, with the person's file as its source; `None`: the backup starts over.
+/// The fingerprint is the one the session was opened with, so another size, time or file id refuses it. Reads the
+/// sealed plaintext again, so it runs on a blocking thread only.
+pub(super) fn restore_backup(
+    dir: PathBuf,
+    session: &BackupUploadResume,
+    payload: &Path,
+    fingerprint: &beebeeb_backup::Fingerprint,
+) -> Option<GoesOn> {
+    if &session.fingerprint != fingerprint {
+        return None;
+    }
+    restore_with(
+        dir,
+        &session.upload_session_id,
+        &session.server_file_id,
+        session.chunk_size_bytes,
+        backup_source(fingerprint),
+        payload,
+        None,
+    )
+}
+
+/// [`restore_backup`] with a fingerprint already taken (the retry checks it against the session's).
+pub(super) fn restore_backup_in(
+    dir: PathBuf,
+    session: &BackupUploadResume,
+    payload: &Path,
+    fingerprint: &beebeeb_backup::Fingerprint,
+) -> Option<GoesOn> {
+    restore_backup(dir, session, payload, fingerprint)
+}
+
+fn restore_with(
+    dir: PathBuf,
+    upload_session_id: &str,
+    file_id: &str,
+    chunk_size_bytes: i64,
+    current: UploadSourceIdentity,
+    payload: &Path,
+    staged_hash: Option<&str>,
+) -> Option<GoesOn> {
     let bytes = std::fs::read(dir.join(PLAN)).ok()?;
-    let current = source(session, staged_hash);
     let BackgroundRestore::Resumed(mut planner) = BackgroundUploadPlanner::from_bytes(&bytes, &dir, &current).ok()?
     else {
         return None;
     };
     let of = planner.restart_plan();
-    if of.upload_session_id != session.upload_session_id || of.file_id != session.server_file_id {
+    if of.upload_session_id != upload_session_id || of.file_id != file_id {
         return None;
     }
-    if planner.committed_chunks() as usize + planner.remaining_chunks() == 0 || !has_room(&dir, session) {
+    if planner.committed_chunks() as usize + planner.remaining_chunks() == 0 || !has_room(&dir, chunk_size_bytes) {
+        return None;
+    }
+    // The plaintext hash covers every sealed piece: a hash that lagged would let another piece through.
+    if !planner.staged_plaintext_hash_complete() {
         return None;
     }
     // The copy is the one its pieces were sealed from, and it is whole.
@@ -159,10 +269,24 @@ impl GoesOn {
 
     /// The writer that goes on with the same version, at the first piece that was not sealed yet.
     pub(super) fn writer(&self, key: FileKey) -> Result<ChunkEncryptor, EngineError> {
+        self.writer_with(key, self.open_payload()?)
+    }
+
+    /// [`writer`](Self::writer) over a reader the caller opened (a backup digests the source as it is read).
+    pub(super) fn writer_with<R: Read + Seek + Send + 'static>(
+        &self,
+        key: FileKey,
+        reader: R,
+    ) -> Result<ChunkEncryptor, EngineError> {
         Ok(self
             .planner
-            .resume_encryptor_with_file_key(key, self.open_payload()?)
+            .resume_encryptor_with_file_key(key, reader)
             .map_err(anyhow::Error::new)?)
+    }
+
+    /// How many pieces were sealed so far: the piece the writer continues at.
+    pub(super) fn sealed_chunks(&self) -> u64 {
+        u64::from(self.planner.committed_chunks()) + self.planner.remaining_chunks() as u64
     }
 
     /// The sealed frame of piece `index`: the one on disk when it was sealed before, else the next one of `writer`, once
@@ -267,35 +391,47 @@ pub(super) fn forget(dir: &Path) {
     }
 }
 
-/// Once in a run of the program: the folders whose upload has no row any more go (one that was cancelled, or an account
-/// that signed out). What is in them is sealed, and its key is not there.
-pub(super) fn forget_ended(identity: &'static crate::identity::EngineIdentity, db: &crate::state_db::StateDb) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let Ok(state) = crate::state_paths::beebeeb_state_dir_for(identity) else {
-            return;
+/// The folders whose upload has no row any more go (one that was cancelled, or an account that signed out). What is in
+/// them is sealed, and its key is not there.
+pub(super) fn forget_gone(identity: &'static crate::identity::EngineIdentity, db: &crate::state_db::StateDb) {
+    let Ok(state) = crate::state_paths::beebeeb_state_dir_for(identity) else {
+        return;
+    };
+    let Ok(folders) = std::fs::read_dir(state.join(GOING_OUT)) else {
+        return;
+    };
+    for folder in folders.flatten() {
+        let path = folder.path();
+        let Some(name) = folder.file_name().to_str().map(str::to_owned) else {
+            continue;
         };
-        let Ok(folders) = std::fs::read_dir(state.join(GOING_OUT)) else {
-            return;
-        };
-        for folder in folders.flatten() {
-            if let Some(op_id) = folder.file_name().to_str()
-                && matches!(db.get_upload_resume(op_id), Ok(None))
-            {
-                forget(&folder.path());
+        let ended = match name.strip_prefix(BACKUP_PREFIX) {
+            Some(op_id) => {
+                matches!(db.backup_upload_op(op_id), Ok(None))
+                    && matches!(db.backup_upload_resume(op_id), Ok(None))
             }
+            None => matches!(db.get_upload_resume(&name), Ok(None)),
+        };
+        if ended {
+            forget(&path);
         }
-    });
+    }
 }
 
-/// The most the sealed pieces of one upload take on the disk: one for each lane, and two more.
-fn room(session: &UploadResume) -> u64 {
-    (UPLOAD_LANES as u64 + 2) * (session.chunk_size_bytes as u64 + 28)
+/// Once in a run of the program: [`forget_gone`].
+pub(super) fn forget_ended(identity: &'static crate::identity::EngineIdentity, db: &crate::state_db::StateDb) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| forget_gone(identity, db));
+}
+
+/// The most the sealed pieces of one upload take on the disk: one for each lane (the pieces on their way).
+fn room(chunk_size_bytes: i64) -> u64 {
+    UPLOAD_LANES as u64 * (chunk_size_bytes.max(0) as u64 + 28)
 }
 
 /// Whether the disk of `dir`, which is there, has room for the pieces. A disk that does not say is taken to have it.
-fn has_room(dir: &Path, session: &UploadResume) -> bool {
-    crate::preview_store::disk_space(dir).is_none_or(|(_, free)| free >= LEFT_FREE + room(session))
+fn has_room(dir: &Path, chunk_size_bytes: i64) -> bool {
+    crate::preview_store::disk_space(dir).is_none_or(|(_, free)| free >= LEFT_FREE + room(chunk_size_bytes))
 }
 
 /// What the plan knows the staged copy by.
@@ -304,6 +440,27 @@ fn source(session: &UploadResume, staged_hash: Option<&str>) -> UploadSourceIden
         size_bytes: session.payload_size as u64,
         modified_unix_ms: session.payload_mtime_ns / 1_000_000,
         content_hash: staged_hash.and_then(hash_bytes),
+    }
+}
+
+/// What the plan of a backup upload knows its source by: the fingerprint the session was opened with, size, time and
+/// file id together in the content hash (the plan's source identity has no file id of its own).
+fn backup_source(fingerprint: &beebeeb_backup::Fingerprint) -> UploadSourceIdentity {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    hash.update(fingerprint.size.to_be_bytes());
+    hash.update(fingerprint.modified_ms.to_be_bytes());
+    match fingerprint.file_id {
+        Some(id) => {
+            hash.update([1u8]);
+            hash.update(id.to_be_bytes());
+        }
+        None => hash.update([0u8]),
+    }
+    UploadSourceIdentity {
+        size_bytes: fingerprint.size,
+        modified_unix_ms: fingerprint.modified_ms,
+        content_hash: Some(hash.finalize().into()),
     }
 }
 

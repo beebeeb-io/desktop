@@ -12,6 +12,8 @@
 //! Logs carry ids, counts and categories, never a name or a path.
 
 use super::*;
+use sha2::{Digest as _, Sha256};
+use std::io::Read;
 use crate::state_db::{BackupContentSeen, BackupDropNote, BackupEnqueue, BackupUploadOp, BackupUploadResume, NewBackupUpload};
 
 /// Why a backup op was dropped without a record. The next pass plans the file again.
@@ -102,6 +104,71 @@ pub fn open_source_read_only(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// A reader of a person's file for a backup upload that goes on: it seeks as core's writer does, and on Windows it
+/// digests the bytes from the start of the file (the prefix it seeks over included), so the M12 digest is the whole
+/// file's. Elsewhere it only passes reads and seeks on.
+struct HashingSeekReader {
+    inner: std::fs::File,
+    position: u64,
+    state: Option<std::sync::Arc<std::sync::Mutex<(Sha256, u64)>>>,
+}
+
+impl HashingSeekReader {
+    fn new(inner: std::fs::File) -> (Self, Option<std::sync::Arc<std::sync::Mutex<(Sha256, u64)>>>) {
+        let state = cfg!(target_os = "windows")
+            .then(|| std::sync::Arc::new(std::sync::Mutex::new((Sha256::new(), 0u64))));
+        (Self { inner, position: 0, state: state.clone() }, state)
+    }
+
+    fn catch_up(&mut self) -> std::io::Result<()> {
+        let Some(state) = &self.state else { return Ok(()); };
+        let hashed = {
+            let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.1 > self.position { *guard = (Sha256::new(), 0); }
+            guard.1
+        };
+        if hashed >= self.position { return Ok(()); }
+        self.inner.seek(std::io::SeekFrom::Start(hashed))?;
+        let mut remaining = self.position - hashed;
+        let mut buf = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+            let n = self.inner.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "backup source ended early"));
+            }
+            let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.0.update(&buf[..n]);
+            guard.1 += n as u64;
+            remaining -= n as u64;
+        }
+        self.inner.seek(std::io::SeekFrom::Start(self.position))?;
+        Ok(())
+    }
+}
+
+impl std::io::Read for HashingSeekReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.catch_up()?;
+        let n = self.inner.read(buf)?;
+        self.position += n as u64;
+        if let Some(state) = &self.state {
+            let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.0.update(&buf[..n]);
+            guard.1 += n as u64;
+        }
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for HashingSeekReader {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let position = self.inner.seek(pos)?;
+        self.position = position;
+        Ok(position)
+    }
+}
+
 fn unix_millis_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -113,6 +180,13 @@ impl EngineBridge {
     /// Every request the backup pass makes goes through it, never through `self.api`.
     pub(super) fn backup_api(&self) -> &ApiClient {
         self.backup_api.get_or_init(|| Arc::new(self.api.for_backup_pass()))
+    }
+
+    /// The plan folder of a backup op goes when the op is over, dropped, or its source switched off.
+    fn forget_backup_plan(&self, op_id: &str) {
+        if let Some(dir) = super::upload_goes_on::backup_folder(self.identity, op_id) {
+            super::upload_goes_on::forget(&dir);
+        }
     }
 
     /// `BackupHost::enqueue_upload` (spec §4.3): queue one file of a backed-up folder for this account. A `New` file
@@ -177,6 +251,8 @@ impl EngineBridge {
             log_queue_state_moved(op_id, "backup");
             return Err(QueueStateMoved.into());
         };
+        super::upload_goes_on::forget_ended(self.identity, &self.db);
+        let plan_dir = super::upload_goes_on::backup_folder(self.identity, op_id);
         let previous = self.db.backup_upload_resume(op_id)?;
         // R10 (Review Focus 3): an op queued for another account is never sent, whatever is still in the queue.
         if self.db.backup_owner_key()?.as_deref() != Some(op.account_owner.as_str()) {
@@ -227,7 +303,10 @@ impl EngineBridge {
         // chunks still to send is abandoned, and the same bytes go again from their first chunk in a new one now, not
         // after the next pass. One the server holds EVERY chunk of, for the same bytes, with its completion name
         // stored, is completed again and nothing else: its `complete` may already have been sent, and dropping it
-        // would back the file up a second time under a new id (`upload_v2::resume_step`).
+        // would back the file up a second time under a new id (`upload_v2::resume_step`). A large session whose plan
+        // is on disk with the same source goes on where it was (`upload_goes_on`).
+        let mut going_on: Option<super::upload_goes_on::GoesOn> = None;
+        let mut stored_completion_name: Option<String> = None;
         let resumed = match previous {
             Some(previous) => {
                 if previous.fingerprint != before {
@@ -242,30 +321,67 @@ impl EngineBridge {
                     && plan_ok
                     && upload_v2::resume_step(true, previous.acked_chunks, previous.chunk_count)
                         == upload_v2::ResumeStep::CompleteOnly;
-                let stored_name = self.db.backup_upload_completion_name(op_id)?.filter(|_| complete_only);
-                if let Some(name) = stored_name {
+                let stored_name = self.db.backup_upload_completion_name(op_id)?;
+                if complete_only && let Some(name) = stored_name.clone() {
                     tracing::info!(
                         op_id = %op_id,
                         file_id = %op.file_id,
                         chunk_count = previous.chunk_count,
                         "backup: the server holds every chunk of the persisted session — completing it"
                     );
-                    Some((previous, name))
-                } else if previous.server_file_id == op.file_id && self.abandon_backup_session(&previous).await? {
-                    None
+                    stored_completion_name = Some(name);
+                    Some(previous)
                 } else {
-                    // The server did not let go of it: the next pass plans the file under an id of its own.
-                    return self
-                        .drop_backup(claimed, Some(&previous), BackupDrop::SessionNotResumable)
-                        .await;
+                    let mut restored = None;
+                    if plan_ok
+                        && previous.server_file_id == op.file_id
+                        && previous.chunk_format == beebeeb_core::chunk_stream::ChunkFormat::V2.as_u8()
+                        && writing == beebeeb_core::chunk_stream::ChunkFormat::V2
+                        && stored_name.is_some()
+                        && let Some(dir) = plan_dir.clone().filter(|dir| dir.is_dir())
+                    {
+                        // A liveness question that got no answer fails the attempt and keeps session and plan.
+                        if self
+                            .backup_api()
+                            .upload_session_is_live(&previous.upload_session_id)
+                            .await?
+                        {
+                            let session = previous.clone();
+                            let path = op.source_path.clone();
+                            let fingerprint = before;
+                            restored = tokio::task::spawn_blocking(move || {
+                                super::upload_goes_on::restore_backup_in(dir, &session, &path, &fingerprint)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                        }
+                    }
+                    if restored.is_some() {
+                        tracing::info!(
+                            op_id = %op_id,
+                            file_id = %op.file_id,
+                            chunk_count = previous.chunk_count,
+                            "backup: going on where the persisted session and its plan were"
+                        );
+                        going_on = restored;
+                        stored_completion_name = stored_name;
+                        Some(previous)
+                    } else if previous.server_file_id == op.file_id
+                        && self.abandon_backup_session(&previous).await?
+                    {
+                        None
+                    } else {
+                        // The server did not let go of it: the next pass plans the file under an id of its own.
+                        return self
+                            .drop_backup(claimed, Some(&previous), BackupDrop::SessionNotResumable)
+                            .await;
+                    }
                 }
             }
             None => None,
         };
-        let (resumed, stored_completion_name) = match resumed {
-            Some((session, name)) => (Some(session), Some(name)),
-            None => (None, None),
-        };
+        let restored = going_on.is_some();
         let session = match resumed {
             Some(session) => session,
             None => {
@@ -320,6 +436,14 @@ impl EngineBridge {
             }
         };
 
+        if stored_completion_name.is_none()
+            && going_on.is_none()
+            && writing == beebeeb_core::chunk_stream::ChunkFormat::V2
+            && let Some(dir) = plan_dir
+        {
+            going_on = super::upload_goes_on::start_backup(dir, &session, &op.source_path);
+        }
+
         let name_key = beebeeb_core::kdf::FileKey::from_bytes(*file_key.as_bytes());
         let (progress, completion_name, seen) = match stored_completion_name {
             // Every chunk is on the server: nothing is read or sent again. A file not changed since it was queued is the
@@ -333,7 +457,10 @@ impl EngineBridge {
                 });
                 (None, name, BackupContentSeen { change_time, digest: None })
             }
-            None => match self.send_backup_chunks(&op, &session, file_key, record, source).await {
+            None => match self
+                .send_backup_chunks(&op, &session, file_key, record, source, going_on, restored)
+                .await
+            {
                 Ok((progress, name, digest)) => (Some(progress), name, BackupContentSeen { change_time, digest }),
                 Err(error) => {
                     let error = land_error_to_anyhow(error);
@@ -374,6 +501,7 @@ impl EngineBridge {
                 return Err(error.into());
             }
         };
+        self.forget_backup_plan(op_id);
         // Recorded only once the server holds this upload's commitment in the file's name
         // (`publish_completion_name`): without it the new version opens nowhere. A failure here is the queue's retry,
         // which finds every chunk acknowledged and completes again (the server answers `already_completed`).
@@ -437,11 +565,12 @@ impl EngineBridge {
         super::upload::send_thumbnails(self.backup_api(), server_file_id, &uploads).await
     }
 
-    /// The chunk PUTs of a fresh session, read from the source in place, and the sealed name `complete` publishes
+    /// The chunk PUTs of a backup session, read from the source in place, and the sealed name `complete` publishes
     /// for them (the item's name with this upload's version commitment, sealed once frame 0 is). Every
-    /// acknowledgement is persisted before the next await. A session an earlier attempt left is never continued
-    /// here: core's `resume_policy` continues only v1 onto v1, and this writer writes v2. Also the digest of the bytes
-    /// read (M12; Windows only).
+    /// acknowledgement is persisted before the next await. A session with a plan goes on with the same version and
+    /// the same sealed frames (`upload_goes_on`); without one it is fresh and a v2 writer is used. Also the digest of
+    /// the bytes read (M12; Windows only).
+    #[allow(clippy::too_many_arguments)]
     async fn send_backup_chunks(
         &self,
         op: &BackupUploadOp,
@@ -449,32 +578,62 @@ impl EngineBridge {
         file_key: beebeeb_core::kdf::FileKey,
         record: crate::content_record::ContentRecord,
         file: std::fs::File,
+        going_on: Option<super::upload_goes_on::GoesOn>,
+        restored: bool,
     ) -> Result<(crate::transfer_progress::TransferGuard, String, Option<[u8; 32]>), EngineError> {
         let chunk_size = u64::try_from(session.chunk_size_bytes).unwrap_or(0);
         let chunk_count = u64::try_from(session.chunk_count).unwrap_or(0);
         let first_chunk = u64::try_from(session.acked_chunks).unwrap_or(0);
-        if first_chunk != 0 {
+        if !restored && first_chunk != 0 {
             return Err(anyhow::anyhow!("a backup upload never continues a persisted session").into());
         }
         let name_key = beebeeb_core::kdf::FileKey::from_bytes(*file_key.as_bytes());
-        let (file, read) = crate::backup::content_seen::DigestingReader::new(file);
-        let mut writer = beebeeb_core::chunk_stream::ChunkEncryptor::from_reader_with_file_key(
-            file_key,
-            &session.server_file_id,
-            session.fingerprint.size,
-            chunk_size,
-            file,
-        )?
-        .with_recorded_pin(record.format)?;
-        let mut completion_name = None;
         let total = session.fingerprint.size;
+        let held = going_on.as_ref().map(|plan| plan.held()).unwrap_or_default();
+        if restored {
+            // After a cut the row can be behind the plan, and `complete` is never sent while the row says that pieces
+            // are missing.
+            let unbroken = (0..chunk_count).take_while(|index| held.contains(index)).count();
+            self.db
+                .set_backup_upload_resume_acked(op.op_id.as_str(), unbroken as i64)?;
+        }
+        let mut fresh_digest = None;
+        let mut resumed_state = None;
+        let mut writer = if restored {
+            let plan = going_on
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("a backup upload that goes on lost its plan"))?;
+            let (reader, state) = HashingSeekReader::new(file);
+            resumed_state = state;
+            plan.writer_with(file_key, reader)?
+        } else {
+            let (file, read) = crate::backup::content_seen::DigestingReader::new(file);
+            fresh_digest = Some(read);
+            beebeeb_core::chunk_stream::ChunkEncryptor::from_reader_with_file_key(
+                file_key,
+                &session.server_file_id,
+                total,
+                chunk_size,
+                file,
+            )?
+            .with_recorded_pin(record.format)?
+        };
+        let mut completion_name = if restored {
+            self.db.backup_upload_completion_name(op.op_id.as_str())?
+        } else {
+            None
+        };
         let label = beebeeb_types::backup::Category::from_key(&op.category)
             .map(|category| format!("{}/{}", category.display_name(), op.key))
             .unwrap_or_else(|| op.key.clone());
         let progress = self
             .transfers
             .begin_named(&op.file_id, &label, crate::transfer_progress::Direction::Up, total);
-        let already = crate::transfer_progress::uploaded_bytes(first_chunk, chunk_size, total);
+        let already = crate::transfer_progress::uploaded_bytes(
+            if restored { held.len() as u64 } else { first_chunk },
+            chunk_size,
+            total,
+        );
         progress.update(already);
         let on_the_way = crate::transfer_progress::OnTheWay::new(self.transfers.clone(), &op.file_id, total);
         on_the_way.landed(already);
@@ -485,16 +644,28 @@ impl EngineBridge {
         let upload_session_id = session.upload_session_id.as_str();
         let op_id = op.op_id.as_str();
         let api = self.backup_api();
+        let previous_counter = upload_v2::previous_counter(
+            record.version.map(|version| version.counter),
+            self.db.highest_file_version(&session.server_file_id)?,
+        );
+        // Locked only inside the two closures below, never over an await.
+        let plan = std::sync::Mutex::new(going_on);
         // Up to four chunks in flight (`chunk_lanes`); each acknowledgement is persisted, in order, before the next
         // chunk is sealed.
-        super::chunk_lanes::send_in_lanes(
+        super::chunk_lanes::send_rest_in_lanes(
             chunk_count,
             super::chunk_lanes::lanes_for(upload_kbps_limit),
+            held,
             |chunk_index| {
-                let encrypted = writer
-                    .next_chunk()?
-                    .ok_or_else(|| anyhow::anyhow!("backup source ended early"))?;
-                if chunk_index == 0 {
+                let mut plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let frame = match plan.as_mut() {
+                    Some(plan) => plan.frame(chunk_index, &mut writer, previous_counter)?,
+                    None => writer
+                        .next_chunk()?
+                        .ok_or_else(|| anyhow::anyhow!("backup source ended early"))?
+                        .data,
+                };
+                if chunk_index == 0 && !restored {
                     let (name, mime) = upload_v2::completion_plain_name(
                         &name_key,
                         &op.name_encrypted,
@@ -518,7 +689,7 @@ impl EngineBridge {
                     self.db.set_backup_upload_completion_name(op_id, &sealed)?;
                     completion_name = Some(sealed);
                 }
-                Ok(encrypted.data)
+                Ok(frame)
             },
             |chunk_index, frame| async move {
                 // One count for every upload together; the chunks before this one are acknowledged and on disk.
@@ -535,6 +706,13 @@ impl EngineBridge {
             },
             |acked| {
                 self.db.set_backup_upload_resume_acked(op_id, acked.committed as i64)?;
+                if let Some(plan) = plan
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                {
+                    plan.landed(acked.index);
+                }
                 let bytes = crate::transfer_progress::uploaded_bytes(acked.done, chunk_size, total);
                 on_the_way.landed(bytes);
                 progress.update(bytes);
@@ -548,7 +726,13 @@ impl EngineBridge {
         writer.finish()?;
         let completion_name =
             completion_name.ok_or_else(|| anyhow::anyhow!("a backup upload sealed no chunk and so no name"))?;
-        Ok((progress, completion_name, read.of_exactly(total)))
+        let digest = if let Some(state) = resumed_state {
+            let guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.1 == total).then(|| guard.0.clone().finalize().into())
+        } else {
+            fresh_digest.and_then(|read| read.of_exactly(total))
+        };
+        Ok((progress, completion_name, digest))
     }
 
     /// Drop the claimed op with no record, abandoning its server session first (core's never-break rule: an
@@ -562,6 +746,7 @@ impl EngineBridge {
         if let Some(session) = session {
             self.abandon_backup_session(session).await?;
         }
+        self.forget_backup_plan(&claimed.op.op_id);
         if !self
             .db
             .drop_backup_op_noted(&claimed.op.op_id, &claimed.claim_id, reason.note())?
@@ -588,6 +773,7 @@ impl EngineBridge {
         for session in &sessions {
             self.abandon_backup_session(session).await?;
         }
+        super::upload_goes_on::forget_gone(self.identity, &self.db);
         tracing::info!(
             dropped,
             abandoned,
@@ -613,6 +799,8 @@ impl EngineBridge {
             }
             if let Err(e) = self.db.clear_backup_upload_resume(&session.op_id) {
                 tracing::warn!(op_id = %session.op_id, error = %e, "backup: abandoned session row not cleared");
+            } else {
+                self.forget_backup_plan(&session.op_id);
             }
         }
         if !sessions.is_empty() {
@@ -639,6 +827,7 @@ impl EngineBridge {
             ),
         }
         self.db.clear_backup_upload_resume(&session.op_id)?;
+        self.forget_backup_plan(&session.op_id);
         Ok(let_go)
     }
 }
