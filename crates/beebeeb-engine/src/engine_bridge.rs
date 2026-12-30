@@ -231,7 +231,7 @@ pub(crate) use home_told::{note_home, take_home_untold};
 #[cfg(test)]
 pub(crate) use share_home::set_shares_read_for_test;
 pub(crate) use share_home::{CopyPlace, home_name, place_of_a_copy, remember_went, shares_read_since, went_home, went_home_by};
-pub(crate) use shared_roots::{KnownFolderName, known_shared_folder_name};
+pub(crate) use shared_roots::{KnownFolderName, SharesBeside, known_shared_folder_name};
 use shared_roots::own_key_of_shared_name;
 // S6: a kept file this PC does not hold is fetched again.
 mod kept_refetch;
@@ -418,6 +418,7 @@ mod tests {
     mod scan;
     mod shared_2;
     mod shared_places; // 0.9.7: two shares with one name on a PC.
+    mod shared_beside; // What others change in a shared folder comes in beside a long step.
     // Task 2523: another device's version reaches the copy on this PC; a held edit is never hydrated over.
     mod stale_2523;
     // The data loss of 2026-12-17: bytes the engine placed itself are never the person's change.

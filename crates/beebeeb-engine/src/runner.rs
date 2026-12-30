@@ -749,6 +749,7 @@ async fn run(
         app: app.clone(),
         live: Arc::clone(&live),
         pulled: Arc::new(AtomicBool::new(false)),
+        shares: Default::default(),
         #[cfg(target_os = "windows")]
         kept: kept_refetch.clone(),
     };
@@ -996,10 +997,14 @@ async fn run(
                 let log_before = db.fp_change_tip();
                 // A shared folder is listed one folder at a time, minutes for a large one: the changes made elsewhere in
                 // this account's own files keep coming in meanwhile. Not before the first pull of a run: its passes go
-                // first.
+                // first. The pulls beside it do not look at the shares meanwhile.
+                let mut looked_beside = beside.shares.lock().await;
                 let refresh = bridge.refresh_shared_roots();
                 let refreshed =
                     if pulled_this_run { beside.beside(PullLock::Held, refresh).await } else { refresh.await };
+                // From here the looks beside a step compare with this one.
+                *looked_beside = Default::default();
+                drop(looked_beside);
                 match refreshed {
                     Ok(outcome) if !outcome.removed_shared_file_ids.is_empty() => {
                         shared_roots_changed = true;
@@ -1880,6 +1885,7 @@ mod tests {
     use super::*;
 
     mod abort;
+    mod beside_shares;
     mod heartbeat;
     mod live;
     mod mid_tick;

@@ -3,6 +3,9 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+mod beside; // What others changed in a shared folder, taken in while a long step runs.
+pub(crate) use beside::SharesBeside;
+
 /// How long nothing has to be at the place of a file shared on its own before it is online only again: a program that
 /// saves a file takes it away for a moment, and a rename made elsewhere is followed on disk after the row.
 #[cfg(target_os = "windows")]
@@ -106,6 +109,7 @@ impl ContentAsks {
 struct NotAnswered;
 
 /// How the last look through a shared folder left it.
+#[derive(Clone)]
 pub(super) struct LookedThrough {
     /// When all of it was listed.
     at: Instant,
@@ -145,6 +149,18 @@ struct FolderLists {
     named: HashSet<String>,
     /// Filled with the digest of each folder, read before its list. `None`: not asked for, or one did not come.
     digests: Option<ShareDigests>,
+}
+
+impl FolderLists {
+    /// The digest of `folder` came with its list. All of them or none: from a digest that is missing nothing can be told.
+    fn note_digest(&mut self, folder: &str, digest: Option<String>) {
+        if let Some(mut digests) = self.digests.take().filter(|digests| digests.digests.len() < MOST_DIGESTS)
+            && let Some(digest) = digest
+        {
+            digests.digests.insert(folder.to_string(), digest);
+            self.digests = Some(digests);
+        }
+    }
 }
 
 /// The digests of every folder in one share (the share's root included), and the folder each one lies in.
@@ -1142,6 +1158,21 @@ impl EngineBridge {
         Some((digests, lists))
     }
 
+    /// The key the share `root` gives for its item `id`, out of the wrap `encrypted`. `None`: it does not open.
+    fn key_given_by_the_share(
+        &self,
+        folder_key: &[u8; 32],
+        root: &SharedRootMapping,
+        id: &str,
+        is_folder: bool,
+        encrypted: &str,
+        folder_keys_response: &serde_json::Value,
+    ) -> Option<beebeeb_core::kdf::FileKey> {
+        let kind = if is_folder { 2 } else { 1 };
+        let custody = KeyCustody::from_folder_keys(folder_keys_response);
+        self.shared_folder_child_key(folder_key, &root.file_id, id, kind, encrypted, custody).ok()
+    }
+
     /// The list of `folder` in the share `share` (`None`: of the share itself), with its digest when `reads`: asked before
     /// the list, so that a change between the two is found the next time.
     async fn list_with_digest(
@@ -1216,13 +1247,7 @@ impl EngineBridge {
             let Some(((_, db_parent_id, parent_path, folder_is_live), (digest, children))) = lists.pop_front() else {
                 break;
             };
-            // All of them or none: from a digest that is missing nothing can be told.
-            if let Some(mut digests) = look.digests.take().filter(|digests| digests.digests.len() < MOST_DIGESTS)
-                && let Some(digest) = digest
-            {
-                digests.digests.insert(db_parent_id.clone(), digest);
-                look.digests = Some(digests);
-            }
+            look.note_digest(&db_parent_id, digest);
 
             for child in children? {
                 let Some(child_id) = child["id"].as_str().map(str::to_string) else {
@@ -1239,15 +1264,7 @@ impl EngineBridge {
                 }
                 let encrypted = key_map.get(&child_id);
                 let from_share = encrypted.and_then(|encrypted| {
-                    self.shared_folder_child_key(
-                        folder_key,
-                        &root.file_id,
-                        &child_id,
-                        if is_folder { 2 } else { 1 },
-                        encrypted,
-                        KeyCustody::from_folder_keys(folder_keys_response),
-                    )
-                    .ok()
+                    self.key_given_by_the_share(folder_key, root, &child_id, is_folder, encrypted, folder_keys_response)
                 });
                 let listed = encrypted.is_some() && !is_folder;
                 // Without an answer the row stays as it is, with the copy it has here, but for the folder it is in: the next
@@ -1523,7 +1540,8 @@ impl EngineBridge {
         }
     }
 
-    pub async fn refresh_shared_roots(&self) -> anyhow::Result<SharedRootRefreshOutcome> {
+    /// The shares of this account, as Beebeeb lists them now.
+    async fn listed_shares(&self) -> anyhow::Result<Vec<SharedRootMapping>> {
         let body = self.api.list_shared_roots().await?;
         // An answer without the list says nothing of the shares: it is no list without shares.
         if !body["invites"].is_array() {
@@ -1536,6 +1554,11 @@ impl EngineBridge {
             let mut seen = HashSet::new();
             roots.retain(|root| seen.insert(root.file_id.clone()));
         }
+        Ok(roots)
+    }
+
+    pub async fn refresh_shared_roots(&self) -> anyhow::Result<SharedRootRefreshOutcome> {
+        let roots = self.listed_shares().await?;
         let active_shared_root_ids: Vec<String> = roots.iter().map(|root| root.file_id.clone()).collect();
         self.looked_through
             .lock()

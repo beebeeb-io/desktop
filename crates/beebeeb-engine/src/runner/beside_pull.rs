@@ -10,9 +10,14 @@
 //! placeholder pass over the places it wrote (throttled like a tick's). What a busy bridge gate dropped is carried by
 //! the next look beside the step, and by the loop if the step ends first. The keys and the questions of the shared
 //! folders (`owner_keys/publish.rs`) are looked at as often as a tick does.
+//!
+//! So is what others put in the folders they share with this account ([`BesidePull::refresh_shares`]): it comes in as this
+//! account's own changes do, one look at a time over all steps. A share that ended, what its owner took out and the search
+//! index are the tick's.
 
 use super::live::{GAP_AT_REST, GAP_IN_A_STEP, LIVE_EVERY, LiveLink};
 use super::*;
+use crate::engine_bridge::SharesBeside;
 use std::future::Future;
 
 /// How often the change log is asked for beside a step: with the request and the apply, a change is here well within
@@ -44,6 +49,8 @@ pub(super) struct BesidePull {
     pub(super) live: Arc<LiveLink>,
     /// This run's first pull came back: no queue step runs before it, so no step sends with the log unread.
     pub(super) pulled: Arc<AtomicBool>,
+    /// Held by who looks through the shared folders: a look beside a step, or the tick's refresh, which begins them anew.
+    pub(super) shares: Arc<tokio::sync::Mutex<SharesBeside>>,
     #[cfg(target_os = "windows")]
     pub(super) kept: Arc<crate::engine_bridge::KeptRefetch>,
 }
@@ -52,12 +59,14 @@ impl BesidePull {
     /// Run `step` to its end, with a pull every [`PULL_EVERY`] beside it. How many items those pulls changed is kept for
     /// the tick ([`LoopState::changed_beside`]).
     pub(super) async fn beside<T>(&self, lock: PullLock, step: impl Future<Output = T>) -> T {
-        self.beside_every(PULL_EVERY, lock, step).await
+        self.beside_every(PULL_EVERY, TICK_INTERVAL, lock, step).await
     }
 
+    /// `shares_every`: how often the shared folders are looked through.
     pub(super) async fn beside_every<T>(
         &self,
         every: Duration,
+        shares_every: Duration,
         lock: PullLock,
         step: impl Future<Output = T>,
     ) -> T {
@@ -68,7 +77,7 @@ impl BesidePull {
             let _ = over.send(true);
             out
         };
-        tokio::join!(step, self.pulls(every, lock, ended)).0
+        tokio::join!(step, self.pulls(every, shares_every, lock, ended)).0
     }
 
     /// The first pull of this run goes before any queue step: a step can take hours (a large upload), and until the
@@ -88,6 +97,7 @@ impl BesidePull {
         // The tick's own pull does all a first pull does: the whole tree, the key check, the placeholder passes. Only
         // when the loop is about to send before it (a queue step at a wake, or its nudge beside a tick) is this one
         // asked: it applies what the log says and signals it like any pull beside the step.
+        let list_owed = first_list_owed(self.bridge.db());
         let pulled = super::sync_tick_outcome(&self.bridge, &self.sync_root).await;
         self.pulled.store(true, Ordering::SeqCst);
         match pulled {
@@ -103,8 +113,13 @@ impl BesidePull {
                 changed |= self.bridge.take_noted_for_members();
                 let mut owed = OwedWorkingSetSignal::owing(Vec::new());
                 owed.take_command_debt();
-                if !ids.is_empty() || owed.is_owing() {
-                    signal_owing_beside(self.bridge.db(), &ids, &mut owed);
+                let first_listing = list_owed && self.first_list_is_in();
+                changed |= first_listing;
+                if !ids.is_empty() || owed.is_owing() || first_listing {
+                    let mut told = ids.clone();
+                    // Its lines are more than what this pull names: they are told whatever folder they are in.
+                    told.extend(first_listing.then(|| OWED_SIGNAL_UNKNOWN_ID.to_string()));
+                    signal_owing_beside(self.bridge.db(), &told, &mut owed);
                     #[cfg(target_os = "macos")]
                     if owed.is_owing() {
                         owe_working_set_signal(&owed.ids);
@@ -126,7 +141,34 @@ impl BesidePull {
         }
     }
 
-    async fn pulls(&self, every: Duration, lock: PullLock, mut ended: tokio::sync::watch::Receiver<bool>) {
+    /// The account's first list was owed before the pull that just ended. Is it here now, what a tick does with it is done
+    /// here, and the tick that follows finds nothing left to tell. `true`: the change log got a line for each item of it
+    /// that had none, and Finder is to hear of them.
+    fn first_list_is_in(&self) -> bool {
+        let db = self.bridge.db();
+        if first_list_owed(db) {
+            return false;
+        }
+        crate::state_db::first_walk_can_begin();
+        self.bridge.transfers().set_first_list(first_list_after_pull(false, true));
+        #[cfg(any(target_os = "macos", test))]
+        match db.record_first_listing_changes() {
+            Ok(lines) => return lines > 0,
+            Err(error) => tracing::warn!(
+                reason = crate::engine_bridge::error_category(&error),
+                "first-listing change rows failed"
+            ),
+        }
+        false
+    }
+
+    async fn pulls(
+        &self,
+        every: Duration,
+        shares_every: Duration,
+        lock: PullLock,
+        mut ended: tokio::sync::watch::Receiver<bool>,
+    ) {
         // Windows: what the tick's own pull brought before this step has no placeholder yet, and does not wait for the
         // timed look.
         let mut soon = cfg!(target_os = "windows") && self.state.changed_beside.load(Ordering::SeqCst) > 0;
@@ -134,6 +176,10 @@ impl BesidePull {
         let mut places = Places { owed: soon, ..Default::default() };
         // The tick's pull looked at the keys of the shared folders: the next look is one tick later.
         let mut members_at = tokio::time::Instant::now() + TICK_INTERVAL;
+        // So did its refresh look at what is in them.
+        let mut shares_at = tokio::time::Instant::now() + shares_every;
+        // Since when the next pull is waited for: a look at the shares does not begin that wait anew.
+        let mut waits_from = None;
         let mut told_down = false;
         let mut asked_last = tokio::time::Instant::now();
         // The last look did not get through: the next one comes after `every`, also with the live line open.
@@ -151,17 +197,34 @@ impl BesidePull {
             } else {
                 every
             };
+            let pull_at = *waits_from.get_or_insert_with(tokio::time::Instant::now) + every_now;
             // What a busy gate kept owed stays here and goes with the next look; the ask stays as timed.
-            tokio::select! {
+            let shares_due = tokio::select! {
                 biased;
                 _ = ended.wait_for(|over| *over) => break,
-                () = self.live.look_due(asked_last + gap) => {}
-                () = tokio::time::sleep(every_now) => {}
-            }
-            soon = false;
+                () = tokio::time::sleep_until(shares_at) => true,
+                () = self.live.look_due(asked_last + gap) => false,
+                () = tokio::time::sleep_until(pull_at) => false,
+            };
             if self.bridge.is_stopping() {
                 break;
             }
+            if shares_due {
+                if !self.paused.load(Ordering::Relaxed) {
+                    let ids = self.refresh_shares(lock, &mut ended).await;
+                    if !ids.is_empty() {
+                        tracing::info!(items = ids.len(), "changes in shared folders applied beside a queue step");
+                        self.tell_changes(&ids, false, &mut beside_owed).await;
+                        #[cfg(target_os = "windows")]
+                        places.after_a_pull(&self.sync_root, true).await;
+                    }
+                }
+                // Also after one that got no answer: the next one comes when a tick's would.
+                shares_at = tokio::time::Instant::now() + shares_every;
+                continue;
+            }
+            soon = false;
+            waits_from = None;
             if self.paused.load(Ordering::Relaxed) {
                 continue;
             }
@@ -227,21 +290,11 @@ impl BesidePull {
                     continue;
                 }
             };
-            // Finder first: what comes below reads files and asks Beebeeb for keys. What commands could not deliver goes
-            // along: the pull signals the debt and its own ids together, and clears them only when the signal went well.
-            beside_owed.take_command_debt();
-            if !ids.is_empty() || beside_owed.is_owing() {
-                signal_owing_beside(self.bridge.db(), &ids, &mut beside_owed);
+            if !ids.is_empty() {
+                tracing::info!(items = ids.len(), "changes of other devices applied beside a queue step");
             }
             let noted = self.bridge.take_noted_for_members();
-            if noted || !ids.is_empty() {
-                self.lists_changed();
-            }
-            if !ids.is_empty() {
-                self.state.changed_beside.fetch_add(ids.len(), Ordering::SeqCst);
-                tracing::info!(items = ids.len(), "changes of other devices applied beside a queue step");
-                self.stale_copies().await;
-            }
+            self.tell_changes(&ids, noted, &mut beside_owed).await;
             #[cfg(target_os = "windows")]
             places.after_a_pull(&self.sync_root, !ids.is_empty()).await;
             if tokio::time::Instant::now() >= members_at {
@@ -256,6 +309,56 @@ impl BesidePull {
         #[cfg(target_os = "macos")]
         if beside_owed.is_owing() {
             owe_working_set_signal(&beside_owed.ids);
+        }
+    }
+
+    /// What others changed in the shared folders that are here, by [`EngineBridge::refresh_shared_folders_beside`]: the
+    /// items that are not what they were. Under the pull's lock, and never beside another look at the shares. Given up when
+    /// the step ends or the engine stops; what it wrote until then is told all the same, and the tick that follows looks at
+    /// everything.
+    async fn refresh_shares(&self, lock: PullLock, ended: &mut tokio::sync::watch::Receiver<bool>) -> Vec<String> {
+        let mut changed = Vec::new();
+        let Ok(mut looked) = self.shares.try_lock() else {
+            return changed;
+        };
+        let _turn = match lock {
+            PullLock::Held => None,
+            PullLock::Free => match self.state.pull.try_lock() {
+                Ok(turn) => Some(turn),
+                Err(_) => return changed,
+            },
+        };
+        tokio::select! {
+            biased;
+            _ = ended.wait_for(|over| *over) => {}
+            () = self.stopping() => {}
+            looked = self.bridge.refresh_shared_folders_beside(&mut looked, &mut changed) => {
+                if let Err(error) = looked {
+                    tracing::debug!(
+                        reason = crate::engine_bridge::error_category(error.as_ref()),
+                        "the look at the shared folders beside a queue step ended early; the next one retries"
+                    );
+                }
+            }
+        }
+        changed
+    }
+
+    /// Finder, the windows and the copies on this PC follow what a pull or a look at the shares beside the step changed.
+    /// `noted`: something else changed that the windows show.
+    async fn tell_changes(&self, ids: &[String], noted: bool, owed: &mut OwedWorkingSetSignal) {
+        // Finder first: what comes below reads files and asks Beebeeb for keys. What commands could not deliver goes
+        // along: the pull signals the debt and its own ids together, and clears them only when the signal went well.
+        owed.take_command_debt();
+        if !ids.is_empty() || owed.is_owing() {
+            signal_owing_beside(self.bridge.db(), ids, owed);
+        }
+        if noted || !ids.is_empty() {
+            self.lists_changed();
+        }
+        if !ids.is_empty() {
+            self.state.changed_beside.fetch_add(ids.len(), Ordering::SeqCst);
+            self.stale_copies().await;
         }
     }
 
