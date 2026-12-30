@@ -273,4 +273,52 @@ mod tests {
             assert!(kept(&db).is_empty());
         });
     }
+
+    /// The placeholder passes look at the rows of `files_touched` alone: a switch leaves a line for each row it changed.
+    #[test]
+    fn a_switch_leaves_a_line_for_each_row_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        list(&db);
+        for on_a_mac_too in [false, true] {
+            db.set_recursive_pin("d", false, 1).unwrap();
+            db.forget_touched(db.files_touched_upto().unwrap()).unwrap();
+            let switch = || db.set_recursive_pin("d", true, 2).unwrap();
+            if on_a_mac_too { on_a_mac(switch) } else { switch() };
+            let mut touched = db.files_touched().unwrap().unwrap().ids;
+            touched.sort();
+            assert_eq!(touched, ["d", "in", "off"]);
+        }
+    }
+
+    /// Every tree ends with each row as its folder is: below a row that is kept though its folder is not known, in folders
+    /// that are in each other, and below a folder that was not written itself.
+    #[test]
+    fn every_row_follows_its_folder_whatever_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        list(&db);
+        db.set_recursive_pin("d", true, 1).unwrap();
+        db.test_execute(
+            "INSERT INTO files (file_id, path, parent_id, item_kind, pin_state, inherited_pin_state) VALUES
+                 ('x', 'X/x', 'no-such-folder', 'folder', 'inherit', 'pinned'),
+                 ('x1', 'X/x/x1', 'x', 'file', 'inherit', 'unpinned'),
+                 ('r1', 'R/r1', 'r2', 'folder', 'pinned', 'pinned'),
+                 ('r2', 'R/r2', 'r1', 'folder', 'inherit', 'unpinned'),
+                 ('t', 't', NULL, 'folder', 'inherit', 'unpinned'),
+                 ('t1', 't/t1', 't', 'folder', 'inherit', 'unpinned'),
+                 ('t2', 't/t1/t2', 't1', 'file', 'inherit', 'unpinned')",
+        )
+        .unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["d", "in", "off", "r1", "r2", "x", "x1"]);
+        assert!(db.settle_inherited_pins().unwrap().is_empty());
+        // Moved into the kept folder, and the file two folders down has another size.
+        db.test_execute("UPDATE files SET parent_id = 'd' WHERE file_id = 't'").unwrap();
+        db.test_execute("UPDATE files SET size_bytes = 9 WHERE file_id = 't2'").unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["t", "t1", "t2"]);
+        db.test_execute("UPDATE files SET parent_id = NULL WHERE file_id = 't'").unwrap();
+        db.test_execute("UPDATE files SET size_bytes = 8 WHERE file_id = 't2'").unwrap();
+        assert_eq!(db.settle_inherited_pins().unwrap(), ["t", "t1", "t2"]);
+        assert!(db.settle_inherited_pins().unwrap().is_empty());
+    }
 }
