@@ -1277,6 +1277,7 @@ fn a_small_local_copy_is_read_fast() {
     port.put(NOTE, &finders_copy);
     with_finder_copies(port, || {
         db.set_status(NOTE, FileStatus::Local).unwrap();
+        db.record_local_baseline(NOTE, 1, &crate::engine_bridge::sha256_hex(&vec![b'x'; 6 * 1024])).unwrap();
         for round in 0..3 {
             let at = std::time::Instant::now();
             let copy = opened(local(&engine, NOTE, NO_LIMIT));
@@ -1399,5 +1400,29 @@ fn a_second_open_reads_the_finder_copy_after_the_memory_cache_is_dropped_and_a_n
         // The server moved on: the stale copy is behind, never served.
         set_current_version(&db, NOTE, 5);
         assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::Behind)));
+    });
+}
+
+/// A copy in Finder with the length of the synced file and other bytes than the ones on record is not read as the file.
+#[test]
+fn a_finder_copy_of_the_same_length_with_other_bytes_is_not_read() {
+    use crate::file_provider_port::{FinderCopiesPort, with_finder_copies};
+    let fake = fake("same-length");
+    let engine = engine_at("http://127.0.0.1:9");
+    signed_in(&engine, &fake.first);
+    let (_dir, _root, db) = with_folder(&engine, &fake.first, FileStatus::Local, None);
+    set_current_version(&db, NOTE, 4);
+    db.record_local_baseline(NOTE, 4, &crate::engine_bridge::sha256_hex(&note_text())).unwrap();
+    let finder = tempfile::tempdir().unwrap();
+    let finders_copy = finder.path().join("Invented note.txt");
+    let mut older = note_text();
+    older[0] ^= 1;
+    std::fs::write(&finders_copy, &older).unwrap();
+    let port = Arc::new(FinderCopiesPort::default());
+    port.put(NOTE, &finders_copy);
+    with_finder_copies(port, || {
+        assert!(matches!(local(&engine, NOTE, NO_LIMIT), Ok(LocalCopy::NotHere)));
+        std::fs::write(&finders_copy, note_text()).unwrap();
+        assert_eq!(&*opened(local(&engine, NOTE, NO_LIMIT)).bytes, &note_text()[..]);
     });
 }
