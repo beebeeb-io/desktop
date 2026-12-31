@@ -179,8 +179,8 @@ pub const FROM_THIS_PC_SYNC_OFF: &str = concat!(
     " \u{00B7} sync is off, Beebeeb may have a newer version"
 );
 /// What the line says for the version Beebeeb has of a file whose copy on this PC could not be confirmed as that
-/// version (older, or of a version not known: `LocalCopy::Behind`). A new item with no file on the disk yet has no
-/// copy on this PC to speak of and keeps the plain line (`Origin::Beebeeb`).
+/// version (older, or of a version not known: `LocalCopy::Behind`). A new file that is not placed on
+/// this PC yet has no copy to speak of (`LocalCopy::NotHere`) and keeps the plain line (`Origin::Beebeeb`).
 pub const FROM_BEEBEEB_UNCONFIRMED_HERE: &str = concat!(
     "The version in Beebeeb, decrypted on ",
     beebeeb_engine::device_word!(),

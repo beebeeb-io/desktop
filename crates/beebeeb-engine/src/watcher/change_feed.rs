@@ -517,16 +517,17 @@ mod usn {
                 self.unplaced.remove(&folder);
                 if self.parent_path(parent).is_some() {
                     FolderChange::Moved
-                } else if parent == DELETED_BUT_OPEN {
-                    // Before anything is opened: a program with administrator rights can open that place.
-                    FolderChange::Gone
                 } else {
                     let own = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
-                    let to = resolve(&self.root_dir, parent, FILE_FLAG_BACKUP_SEMANTICS)
-                        .or_else(|| resolve(&self.root_dir, folder, own));
+                    // The number of the place of deleted folders says so only when nothing can be opened by it: on
+                    // another disk it can be a person's own folder.
+                    let to = resolve(&self.root_dir, parent, FILE_FLAG_BACKUP_SEMANTICS).or_else(|| {
+                        (parent != DELETED_BUT_OPEN).then(|| resolve(&self.root_dir, folder, own)).flatten()
+                    });
                     match to {
                         Some(to) if in_recycle_bin(&to) || in_place_of_deleted(&to) => FolderChange::Gone,
                         Some(_) => FolderChange::Moved,
+                        None if parent == DELETED_BUT_OPEN => FolderChange::Gone,
                         None => {
                             self.unplaced.insert(folder, self.folders.changes.len());
                             FolderChange::Moved
@@ -601,7 +602,10 @@ mod usn {
             if let Some(known) = self.outside.get(&parent) {
                 return *known;
             }
-            let is_bin = resolve(&self.root_dir, parent, FILE_FLAG_BACKUP_SEMANTICS).map(|at| in_recycle_bin(&at));
+            // The place of deleted files answers the same with administrator rights, which can open it, as without.
+            let is_bin = resolve(&self.root_dir, parent, FILE_FLAG_BACKUP_SEMANTICS)
+                .filter(|at| !in_place_of_deleted(at))
+                .map(|at| in_recycle_bin(&at));
             self.outside.insert(parent, is_bin);
             is_bin
         }

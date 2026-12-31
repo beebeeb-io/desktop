@@ -233,7 +233,9 @@ impl ViewerSavesStore {
         let all = self.2.lock().ok()?;
         let of_the_file = all.iter().filter(|(_, (file, saves))| file == file_id && !saves.is_empty());
         let (_, (_, saves)) = of_the_file.max_by_key(|(epoch, _)| **epoch)?;
-        crate::write_token::parse_token(saves.last()?.token.as_deref()?).map(|token| token.write_id)
+        // Another program's write that an opening took on is not this app's own.
+        let last = saves.last().filter(|save| !save.elsewhere)?;
+        crate::write_token::parse_token(last.token.as_deref()?).map(|token| token.write_id)
     }
 
     /// The ops the opening `epoch` of `file_id` queued, oldest first.
@@ -679,7 +681,7 @@ fn changeable(db: &StateDb, file_id: &str) -> rusqlite::Result<Option<(FileContr
 }
 
 /// The id the row of `file_id` has now: the one its create landed as, when that is another than it was made under.
-fn row_id_of(db: &StateDb, file_id: &str) -> rusqlite::Result<String> {
+pub(super) fn row_id_of(db: &StateDb, file_id: &str) -> rusqlite::Result<String> {
     Ok(db.resolve_alias(file_id)?.unwrap_or_else(|| file_id.to_string()))
 }
 
@@ -1300,7 +1302,12 @@ impl<C: CredentialStores> Engine<C> {
         .or_else(|| self.write_not_made_yet(&state, session, file_id, &at, opening));
         // Named by its write, not by a version: the save goes after the create while that waits, and over the version it
         // became when it lands before the accept.
-        if let Some(save) = making.as_ref().filter(|save| own_write.as_deref() == Some(save.write_id.as_str())) {
+        if let Some(save) = &making {
+            if own_write.as_deref() != Some(save.write_id.as_str()) {
+                // Another program's write waits, or this one landed since it was read: nothing is stored without a base.
+                let held = state.with_shared(|db| viewer_edit_held::earlier_change_is_held(&db, &at)).unwrap_or(false);
+                return Err(if held { EditRefused::EarlierChangeHeld } else { EditRefused::EarlierChangeNotSent });
+            }
             let token = crate::write_token::WriteToken {
                 base: save.token_base,
                 write_id: save.write_id.clone(),

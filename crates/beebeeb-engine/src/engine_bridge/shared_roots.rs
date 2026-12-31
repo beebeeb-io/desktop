@@ -1259,7 +1259,7 @@ impl EngineBridge {
                 // The list names a new file of this device from the start of its upload. Until it landed it stays a new
                 // item here, so that it goes home when the share ends (`state_db/new_items_home.rs`); its landing marks it
                 // as an item of the share.
-                if !is_folder && child["is_uploading"].as_bool() == Some(true) && self.db.create_is_queued(&child_id)? {
+                if !is_folder && child["is_uploading"].as_bool() == Some(true) && self.db.is_own_new_upload(&child_id)? {
                     continue;
                 }
                 let encrypted = key_map.get(&child_id);

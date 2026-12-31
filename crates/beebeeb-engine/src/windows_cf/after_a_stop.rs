@@ -41,7 +41,7 @@ const TRY_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(20
 /// How much one step of a comparison reads.
 const STEP: usize = 1024 * 1024;
 
-/// A line of `sent_while_open` older than this (seconds) goes at the start and is not looked at, and holds no file back.
+/// How long (seconds) a line of `sent_while_open` that a start left for later holds its file back.
 const A_DAY_SECONDS: i64 = 24 * 60 * 60;
 
 const SHARING_VIOLATION: i32 = 32;
@@ -61,7 +61,8 @@ pub(crate) enum Judged {
 /// The lines of `sent_while_open` that a start of this process left for later.
 #[derive(Default)]
 struct LeftForLater {
-    lines: HashMap<String, SentWhileOpen>,
+    /// With the time of that start (seconds).
+    lines: HashMap<String, (SentWhileOpen, i64)>,
     /// When a start could not read the lines (seconds): every line up to then counts as left.
     not_read_at: Option<i64>,
 }
@@ -192,20 +193,12 @@ pub fn look_again(sync_root: &Path, came: &CameLast) {
     }
 }
 
-/// After a stop, before the watcher: the files whose own upload landed while a program had them open. Lines older
-/// than a day go first. A file with another size or time than its line is the person's newer work: the line goes and
+/// After a stop, before the watcher: the files whose own upload landed while a program had them open, however long ago
+/// that was. A file with another size or time than its line is the person's newer work: the line goes and
 /// the file stays as it is. A file still with the line's size and time and zeros at its end, while the account has
 /// exactly the version of the line, goes the way of [`look_again`] and is emptied when it is not the agreed content.
 fn looked_at_sent_while_open(db: &StateDb, sync_root: &Path) {
     let now = now_secs();
-    if let Err(error) = db.forget_sent_while_open_before(now - A_DAY_SECONDS) {
-        tracing::warn!(
-            reason = crate::engine_bridge::error_category(&error),
-            "after a stop: the files sent while open could not be listed"
-        );
-        left_for_later().not_read_at = Some(now);
-        return;
-    }
     let lines = match db.sent_while_open() {
         Ok(lines) => lines,
         Err(error) => {
@@ -233,7 +226,7 @@ fn looked_at_sent_while_open(db: &StateDb, sync_root: &Path) {
             Judged::PutRight { emptied: false } | Judged::RealChange => {}
             Judged::NotYet(_) => {
                 later += 1;
-                left_for_later().lines.insert(line.file_id.clone(), line);
+                left_for_later().lines.insert(line.file_id.clone(), (line, now));
             }
         }
     }
@@ -272,13 +265,17 @@ fn judge_before_sending_at(db: &StateDb, sync_root: &Path, file_id: &str, now: i
         }
         Err(_) => return Judged::NotYet("row"),
     };
-    if left.as_ref() != Some(&line) && not_read_at.is_none_or(|at| line.sent_at > at) {
-        return Judged::RealChange;
-    }
+    let held_since = match left {
+        Some((left, since)) if left == line => since,
+        _ => match not_read_at {
+            Some(at) if line.sent_at <= at => at,
+            _ => return Judged::RealChange,
+        },
+    };
     let mut judged = judge_sent_while_open(db, sync_root, &line);
     // Held for a day: it goes up as it is, and the version before it stays in the history. Not while the database does
     // not answer.
-    if matches!(judged, Judged::NotYet(why) if why != "row") && now - line.sent_at > A_DAY_SECONDS {
+    if matches!(judged, Judged::NotYet(why) if why != "row") && now - held_since > A_DAY_SECONDS {
         forget_line(db, file_id);
         judged = Judged::RealChange;
     }

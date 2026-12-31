@@ -1251,6 +1251,7 @@ fn the_rebuilt_list_notice_belongs_to_the_signed_in_account() {
         "a lock of the same account keeps it"
     );
 
+    pc.sign_in(&owner());
     std::fs::write(pc.state_db(), vec![0xCDu8; 8192]).unwrap();
     let _ = pc.start();
     let _ = pc.engine.sign_out_keeping_local_data();

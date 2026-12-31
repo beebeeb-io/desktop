@@ -326,11 +326,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         } catch {
             // Round 5 (Codex P2 on PR #75, review thread `PRRT_kwDOSLX6Xs6ndhN-`
             // on this file): `copyItem` can create `destinationURL` and THEN
-            // fail partway (ENOSPC, an I/O error mid-copy) — nothing else
-            // ever cleans the SYSTEM's temp directory (the daemon's purge/
-            // sweep only ever touches the App-Group hydrate-cache dir), so a
-            // partial copy left here would linger indefinitely. Remove it,
-            // exactly as the permissions-fixup catch below already does.
+            // fail partway (ENOSPC, an I/O error mid-copy). The daemon's
+            // purge only touches the App-Group hydrate-cache dir and
+            // `HandoffCopies` looks later, so the partial copy is removed
+            // here, exactly as the permissions-fixup catch below does.
             try? FileManager.default.removeItem(at: destinationURL)
             HandoffCopies.shared.forget(destinationURL)
             throw BeebeebIPCError.invalidResponse("could not stage file for Finder: \(error.localizedDescription)")
@@ -877,13 +876,21 @@ final class HandoffCopies: @unchecked Sendable {
                   ) else {
                 return
             }
+            var young = false
             for file in files where !isOnItsWay(file) {
                 if let age {
                     let changed = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?
                         .contentModificationDate
-                    guard let changed, changed < Date(timeIntervalSinceNow: -age) else { continue }
+                    guard let changed, changed < Date(timeIntervalSinceNow: -age) else {
+                        young = true
+                        continue
+                    }
                 }
                 Self.remove(file)
+            }
+            // One of an earlier process that is not that old yet is looked at once more, when it is.
+            if let age, young {
+                sweeps.asyncAfter(deadline: .now() + age) { [self] in sweep(domain, olderThan: age) }
             }
         }
     }

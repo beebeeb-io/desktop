@@ -384,7 +384,6 @@ down
 download
 downloaded
 downloading
-downloads
 draft
 drafts
 drained

@@ -291,7 +291,7 @@ pub fn tray_model_for(inputs: &TrayInputs, identity: AppIdentity) -> TrayModel {
         // DW-1212: "never a guess such as Up to date". The plain b, as for the quiet states.
         (I::UpToDate, "Checking", "checking")
     } else if inputs.engine == EngineState::Waiting {
-        // Nothing is checked while the system saves its battery: the pause badge, in the flyout's word.
+        // Nothing is checked while the system saves its battery or the connection is metered: the pause badge, in the flyout's word.
         (I::Paused, "Waiting", "waiting")
     } else if inputs.storage_full {
         (I::Stopped, "Storage full", "storage full")

@@ -414,8 +414,10 @@ pub fn show_backups(s: &mut State) -> bool {
 /// sidebar's Backups (Ctrl+4) shows the Backups folder, opening the Backups row in Files moves
 /// the sidebar to Backups, and Back out of it moves it to Files again.
 pub fn poll(s: &mut State) -> bool {
-    // The engine says a rebuilt local list once; kept here until the user dismisses it.
-    if s.actions.protected.rebuilt.is_none() && s.actions.source.take_rebuilt_notice().is_some() {
+    // The engine says a rebuilt local list once; kept here until the user dismisses it. Asked only when it can be shown.
+    if s.actions.protected.rebuilt.is_none()
+        && s.shell.app.gate() == crate::shell::app::GateState::Ready
+        && s.actions.source.take_rebuilt_notice().is_some() {
         s.actions.protected.rebuilt = Some(REBUILT_WORDS.to_string());
         s.actions.protected.rebuilt_about_app = false;
         return true;

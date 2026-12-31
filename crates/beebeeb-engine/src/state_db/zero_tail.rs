@@ -220,15 +220,6 @@ impl StateDb {
         )? == 1)
     }
 
-    /// The lines sent before `cutoff` (seconds) go: at a start after a stop, lines older than a day. How many went.
-    pub fn forget_sent_while_open_before(&self, cutoff: i64) -> Result<usize> {
-        let conn = self.0.lock().expect("state_db mutex poisoned");
-        conn.execute(
-            "DELETE FROM sent_while_open WHERE sent_at < ?1",
-            params![cutoff],
-        )
-    }
-
     /// The line for `file_id` in `sent_while_open`; `None` without one. One row, by its key.
     pub fn sent_while_open_of(&self, file_id: &str) -> Result<Option<SentWhileOpen>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
@@ -460,11 +451,7 @@ mod tests {
         assert!(db.forget_sent_while_open("a").unwrap());
         assert!(!db.forget_sent_while_open("a").unwrap());
         assert_eq!(db.sent_while_open().unwrap(), [line("b", 1, 100)]);
-        // Lines older than a day go at the start; a line at the boundary stays.
-        db.record_sent_while_open(&line("boundary", 1, 86_400)).unwrap();
-        assert_eq!(db.forget_sent_while_open_before(86_400).unwrap(), 1);
-        assert_eq!(db.sent_while_open().unwrap(), [line("boundary", 1, 86_400)]);
-        assert!(db.forget_sent_while_open("boundary").unwrap());
+        assert!(db.forget_sent_while_open("b").unwrap());
         assert!(db.sent_while_open().unwrap().is_empty());
     }
 }

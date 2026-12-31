@@ -467,7 +467,9 @@ impl<C: CredentialStores> Engine<C> {
         match crate::local_state::move_corrupt_state_db_aside(&self.config.state_dir)? {
             crate::local_state::StateDbCheck::Sound => {}
             crate::local_state::StateDbCheck::MovedAside(_) => {
-                lock(&self.own_data_seat().state).rebuilt = Some(self.acct.sign_in());
+                // With nobody signed in it is nobody's: who signs in next is not told of it.
+                let signed_in = self.auth_present.lock().is_ok_and(|present| *present);
+                lock(&self.own_data_seat().state).rebuilt = signed_in.then(|| self.acct.sign_in());
                 self.host.wake();
             }
         }

@@ -77,7 +77,15 @@ impl BesidePull {
             let _ = over.send(true);
             out
         };
-        tokio::join!(step, self.pulls(every, shares_every, lock, ended)).0
+        // Under the caller's lock the pulls and the looks at the shares still take turns with each other.
+        let apart = tokio::sync::Mutex::new(());
+        let turn = match lock {
+            PullLock::Held => &apart,
+            PullLock::Free => &self.state.pull,
+        };
+        let (looked, came) = tokio::sync::mpsc::unbounded_channel();
+        let looks = self.looks(shares_every, turn, ended.clone(), looked);
+        tokio::join!(step, self.pulls(every, turn, ended, came), looks).0
     }
 
     /// The first pull of this run goes before any queue step: a step can take hours (a large upload), and until the
@@ -165,9 +173,9 @@ impl BesidePull {
     async fn pulls(
         &self,
         every: Duration,
-        shares_every: Duration,
-        lock: PullLock,
+        turn: &tokio::sync::Mutex<()>,
         mut ended: tokio::sync::watch::Receiver<bool>,
+        mut looked: tokio::sync::mpsc::UnboundedReceiver<Vec<String>>,
     ) {
         // Windows: what the tick's own pull brought before this step has no placeholder yet, and does not wait for the
         // timed look.
@@ -176,9 +184,7 @@ impl BesidePull {
         let mut places = Places { owed: soon, ..Default::default() };
         // The tick's pull looked at the keys of the shared folders: the next look is one tick later.
         let mut members_at = tokio::time::Instant::now() + TICK_INTERVAL;
-        // So did its refresh look at what is in them.
-        let mut shares_at = tokio::time::Instant::now() + shares_every;
-        // Since when the next pull is waited for: a look at the shares does not begin that wait anew.
+        // Since when the next pull is waited for: what a look at the shares brought does not begin that wait anew.
         let mut waits_from = None;
         let mut told_down = false;
         let mut asked_last = tokio::time::Instant::now();
@@ -199,29 +205,21 @@ impl BesidePull {
             };
             let pull_at = *waits_from.get_or_insert_with(tokio::time::Instant::now) + every_now;
             // What a busy gate kept owed stays here and goes with the next look; the ask stays as timed.
-            let shares_due = tokio::select! {
+            let from_shares = tokio::select! {
                 biased;
                 _ = ended.wait_for(|over| *over) => break,
-                () = tokio::time::sleep_until(shares_at) => true,
-                () = self.live.look_due(asked_last + gap) => false,
-                () = tokio::time::sleep_until(pull_at) => false,
+                Some(ids) = looked.recv() => Some(ids),
+                () = self.live.look_due(asked_last + gap) => None,
+                () = tokio::time::sleep_until(pull_at) => None,
             };
+            if let Some(ids) = from_shares {
+                self.tell_changes(&ids, false, &mut beside_owed).await;
+                #[cfg(target_os = "windows")]
+                places.after_a_pull(&self.sync_root, true).await;
+                continue;
+            }
             if self.bridge.is_stopping() {
                 break;
-            }
-            if shares_due {
-                if !self.paused.load(Ordering::Relaxed) {
-                    let ids = self.refresh_shares(lock, &mut ended).await;
-                    if !ids.is_empty() {
-                        tracing::info!(items = ids.len(), "changes in shared folders applied beside a queue step");
-                        self.tell_changes(&ids, false, &mut beside_owed).await;
-                        #[cfg(target_os = "windows")]
-                        places.after_a_pull(&self.sync_root, true).await;
-                    }
-                }
-                // Also after one that got no answer: the next one comes when a tick's would.
-                shares_at = tokio::time::Instant::now() + shares_every;
-                continue;
             }
             soon = false;
             waits_from = None;
@@ -256,15 +254,9 @@ impl BesidePull {
             let ids = match asked {
                 Ok(None) => Vec::new(),
                 Ok(Some(page)) => {
-                    let _turn = match lock {
-                        PullLock::Held => None,
-                        PullLock::Free => match self.state.pull.try_lock() {
-                            Ok(turn) => Some(turn),
-                            Err(_) => {
-                                self.live.say();
-                                continue;
-                            }
-                        },
+                    let Ok(_turn) = turn.try_lock() else {
+                        self.live.say();
+                        continue;
                     };
                     tokio::select! {
                         biased;
@@ -304,6 +296,10 @@ impl BesidePull {
                 }
             }
         }
+        // The looks end with the step as well: what the last one wrote is told all the same.
+        while let Some(ids) = looked.recv().await {
+            self.tell_changes(&ids, false, &mut beside_owed).await;
+        }
         // A signal still owed when the step ends stays with the loop: the next tick's signal carries it, and the
         // tick's end does not signal what this pull already delivered.
         #[cfg(target_os = "macos")]
@@ -312,27 +308,56 @@ impl BesidePull {
         }
     }
 
+    /// A look at the shared folders every `every`, beside the pulls, so neither waits for the other's requests. What each
+    /// changed goes to `told`. The first one is a tick later: its refresh looked at what is in them.
+    async fn looks(
+        &self,
+        every: Duration,
+        turn: &tokio::sync::Mutex<()>,
+        mut ended: tokio::sync::watch::Receiver<bool>,
+        told: tokio::sync::mpsc::UnboundedSender<Vec<String>>,
+    ) {
+        loop {
+            // Also after a look that got no answer: the next one comes when a tick's would.
+            tokio::select! {
+                biased;
+                _ = ended.wait_for(|over| *over) => return,
+                () = self.stopping() => return,
+                () = tokio::time::sleep(every) => {}
+            }
+            if self.paused.load(Ordering::Relaxed) {
+                continue;
+            }
+            let ids = self.refresh_shares(turn, &mut ended).await;
+            if !ids.is_empty() {
+                tracing::info!(items = ids.len(), "changes in shared folders applied beside a queue step");
+                // The pulls read until this end is gone.
+                let _ = told.send(ids);
+            }
+        }
+    }
+
     /// What others changed in the shared folders that are here, by [`EngineBridge::refresh_shared_folders_beside`]: the
-    /// items that are not what they were. Under the pull's lock, and never beside another look at the shares. Given up when
-    /// the step ends or the engine stops; what it wrote until then is told all the same, and the tick that follows looks at
-    /// everything.
-    async fn refresh_shares(&self, lock: PullLock, ended: &mut tokio::sync::watch::Receiver<bool>) -> Vec<String> {
+    /// items that are not what they were. Never beside another look at the shares, and not begun while somebody has `turn`.
+    /// Given up when the step ends or the engine stops; what it wrote until then is told all the same, and the tick that
+    /// follows looks at everything.
+    async fn refresh_shares(
+        &self,
+        turn: &tokio::sync::Mutex<()>,
+        ended: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Vec<String> {
         let mut changed = Vec::new();
         let Ok(mut looked) = self.shares.try_lock() else {
             return changed;
         };
-        let _turn = match lock {
-            PullLock::Held => None,
-            PullLock::Free => match self.state.pull.try_lock() {
-                Ok(turn) => Some(turn),
-                Err(_) => return changed,
-            },
-        };
+        if turn.try_lock().is_err() {
+            return changed;
+        }
         tokio::select! {
             biased;
             _ = ended.wait_for(|over| *over) => {}
             () = self.stopping() => {}
-            looked = self.bridge.refresh_shared_folders_beside(&mut looked, &mut changed) => {
+            looked = self.bridge.refresh_shared_folders_beside(turn, &mut looked, &mut changed) => {
                 if let Err(error) = looked {
                     tracing::debug!(
                         reason = crate::engine_bridge::error_category(error.as_ref()),

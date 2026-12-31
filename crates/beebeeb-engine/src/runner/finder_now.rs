@@ -10,7 +10,9 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(not(any(test, feature = "test-support")))]
 use super::owe_working_set_signal;
+#[cfg(any(test, not(feature = "test-support")))]
 use super::working_set_signal::COMMAND_OWED_SIGNAL;
 use crate::file_provider_port::{FinderTell, tell_finder};
 
@@ -19,23 +21,29 @@ use crate::file_provider_port::{FinderTell, tell_finder};
 const GATHER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The items saved since the last signal of a save.
+#[cfg(not(any(test, feature = "test-support")))]
 static SAVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The item `file_id` was saved here: its bytes are stored and its row says so. Finder is told within about a second,
 /// once for all the saves of that second. Returns at once. A test build tells it here, on the caller's thread, to the
-/// port that thread was given.
+/// port that thread was given, with lists of this call alone.
 pub(crate) fn a_save_is_stored(runtime: &tokio::runtime::Handle, file_id: &str) {
-    owe_working_set_signal(&[file_id.to_string()]);
-    note(&SAVED, file_id);
     #[cfg(not(any(test, feature = "test-support")))]
-    runtime.spawn(async {
-        tokio::time::sleep(GATHER).await;
-        tell(&SAVED, &COMMAND_OWED_SIGNAL);
-    });
+    {
+        owe_working_set_signal(&[file_id.to_string()]);
+        note(&SAVED, file_id);
+        runtime.spawn(async {
+            tokio::time::sleep(GATHER).await;
+            tell(&SAVED, &COMMAND_OWED_SIGNAL);
+        });
+    }
     #[cfg(any(test, feature = "test-support"))]
     {
         let _ = runtime;
-        tell(&SAVED, &COMMAND_OWED_SIGNAL);
+        let (saved, owed) = (Mutex::default(), Mutex::default());
+        note(&saved, file_id);
+        note(&owed, file_id);
+        tell(&saved, &owed);
     }
 }
 

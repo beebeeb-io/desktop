@@ -48,19 +48,6 @@ pub(super) fn read<E: ViewerEngine>(
         .map(|read| (read.session, read.bytes, read.origin))
 }
 
-/// The origin of a read that went to the server. A copy here with a change of its own not settled says the most
-/// (`BeebeebNotThisPcs`); a placed copy that is behind it is `BeebeebUnconfirmedHere`; a new item never placed
-/// (`LocalCopy::Behind` with nothing on the disk yet, never sent) and a file with no copy here are plainly `Beebeeb`.
-fn origin_after_fetch(recorded: Recorded, behind: bool, not_placed: bool) -> Origin {
-    if recorded.unsettled {
-        Origin::BeebeebNotThisPcs
-    } else if behind && !not_placed {
-        Origin::BeebeebUnconfirmedHere
-    } else {
-        Origin::Beebeeb
-    }
-}
-
 /// [`read`], for the viewer's opening `opening` (the engine's epoch, [`ViewerEngine::begin_opening`]) when there is
 /// one: a copy that is the staged copy of a save waiting for its upload is then carried on by that opening (its
 /// saves go after it, and its landing is the opening's own), and the answer says it was read from there.
@@ -74,7 +61,6 @@ pub(super) fn read_for<E: ViewerEngine>(
     cancel: &AtomicBool,
 ) -> Result<Read, OpenFileError> {
     let mut behind = false;
-    let mut not_placed = false;
     // Dm-226: why an open went to the server, as words only (never a name, id or path).
     let mut why = if recorded.here {
         ""
@@ -112,19 +98,10 @@ pub(super) fn read_for<E: ViewerEngine>(
             }
             // Not wholly on this PC after all, and in sync: the download is the way.
             LocalCopy::NotHere => why = "engine: no readable copy (NotHere)",
-            // Behind the version Beebeeb has now (the engine's rule): Beebeeb's, said as not this PC's copy. A new
-            // item with no file on the disk yet (just made, never placed: still to send) has no copy here to doubt.
+            // Behind the version Beebeeb has now (the engine's rule): Beebeeb's, said as not this PC's copy.
             LocalCopy::Behind => {
-                let still_to_send = engine
-                    .facts(file_id)
-                    .is_ok_and(|facts| facts.on_this_pc == Some(OnThisPc::NotSentYet));
-                if still_to_send {
-                    not_placed = true;
-                    why = "engine: no readable copy (NotHere)";
-                } else {
-                    behind = true;
-                    why = "engine: copy not provably the current version";
-                }
+                behind = true;
+                why = "engine: copy not provably the current version";
             }
         }
     }
@@ -139,47 +116,17 @@ pub(super) fn read_for<E: ViewerEngine>(
     );
     // A copy here with a change of its own not settled says the most: Beebeeb's version is not what is on this PC.
     // Only then is a copy behind it said as one this PC could not confirm (delta check of desktop#432, round 3).
-    let origin = origin_after_fetch(recorded, behind, not_placed);
+    let origin = if recorded.unsettled {
+        Origin::BeebeebNotThisPcs
+    } else if behind {
+        Origin::BeebeebUnconfirmedHere
+    } else {
+        Origin::Beebeeb
+    };
     Ok(Read {
         session: opened.session,
         bytes: opened.bytes,
         origin,
         staged: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn recorded(unsettled: bool) -> Recorded {
-        Recorded { here: true, unsettled }
-    }
-
-    /// A new item with no file on the disk yet says nothing about a copy on this PC.
-    #[test]
-    fn a_new_file_never_placed_says_nothing_of_this_pcs_copy() {
-        assert!(matches!(
-            origin_after_fetch(recorded(false), false, true),
-            Origin::Beebeeb
-        ));
-    }
-
-    /// A placed copy that is really behind still says it could not be confirmed.
-    #[test]
-    fn a_placed_copy_that_is_behind_still_says_it_could_not_be_confirmed() {
-        assert!(matches!(
-            origin_after_fetch(recorded(false), true, false),
-            Origin::BeebeebUnconfirmedHere
-        ));
-    }
-
-    /// A copy with unsent changes here still says Beebeeb's version is not this PC's copy.
-    #[test]
-    fn an_unsettled_copy_still_says_beebeebs_version_is_not_this_pcs_copy() {
-        assert!(matches!(
-            origin_after_fetch(recorded(true), true, false),
-            Origin::BeebeebNotThisPcs
-        ));
-    }
 }

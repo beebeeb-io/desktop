@@ -858,10 +858,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             let end = match how {
                 // Opened before it had a version. It still has none: the save is stored behind the create, or with a file
                 // that this version does not send. Its upload landed since: saved from the version that became (a new
-                // file's first, 1; a file already past it answers Conflict, unless this opening's own saves made it so).
+                // file's first, 1; a file already past it answers Conflict, unless this opening's own saves made it so). A
+                // first version that is not this opening's own is saved from none, which answers Conflict too.
                 How::Save if unlanded => match engine.edit_facts(session, &id, epoch) {
                     Some(now) => {
-                        from = if now.version > 0 { base.max(1) } else { 0 };
+                        from = if now.version > 0 && (now.own || base > 1) { base.max(1) } else { 0 };
                         save(from)
                     }
                     None if engine.not_here(session, &id).is_some() => in_files(),

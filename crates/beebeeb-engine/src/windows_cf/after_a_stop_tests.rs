@@ -441,7 +441,7 @@ mod sent_while_open_on_a_sync_root {
     }
 
     #[test]
-    fn a_line_older_than_a_day_goes_at_the_start() {
+    fn a_line_of_days_ago_is_looked_at_too() {
         let root = Root::connected();
         let good = server_bytes(7);
         let path = root.add_file("old.doc", &cut_short(&good), &good, 1, false);
@@ -457,7 +457,7 @@ mod sent_while_open_on_a_sync_root {
             .unwrap();
         at_start(&root.db, &root.root);
         assert!(root.lines().is_empty());
-        assert_eq!(root.status("old.doc"), FileStatus::Local, "not looked at: emptied nothing");
+        assert_eq!(root.status("old.doc"), FileStatus::CloudOnly, "emptied, so the next read fetches it whole");
     }
 
     /// `id` cut short, sent while a program had it open, and still open in it while the engine starts.
@@ -484,6 +484,41 @@ mod sent_while_open_on_a_sync_root {
         assert_eq!(root.status("held-then-right.doc"), FileStatus::CloudOnly);
         assert!(!placeholders::fully_on_disk(&path), "the next read fetches it whole");
         assert!(root.lines().is_empty());
+    }
+
+    /// A new file: its landing could not stamp it, so the next look at the journal does that first.
+    #[test]
+    fn a_new_file_still_in_use_is_put_right_after_its_stamp() {
+        const ID: &str = "new-in-use.doc";
+        let root = Root::connected();
+        let good = server_bytes(17);
+        let path = root.add_file(ID, &cut_short(&good), &good, 1, false);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, cut_short(&good)).unwrap();
+        placeholders::convert_to_unsynced_placeholder(&path, "temporary-local-id").unwrap();
+        let staged = root._temp.path().join("staged");
+        std::fs::write(&staged, &good).unwrap();
+        root.db
+            .put_upload_finalization(&crate::state_db::UploadFinalization {
+                op_id: "create".into(),
+                local_file_id: "temporary-local-id".into(),
+                server_file_id: ID.into(),
+                target_path: ID.into(),
+                payload_path: staged.to_string_lossy().into_owned(),
+                stamped: false,
+                review: None,
+            })
+            .unwrap();
+        root.note(ID, 1, &path);
+        let held = std::fs::File::open(&path).unwrap();
+        at_start(&root.db, &root.root);
+        drop(held);
+        upload_finalization::retry(&root.db, &root.root);
+        assert!(root.db.upload_finalizations().unwrap().is_empty(), "precondition: stamped");
+        assert_eq!(
+            judge_before_sending(&root.db, &root.root, ID),
+            Judged::PutRight { emptied: true }
+        );
     }
 
     #[test]
@@ -551,11 +586,12 @@ mod sent_while_open_on_a_sync_root {
     fn a_file_held_for_a_day_goes_up_as_it_is() {
         let root = Root::connected();
         let good = server_bytes(15);
+        let before_the_start = now_secs();
         let (path, held) = left_for_later(&root, "held-a-day.doc", &good);
-        let sent_at = root.lines()[0].sent_at;
+        let after_the_start = now_secs();
         let ask = |now: i64| judge_before_sending_at(&root.db, &root.root, "held-a-day.doc", now);
-        assert_eq!(ask(sent_at + A_DAY_SECONDS), Judged::NotYet("in_use"));
-        assert_eq!(ask(sent_at + A_DAY_SECONDS + 1), Judged::RealChange);
+        assert_eq!(ask(before_the_start + A_DAY_SECONDS), Judged::NotYet("in_use"));
+        assert_eq!(ask(after_the_start + A_DAY_SECONDS + 1), Judged::RealChange);
         drop(held);
         assert!(root.lines().is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), cut_short(&good));

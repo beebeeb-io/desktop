@@ -155,7 +155,7 @@ impl<E: DownloadsEngine> DownloadCalls<E> {
             .spawn(move || {
                 let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.downloads_for(session)))
                     .unwrap_or_else(|_| {
-                        log("files: a downloads read ended early");
+                        log("files: a read of the copies on their way ended early");
                         Err(LocalStateRefused::Unreadable)
                     });
                 let _ = answers.send(Answer { pressed, epoch, read });
@@ -212,7 +212,7 @@ impl<E: DownloadsEngine> DownloadCalls<E> {
                     // Only a state that could not be read is logged: a locked screen, a new account with nothing
                     // synced yet and a session that moved are the ordinary refusals.
                     if refused == LocalStateRefused::Unreadable {
-                        log("files: the downloads could not be read");
+                        log("files: the copies on their way could not be read");
                     }
                     self.held = Some((now.clone(), Vec::new(), Instant::now()));
                 }

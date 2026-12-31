@@ -29,7 +29,7 @@ impl Pc {
     /// One look beside a step: the items it changed.
     async fn look(&mut self) -> Vec<String> {
         let mut changed = Vec::new();
-        self.bridge.refresh_shared_folders_beside(&mut self.looked, &mut changed).await.unwrap();
+        self.bridge.refresh_shared_folders_beside(&Default::default(), &mut self.looked, &mut changed).await.unwrap();
         changed
     }
 
@@ -114,7 +114,7 @@ async fn an_ended_share_waits_for_the_tick() {
 
     shares(serde_json::json!([]));
     let mut changed = Vec::new();
-    bridge.refresh_shared_folders_beside(&mut SharesBeside::default(), &mut changed).await.unwrap();
+    bridge.refresh_shared_folders_beside(&Default::default(), &mut SharesBeside::default(), &mut changed).await.unwrap();
     assert!(changed.is_empty());
     assert!(bridge.db().get_file(SHARE).unwrap().is_some(), "nothing is taken away beside a step");
 

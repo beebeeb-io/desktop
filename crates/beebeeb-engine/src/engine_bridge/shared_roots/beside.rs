@@ -35,6 +35,8 @@ struct AsHere {
 struct ShareLook<'a> {
     /// The account the look began for.
     scope: &'a crate::owner_keys::AccountScope<'a>,
+    /// Held for each write alone.
+    turn: &'a tokio::sync::Mutex<()>,
     root: &'a SharedRootMapping,
     folder_key: &'a [u8; 32],
     keys_response: &'a serde_json::Value,
@@ -70,9 +72,11 @@ impl ShareDigests {
 
 impl EngineBridge {
     /// Bring the shared folders that are here up to what their owners have in them now. `changed` gets each item that is
-    /// not what it was, also when this is dropped halfway or fails. The caller holds the runner's pull lock.
+    /// not what it was, also when this is dropped halfway or fails. `turn`: the lock of the pulls, taken for each write and
+    /// never waited for, so a pull or a save does not wait for the requests of this look.
     pub(crate) async fn refresh_shared_folders_beside(
         &self,
+        turn: &tokio::sync::Mutex<()>,
         looked: &mut SharesBeside,
         changed: &mut Vec<String>,
     ) -> anyhow::Result<()> {
@@ -88,7 +92,7 @@ impl EngineBridge {
             if !is_here {
                 continue;
             }
-            match self.look_through_beside(&scope, root, looked, changed).await {
+            match self.look_through_beside(&scope, turn, root, looked, changed).await {
                 Ok(()) => {}
                 Err(error) if is_about_one_share(&error) => {
                     scope.check()?;
@@ -106,6 +110,7 @@ impl EngineBridge {
     async fn look_through_beside(
         &self,
         scope: &crate::owner_keys::AccountScope<'_>,
+        turn: &tokio::sync::Mutex<()>,
         root: &SharedRootMapping,
         looked: &mut SharesBeside,
         changed: &mut Vec<String>,
@@ -132,12 +137,17 @@ impl EngineBridge {
         };
         let look = ShareLook {
             scope,
+            turn,
             root,
             folder_key: &folder_key,
             keys_response: &keys_response,
             key_map: folder_keys_map(&keys_response),
             now: now_secs(),
         };
+        // Until this look is through, what it wrote can hold folders whose items it did not come to: the next one lists all.
+        let unfinished =
+            LookedThrough { at: Instant::now(), here: None, keys: KeyTags::default(), digest: None, digests: None };
+        looked.0.insert(id.to_string(), unfinished);
         let again = self.take_in_beside(&look, &mut lists, changed).await?;
         let mut digests = known.or(lists.digests);
         if let Some(digests) = digests.as_mut() {
@@ -197,6 +207,10 @@ impl EngineBridge {
                     let Some(id) = child["id"].as_str().filter(|id| !id.is_empty()) else {
                         continue;
                     };
+                    // A new file of this device is the landing's, as in the tick's refresh.
+                    if child["is_uploading"].as_bool() == Some(true) && self.db.is_own_new_upload(id)? {
+                        continue;
+                    }
                     let into = match self.take_one_beside(look, &folder, child, &before, &mut asks, changed).await? {
                         // A folder that came or is at another place now is listed as well: each row in it holds its whole path.
                         Taken::Yes(place) => place.is_some_and(|(was_at, at)| {
@@ -240,7 +254,8 @@ impl EngineBridge {
         let key = self.key_of_shared_version(id, child, from_share, listed, asks).await;
         look.scope.check()?;
 
-        // From here to the write nothing waits.
+        // From here to the write nothing waits. A pull or a send that has the turn goes first.
+        let turn = look.turn.try_lock();
         let Some(place) = self.db.get_file(folder)?.filter(|row| row.status != FileStatus::Trashing) else {
             return Ok(Taken::Yes(None));
         };
@@ -253,11 +268,20 @@ impl EngineBridge {
             }
         }
         let path_of_folder = || here.as_ref().filter(|_| is_folder).map(|row| row.path.clone());
+        let as_it_was = before.get(id).is_some_and(|before| *before == here);
+        let free = turn.is_ok() && as_it_was && !self.db.shared_item_waits(id)?;
         let Ok(key) = key else {
+            // Without an answer about its version the row stays as it is, but for the folder it is in.
+            if free && !is_folder && here.is_some() {
+                let was = self.item_as_listed(id)?;
+                shared_file_follows_its_folder(&self.db, id, root, folder, &place.path)?;
+                if self.item_as_listed(id)? != was {
+                    changed.push(id.to_string());
+                }
+            }
             return Ok(Taken::NotNow(path_of_folder()));
         };
-        let as_it_was = before.get(id).is_some_and(|before| *before == here);
-        if !as_it_was || self.db.shared_item_waits(id)? {
+        if !free {
             return Ok(Taken::NotNow(path_of_folder()));
         }
         // A folder with something in it that is still to be sent stays at its place until that is sent.

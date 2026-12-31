@@ -222,38 +222,33 @@ fn the_status_line_says_the_flyouts_words_for_an_offline_server_a_stop_and_a_hol
         last_check_at: Some(1_794_000_000),
         ..ready(Start::Running)
     };
-    let cases: [(SyncView, &str, Option<&str>); 5] = [
+    let cases: [(SyncView, &str); 5] = [
         // A 502 the server answered.
         (
             reported(Reported::Error, Some("http_5xx")),
             OFFLINE,
-            None,
         ),
         // No connection at all.
-        (reported(Reported::Offline, None), OFFLINE, None),
+        (reported(Reported::Offline, None), OFFLINE),
         // The engine itself stopped.
         (
             reported(Reported::Error, Some(beebeeb_engine::engine_status::REASON_ENGINE_ERROR)),
             words::SYNC_STOPPED,
-            None,
         ),
         // The engine holds sync on a metered connection: its own words, no Resume.
         (
             reported(Reported::Paused, Some(PausedFor::Metered.code())),
             PausedFor::Metered.words(),
-            None,
         ),
         // The engine holds sync while the system saves its battery: its own words, no Resume.
         (
             reported(Reported::Paused, Some(PausedFor::BatterySaver.code())),
             PausedFor::BatterySaver.words(),
-            None,
         ),
     ];
-    for (view, word, resume) in cases {
+    for (view, word) in cases {
         assert_eq!(sync_word(&view), Some(word));
         assert_ne!(word, words::PAUSED, "a hold is not the person's pause");
-        assert_eq!(resume, None, "no Resume beside {word}");
     }
 }
 

@@ -1514,6 +1514,8 @@ mod tests {
         let none = std::collections::HashSet::new();
         assert_eq!(keep_both_name("Plan.docx", "PC", "08:42", &none), "Plan (PC, 08.42).docx");
         assert_eq!(keep_both_name("Plan.docx", "PC", "08.42", &none), "Plan (PC, 08.42).docx");
-        assert_eq!(keep_both_name("gear.part", "PC", "08:42", &none), "gear.part (PC, 08.42)");
+        // Where an unfinished ending is left out, the copy gets another one.
+        let part = if cfg!(target_os = "macos") { "gear (PC, 08.42).part" } else { "gear.part (PC, 08.42)" };
+        assert_eq!(keep_both_name("gear.part", "PC", "08:42", &none), part);
     }
 }
