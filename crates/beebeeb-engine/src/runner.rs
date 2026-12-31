@@ -1292,7 +1292,7 @@ async fn run(
                         tick_changed |= bridge.take_noted_for_members();
                         #[cfg(target_os = "windows")]
                         {
-                            tick_changed |= followed > 0;
+                            tick_changed |= followed != pass_gate::Freed::Nothing;
                         }
                         // The first backup, or what waits to be sent, can take hours from here on: Finder and the windows
                         // hear before it what this pull brought, and on Windows the pulls beside it place that.

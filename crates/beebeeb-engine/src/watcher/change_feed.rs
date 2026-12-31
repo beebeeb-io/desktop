@@ -1244,7 +1244,7 @@ mod tests {
             })
             .unwrap();
         let place = PathBuf::from(format!(r"{letter}:\$Extend\$Deleted"));
-        if let Ok((deleted, _)) = crate::windows_cf::placeholders::folder_at(&place) {
+        if let Some((deleted, _)) = crate::windows_cf::placeholders::folder_at(&place) {
             let mut feed = usn::UsnFeed::open(&root).expect("the journal opens");
             assert_eq!(feed.parent_path(deleted), None);
             assert!(!feed.parents.contains_key(&deleted));

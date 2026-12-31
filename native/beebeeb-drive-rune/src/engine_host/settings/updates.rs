@@ -541,10 +541,11 @@ impl UpdatesPart {
             let (channel, from) = channels(config, built_channel());
             let folder = rune::dirs::AppDirs::new(crate::shell::identity::AppIdentity::CURRENT.state_dir_id())
                 .map(|dirs| crate::shell::local_data_of(&dirs, "windows"));
-            let setup = release_setup(BUILD_NOT_BEFORE, option_env!("BEEBEEB_RELEASE_VERSION"), folder);
+            let version = option_env!("BEEBEEB_RELEASE_VERSION");
+            let setup = release_setup(BUILD_NOT_BEFORE, version, folder);
             log(setup_words(
                 &setup,
-                option_env!("BEEBEEB_RELEASE_VERSION"),
+                version,
                 channel,
                 channel_origin(config, built_channel()),
             ));
@@ -602,8 +603,9 @@ impl UpdatesPart {
             let folder = rune::dirs::AppDirs::new(crate::shell::identity::AppIdentity::CURRENT.state_dir_id())
                 .map(|dirs| crate::shell::local_data_of(&dirs, "macos"));
             let started = updates_mac::take_started_after();
-            let setup = mac_release_setup(BUILD_NOT_BEFORE, option_env!("BEEBEEB_RELEASE_VERSION"), folder);
-            log(setup_words(&setup, option_env!("BEEBEEB_RELEASE_VERSION"), channel, origin));
+            let version = option_env!("BEEBEEB_RELEASE_VERSION");
+            let setup = mac_release_setup(BUILD_NOT_BEFORE, version, folder);
+            log(setup_words(&setup, version, channel, origin));
             match setup {
                 ReleaseSetup::NotARelease => None,
                 ReleaseSetup::Broken => {

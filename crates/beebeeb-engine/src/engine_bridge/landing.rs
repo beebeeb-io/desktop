@@ -147,47 +147,6 @@ pub fn keep_both_name(original: &str, device: &str, hhmm: &str, taken: &std::col
     }
 }
 
-/// Whether `name` is a copy one of our rules made ([`keep_both_name`], the merge label of a backup, and the copies
-/// made before the time took a dot): its last part before the extension (or its whole name, for an unfinished name)
-/// ends in ` ({device}, HH:MM)` or ` ({device}, HH.MM)`, with an optional ` N` counter. Old copies keep their colon;
-/// both signs are recognised here.
-pub fn is_kept_copy_name(name: &str) -> bool {
-    if has_kept_copy_tail(name) {
-        return true;
-    }
-    match name.rfind('.') {
-        Some(0) | None => false,
-        Some(dot) => has_kept_copy_tail(&name[..dot]),
-    }
-}
-
-fn has_kept_copy_tail(text: &str) -> bool {
-    let core = match text.rsplit_once(' ') {
-        Some((before, last))
-            if before.ends_with(')') && !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            before
-        }
-        _ => text,
-    };
-    let Some(inner) = core.strip_suffix(')') else {
-        return false;
-    };
-    let Some(open) = inner.rfind(" (") else {
-        return false;
-    };
-    let Some((_, time)) = inner[open + 2..].rsplit_once(", ") else {
-        return false;
-    };
-    let bytes = time.as_bytes();
-    bytes.len() == 5
-        && bytes[0].is_ascii_digit()
-        && bytes[1].is_ascii_digit()
-        && (bytes[2] == b':' || bytes[2] == b'.')
-        && bytes[3].is_ascii_digit()
-        && bytes[4].is_ascii_digit()
-}
-
 pub fn version_conflict_feed_from_db(db: &StateDb) -> anyhow::Result<Vec<VersionConflictEntry>> {
     let mut entries = Vec::new();
 
@@ -1556,19 +1515,5 @@ mod tests {
         assert_eq!(keep_both_name("Plan.docx", "PC", "08:42", &none), "Plan (PC, 08.42).docx");
         assert_eq!(keep_both_name("Plan.docx", "PC", "08.42", &none), "Plan (PC, 08.42).docx");
         assert_eq!(keep_both_name("gear.part", "PC", "08:42", &none), "gear.part (PC, 08.42)");
-    }
-
-    /// A copy made before keeps its colon and is still known as one of ours, as is a copy with a dot.
-    #[test]
-    fn a_copy_name_with_either_sign_is_known_as_ours() {
-        assert!(is_kept_copy_name("Plan (PC, 08.42).docx"));
-        assert!(is_kept_copy_name("Plan (PC, 08:42).docx"));
-        assert!(is_kept_copy_name("Plan (PC, 08:42) 2.docx"));
-        assert!(is_kept_copy_name("gear.part (PC, 08:42)"));
-        assert!(is_kept_copy_name("README (PC, 08.42)"));
-        assert!(!is_kept_copy_name("Plan.docx"));
-        assert!(!is_kept_copy_name("Plan (final).docx"));
-        assert!(!is_kept_copy_name("Note (PC, 08.4).docx"));
-        assert!(!is_kept_copy_name("Note (PC, 0842).docx"));
     }
 }
