@@ -48,8 +48,8 @@ pub fn working_set_signal_needed(changed_parent_ids: &[Option<String>], material
 /// best-effort: a failed signal is logged and never fails the tick.
 ///
 /// Returns `true` when the signal was DROPPED because the shared bridge gate was busy (Task 9 fix round 1,
-/// item B): the caller owes those ids to the next tick (`OwedWorkingSetSignal`), because nothing else
-/// re-sends them.
+/// item B), or when macOS gave no answer to it in time: the caller owes those ids to the next tick
+/// (`OwedWorkingSetSignal`), because nothing else re-sends them.
 #[cfg(target_os = "macos")]
 pub(super) fn signal_file_provider_working_set(db: &StateDb, reason: &str, item_ids: &[String]) -> bool {
     if !crate::file_provider_port::should_signal_working_set(item_ids) {
@@ -100,6 +100,10 @@ pub(super) fn signal_file_provider_working_set(db: &StateDb, reason: &str, item_
             );
         }
         Err(e) => {
+            // The system gave no answer in time, so nobody knows whether it heard: owed, as after a busy gate. What it
+            // refuses is not asked again: it would be refused every few seconds.
+            use crate::finder_setup::error::{BRIDGE_DOMAIN, bridge_code};
+            dropped = e.domain == BRIDGE_DOMAIN && e.code == bridge_code::SIGNAL_TIMEOUT;
             // `redacted()`: the OS message can name a file or a folder, and `tracing` is a file now.
             tracing::warn!(reason, error = %e.redacted(), "signaling the File Provider working set failed (best-effort)");
         }
