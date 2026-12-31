@@ -17,6 +17,9 @@ use crate::test_api::fake_shared::{CONTENT, Keys, MINE, NOTES, OLD, PLAN, Shared
 #[path = "drafts_home_tests.rs"]
 mod drafts_home;
 
+#[path = "viewer_went_home_tests.rs"]
+mod went_home;
+
 const EACH: [Uploaded; 2] = [Uploaded::WithoutMetadata, Uploaded::Protected];
 
 /// The member's PC: synced, every file on disk.

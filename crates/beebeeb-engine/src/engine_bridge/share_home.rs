@@ -187,7 +187,7 @@ struct Made {
 impl EngineBridge {
     /// [`StateDb::purge_ended_shares`], and what the account made and changed there goes to its own top level. The rows it
     /// was changed in go in the same call.
-    pub(super) fn take_home_and_purge(
+    pub(crate) fn take_home_and_purge(
         &self,
         active: &[String],
         only_staged: &[String],

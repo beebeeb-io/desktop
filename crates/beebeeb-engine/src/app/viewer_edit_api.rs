@@ -12,6 +12,8 @@
 //!   when that write is held back), and nothing is written.
 //! - [`Engine::save_text_copy_for`]: Keep both: the text as a new file next to the first, under the
 //!   Keep-both name every conflict copy takes; at the account's own top level when it can not add to that folder.
+//! - A new file can be sent under another id than the one the window opened (it was in a folder of somebody else whose share
+//!   ended): the window keeps its id, and everything here asks for the row under the id it has now (`row_id_of`).
 //! - [`Engine::not_here_any_more`] and [`Engine::save_text_at_the_top_for`]: a file without a row (its share ended, or it
 //!   was deleted for good): what its last change became, and the text as a new file at the account's own top level.
 //!
@@ -224,6 +226,14 @@ impl ViewerSavesStore {
             .ok()
             .and_then(|all| all.get(&epoch).filter(|(file, _)| file == file_id).map(|(_, saves)| saves.clone()))
             .unwrap_or_default()
+    }
+
+    /// The write of the last save of `file_id` this app queued or took on, of its latest opening that has one.
+    fn last_write_of(&self, file_id: &str) -> Option<String> {
+        let all = self.2.lock().ok()?;
+        let of_the_file = all.iter().filter(|(_, (file, saves))| file == file_id && !saves.is_empty());
+        let (_, (_, saves)) = of_the_file.max_by_key(|(epoch, _)| **epoch)?;
+        crate::write_token::parse_token(saves.last()?.token.as_deref()?).map(|token| token.write_id)
     }
 
     /// The ops the opening `epoch` of `file_id` queued, oldest first.
@@ -777,6 +787,10 @@ impl<C: CredentialStores> Engine<C> {
                         // Its create may have landed since the version was read.
                         None => contract = db.get_file_contract_state(&row_id_of(db, file_id)?)?,
                     }
+                } else if in_share && let Some(save) = db.staged_save_source(&at)?.filter(|save| !save.parked) {
+                    // The share can end, and the file is sent as an own one then: the version its create becomes is what
+                    // the window shows.
+                    self.begins_from_its_create(db, session, file_id, opening, &save)?;
                 }
                 let own = contract.as_ref().is_some_and(|contract| {
                     own_versions(&self.acct.viewer_saves, file_id, session, opening, |queued| {
@@ -802,10 +816,10 @@ impl<C: CredentialStores> Engine<C> {
         })
     }
 
-    /// The first look of the opening `opening` at a file that is not made yet: what it shows began from the create that
-    /// waits, so the opening carries that write on, and the version it lands as is the opening's own. Its saves go after
-    /// it while nothing else is queued; a save that waits behind it too is carried on by the open that reads its bytes
-    /// ([`Self::continue_unsent_save`]). Nothing when the opening knows a save already. `save`: the file's newest write.
+    /// The first look of the opening `opening` at a file that is not made yet, or that is new in a folder somebody else
+    /// shared: what it shows began from the create that waits, so the opening carries that write on, and the version it
+    /// lands as is the opening's own. Its saves go after it while nothing else is queued; a save that waits behind it too
+    /// is carried on by the open that reads its bytes ([`Self::continue_unsent_save`]). Nothing when the opening knows a save already. `save`: the file's newest write.
     fn begins_from_its_create(
         &self,
         db: &StateDb,
@@ -1033,7 +1047,8 @@ impl<C: CredentialStores> Engine<C> {
         ops.retain(|op| refused.contains(op));
         state
             .with(|db| {
-                let dropped = crate::state_db::Superseded { file_id, op_ids: &ops };
+                let at = row_id_of(db, file_id)?;
+                let dropped = crate::state_db::Superseded { file_id: &at, op_ids: &ops };
                 for path in db.retire_dropped_saves(&dropped)? {
                     crate::staged_payload::remove_or_log(db, std::path::Path::new(&path));
                 }
@@ -1431,7 +1446,7 @@ impl<C: CredentialStores> Engine<C> {
                     note_landed(saves, file_id, &queued, version);
                     // Best effort: the save landed, whatever becomes of the earlier ones' rows.
                     let _ = state.with(|db| retire_overtaken(db, saves, file_id, &queued));
-                    keep_saved_copy(session, file_id, version, bytes);
+                    keep_saved_copy(session, &at, version, bytes);
                     let landed_ms = began.elapsed().as_millis() as u64;
                     tracing::info!(landed_after_ms = landed_ms, "viewer save landed");
                     if let Ok(mut last) = LAST_SAVE_MS.lock() {
@@ -1530,7 +1545,9 @@ impl<C: CredentialStores> Engine<C> {
                 });
             };
             while Instant::now() < deadline {
-                match look_with_head(&db, &file_id, &queued, base, head) {
+                // Asked each time: its create can land under another id while the save waits behind it.
+                let Ok(at) = row_id_of(&db, &file_id) else { return };
+                match look_with_head(&db, &at, &queued, base, head) {
                     Err(_) => return,
                     Ok(Fate::Landed(version)) => {
                         retire_overtaken(&db, &acct.viewer_saves, &file_id, &queued);
@@ -1538,7 +1555,9 @@ impl<C: CredentialStores> Engine<C> {
                         if !note_landed(&acct.viewer_saves, &file_id, &queued, version) {
                             return;
                         }
-                        keep_saved_copy(session, &file_id, version, &bytes);
+                        // The landing may have given the file its id since the look began.
+                        let at = row_id_of(&db, &file_id).unwrap_or(at);
+                        keep_saved_copy(session, &at, version, &bytes);
                         let upload_ms = (began.elapsed().as_millis() as u64).saturating_sub(queued_ms);
                         if let Ok(mut last) = LAST_SAVE_MS.lock() {
                             *last = (queued_ms, upload_ms);
@@ -1561,7 +1580,7 @@ impl<C: CredentialStores> Engine<C> {
                         if asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                             asked = Some(Instant::now());
                             head = api
-                                .get_file(&file_id)
+                                .get_file(&at)
                                 .await
                                 .ok()
                                 .as_ref()
@@ -1734,7 +1753,8 @@ impl<C: CredentialStores> Engine<C> {
         }
         let read = state
             .with(|db| {
-                let Some((contract, row)) = changeable(db, file_id)? else {
+                let at = row_id_of(db, file_id)?;
+                let Some((contract, row)) = changeable(db, &at)? else {
                     return Ok(None);
                 };
                 let leaf = leaf_of(&row.path);
@@ -1744,18 +1764,18 @@ impl<C: CredentialStores> Engine<C> {
                         let taken = db.child_names_lowercase(parent_id.as_deref())?;
                         let name = keep_both_name(leaf, device, hhmm, &taken);
                         let path = parent_path.map_or_else(|| name.clone(), |folder| format!("{folder}/{name}"));
-                        (new_file(parent_id, name, path, contract.content_type), false)
+                        (at, new_file(parent_id, name, path, contract.content_type), false)
                     }
                     CopyPlace::Top => {
                         let name = home_name(leaf, device, hhmm, &db.names_at_the_top()?);
-                        (new_file(None, name.clone(), name, contract.content_type), true)
+                        (at, new_file(None, name.clone(), name, contract.content_type), true)
                     }
                 }))
             })
             .map_err(|_| EditRefused::NotSignedIn)?
             .map_err(|_| EditRefused::Unavailable)?;
-        let (target, elsewhere) = read.ok_or(EditRefused::Gone)?;
-        let replaces = Some((file_id, self.acct.viewer_saves.ops_of(file_id, opening)));
+        let (at, target, elsewhere) = read.ok_or(EditRefused::Gone)?;
+        let replaces = Some((at.as_str(), self.acct.viewer_saves.ops_of(file_id, opening)));
         self.queue_new_file(&state, (token, key), target, bytes, replaces, elsewhere)
     }
 
@@ -1828,8 +1848,9 @@ impl<C: CredentialStores> Engine<C> {
 
     /// `text` as a new file at the account's own top level, called `name` when that is free there, else by the name every
     /// copy takes: the save of a file that is not here any more, or that the account can not change any more. `from`:
-    /// the file the words come from; when they went to an own file before since this sign-in and that one is still here,
-    /// the text is that file's next version instead. Something else is in it by now: a new file beside it.
+    /// the file the words come from; when they went to an own file before since this sign-in, or the file itself was sent
+    /// under another id, and that one is still here, the text is that file's next version instead. Something else is in it
+    /// by now: a new file beside it.
     pub fn save_text_at_the_top_for(
         &self,
         session: SessionGeneration,
@@ -1867,6 +1888,16 @@ impl<C: CredentialStores> Engine<C> {
         // The own file that took the words of `from` before, if it is still here and the account's own to change.
         let sign_in = self.acct.sign_in();
         let went = match went_home_by(sign_in, from) {
+            Some(went) => Some(went),
+            // Not that: the file itself, when its create landed under another id. Its newest words are the window's when
+            // the last save of it here made them.
+            None => state
+                .with(|db| db.resolve_alias(from))
+                .map_err(|_| EditRefused::NotSignedIn)?
+                .map_err(|_| EditRefused::Unavailable)?
+                .map(|id| (id, self.acct.viewer_saves.last_write_of(from))),
+        };
+        let went = match went {
             Some((id, write)) => state
                 .with(|db| goes_on_in(db, &id, write.as_deref()))
                 .map_err(|_| EditRefused::NotSignedIn)?
@@ -1979,11 +2010,13 @@ fn new_file(parent_id: Option<String>, name: String, path: String, content_type:
 /// and go. A failure leaves them listed, which loses nothing.
 fn retire_overtaken(db: &crate::state_db::StateDb, store: &ViewerSavesStore, file_id: &str, queued: &QueuedSave) {
     let earlier = store.ops_before(file_id, queued.epoch, &queued.op_id);
-    let overtaken = crate::state_db::Superseded {
-        file_id,
-        op_ids: &earlier,
-    };
-    match db.retire_overtaken_saves(&overtaken) {
+    let retired = row_id_of(db, file_id).and_then(|at| {
+        db.retire_overtaken_saves(&crate::state_db::Superseded {
+            file_id: &at,
+            op_ids: &earlier,
+        })
+    });
+    match retired {
         Ok(released) => {
             for path in released {
                 crate::staged_payload::remove_or_log(db, std::path::Path::new(&path));
