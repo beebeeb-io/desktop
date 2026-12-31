@@ -52,6 +52,9 @@ impl StateDb {
         // move (`moved_places`, the trigger).
         tx.execute("UPDATE files SET parent_id = ?2 WHERE parent_id = ?1", params![old, new])?;
         tx.execute("UPDATE files SET file_id = ?2 WHERE file_id = ?1", params![old, new])?;
+        // Its lines in `files_touched` name the old id, and a row that only gets another id leaves none: without this one
+        // nobody would look at the folder again (is it in a folder that is kept?).
+        tx.execute("INSERT INTO files_touched (file_id) VALUES (?1)", params![new])?;
         // Without its claim: the attempt that asked for this writes nothing over it.
         tx.execute(
             "UPDATE operation_queue
@@ -276,5 +279,33 @@ mod tests {
         let make = db.get_operation("make").unwrap().unwrap();
         assert_eq!((make.file_id.as_deref(), make.next_retry_at), (Some(NEW), 50));
         assert!(make.metadata_json.unwrap().contains("\"sealed\""));
+    }
+
+    /// Moved out of a kept folder before it was sent: with its new id it is looked at again, and kept no more.
+    #[test]
+    fn a_new_folder_moved_out_of_a_kept_one_is_kept_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        seed(&db, "kept", "/Kept", None, ItemKind::Folder, 7);
+        seed(&db, OLD, "/Kept/Plans", Some("kept"), ItemKind::Folder, 0);
+        queue(&db, "make", OperationKind::CreateFolder, OLD, Some("kept"));
+        let pin = |id: &str| -> String {
+            let conn = db.0.lock().unwrap();
+            conn.query_row("SELECT inherited_pin_state FROM files WHERE file_id = ?1", params![id], |row| row.get(0))
+                .unwrap()
+        };
+        crate::file_provider_port::with_finder_copies(Default::default(), || {
+            db.set_recursive_pin("kept", true, 5).unwrap();
+            db.settle_inherited_pins().unwrap();
+            assert_eq!(pin(OLD), "pinned");
+
+            db.0.lock()
+                .unwrap()
+                .execute("UPDATE files SET parent_id = NULL, path = '/Plans' WHERE file_id = ?1", params![OLD])
+                .unwrap();
+            assert!(db.give_new_folder_its_id("make", OLD, NEW, "sealed", None, "/Plans", true, 50).unwrap());
+            db.settle_inherited_pins().unwrap();
+            assert_ne!(pin(NEW), "pinned");
+        });
     }
 }
