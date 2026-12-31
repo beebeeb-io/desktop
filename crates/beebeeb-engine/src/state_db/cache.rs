@@ -285,6 +285,16 @@ impl StateDb {
             tx.commit()?;
         }
         self.0.let_one_in();
+        // The folder is switched by now, so an error in what follows is no refusal: who hears that nothing changed does
+        // not put the switch back. The next [`Self::settle_inherited_pins`] does the rest.
+        if let Err(error) = self.follow_the_switch(&ids, &below, now) {
+            tracing::warn!(%error, "kept files: the step did not complete; next tick retries");
+        }
+        Ok(ids)
+    }
+
+    /// What [`Self::set_recursive_pin_for_finder`] does once the folder itself is switched.
+    fn follow_the_switch(&self, ids: &[String], below: &[String], now: i64) -> Result<()> {
         for part in below.chunks(SETTLE_PART) {
             {
                 let mut conn = self.0.lock().expect("state_db mutex poisoned");
@@ -294,11 +304,11 @@ impl StateDb {
             }
             self.0.let_one_in();
         }
-        let mut changed = self.settle_from(&ids, true)?;
-        changed.extend(self.settle_from(&ids, false)?);
+        let mut changed = self.settle_from(ids, true)?;
+        changed.extend(self.settle_from(ids, false)?);
         changed.extend(ids.iter().cloned());
         self.log_kept_changes(Some(changed))?;
-        Ok(ids)
+        Ok(())
     }
 
     /// A Mac's kept rows made whole: an item that came into a kept folder later (made here, moved in, or from another
@@ -805,5 +815,53 @@ impl StateDb {
         }
         tx.commit()?;
         Ok(updated)
+    }
+}
+
+#[cfg(test)]
+mod keep_tests {
+    use super::super::*;
+
+    fn put(db: &StateDb, id: &str, path: &str, parent: Option<&str>, kind: ItemKind) {
+        let entry = FileEntry {
+            file_id: id.into(),
+            path: path.into(),
+            status: FileStatus::CloudOnly,
+            size_bytes: 1,
+            modified_at: 1,
+            content_hash: None,
+            remote_updated_at: 1,
+            parent_id: parent.map(str::to_string),
+            item_kind: kind.clone(),
+        };
+        db.upsert_file_with_contract(&entry, |contract| {
+            contract.parent_id = parent.map(str::to_string);
+            contract.item_kind = kind;
+        })
+        .unwrap();
+    }
+
+    /// The folder is switched and what is below it could not follow at once: that is no refusal, and the next look at the
+    /// kept items finishes it.
+    #[test]
+    fn a_keep_whose_second_half_waits_is_no_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path().join("state.db")).unwrap();
+        put(&db, "folder", "/Trip", None, ItemKind::Folder);
+        put(&db, "inside", "/Trip/plan.pdf", Some("folder"), ItemKind::File);
+        let run = |sql: &str| db.0.lock().unwrap().execute_batch(sql).unwrap();
+        let kept = || -> Vec<String> { db.kept_rows().unwrap().into_iter().map(|row| row.file_id).collect() };
+        crate::file_provider_port::with_finder_copies(Default::default(), || {
+            run("CREATE TRIGGER in_the_way BEFORE UPDATE OF last_sync_at ON files WHEN OLD.file_id = 'inside'
+                 BEGIN SELECT RAISE(ABORT, 'in the way'); END");
+            let mut switched = db.set_recursive_pin("folder", true, 5).expect("the folder is switched");
+            switched.sort();
+            assert_eq!(switched, ["folder", "inside"]);
+            assert!(!kept().contains(&"inside".to_string()), "it could not follow yet");
+
+            run("DROP TRIGGER in_the_way");
+            db.settle_inherited_pins().unwrap();
+            assert!(kept().contains(&"inside".to_string()));
+        });
     }
 }

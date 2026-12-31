@@ -976,3 +976,26 @@ fn a_new_row_in_a_folder_finder_never_listed_is_still_not_signalled() {
     assert_eq!(port.signals(), 0, "nothing Finder holds changed");
     assert!(port.containers().is_empty());
 }
+
+/// A signal macOS did not answer in time is owed to the next tick; one it refused is not asked again.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_working_set_signal_without_an_answer_in_time_is_owed() {
+    use crate::file_provider_port::{FileProviderPort, WorkingSetSignalOutcome, with_port};
+    use crate::finder_setup::error::{BRIDGE_DOMAIN, FpError, bridge_code};
+    struct Answers(i64);
+    impl FileProviderPort for Answers {
+        fn signal_working_set(&self) -> Result<WorkingSetSignalOutcome, FpError> {
+            Err(FpError::new(BRIDGE_DOMAIN, self.0, "x"))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = StateDb::open(dir.path().join("state.db")).unwrap();
+    let dropped = |code| {
+        with_port(Arc::new(Answers(code)), || {
+            signal_file_provider_working_set(&db, "remote_changes_applied", &["file-1".to_string()])
+        })
+    };
+    assert!(dropped(bridge_code::SIGNAL_TIMEOUT), "nobody knows whether it was heard");
+    assert!(!dropped(bridge_code::MANAGER_UNAVAILABLE), "refused: not asked every tick");
+}

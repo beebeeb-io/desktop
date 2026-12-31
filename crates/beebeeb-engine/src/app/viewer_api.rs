@@ -819,6 +819,21 @@ impl<C: CredentialStores> Engine<C> {
                 };
             });
             finders_copy = answer?.filter(|bytes| Some(bytes.len() as u64) == synced_size);
+            // What Finder was given is on record before Finder has taken it, and it may never have: a copy with other
+            // bytes than the ones on record is an older one, whatever its length.
+            if !proving && finders_copy.is_some() {
+                let agreed = self
+                    .local_state()
+                    .ok()
+                    .and_then(|s| s.with(|db| db.get_file_contract_state(file_id)).ok())
+                    .and_then(Result::ok)
+                    .flatten()
+                    .and_then(|contract| contract.local_hash);
+                finders_copy = finders_copy.filter(|bytes| {
+                    let agreed = agreed.as_ref();
+                    agreed.is_none_or(|hash| *hash == crate::engine_bridge::sha256_hex(bytes))
+                });
+            }
             if finders_copy.is_none() && proving {
                 eprintln!("open proof: {said}");
             }
