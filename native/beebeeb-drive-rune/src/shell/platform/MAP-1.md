@@ -21,6 +21,7 @@ Modules 1–41, sorted by path.
 | `macos_open_url.rs` | Opens a web address (or a `mailto:` draft) in the default app on a Mac through `NSWorkspace openURL`. | — |
 | `macos_open_url_tests.rs` | The Mac web opener: it asks `NSWorkspace` (the seam) for each allowed address and refuses the rest; and every external-link row of Settings | — |
 | `macos_panels.rs` | macOS pickers that work under the App Sandbox: the native NSOpenPanel / NSSavePanel (the "user selected read-write" entitlement covers what | — |
+| `macos_preparing.rs` | The window of a start that first has work to do (`Platform::while_preparing`): a system window with two lines of words, a bar without a meas | — |
 | `macos_preview.rs` | What a Mac shows by itself (dm-70, dm-74): whether AVFoundation plays a file, whether Quick Look previews a type, and the two ways the syste | — |
 | `macos_screen_lock.rs` | What a Mac says when nobody is at it: its screen was locked, its display went to sleep, it goes to sleep itself. | — |
 | `macos_stream.rs` | A recording or a video that plays on a Mac while its bytes still come in: an `AVURLAsset` with a scheme of our own, whose bytes AVFoundation | — |
@@ -46,4 +47,3 @@ Modules 1–41, sorted by path.
 | `windows_toast_tests.rs` | Tests of the Windows toast (`shell::platform::windows_toast`): it honours the Settings switches it reads, and each notice says what its kind | — |
 | `windows_tray.rs` | Windows: the b in the notification area (`Shell_NotifyIconW`). | — |
 | `windows_tray_tests.rs` | A harness for the tray's window procedure: a real hidden window on the test's own thread, a fake shell that re-enters the procedure the way | — |
-| `windows_verbs.rs` | Slice B6 (plan40 batch 1): Beebeeb's four items in File Explorer's classic menu (DW-1183, "Show more options"): Share with Beebeeb…, Copy Be | — |

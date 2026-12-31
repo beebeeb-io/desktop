@@ -120,7 +120,8 @@ impl EngineBridge {
         let keys = key_tags(&keys_response);
         let of_the_tick =
             || self.looked_through.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(id).cloned();
-        let last = looked.0.remove(id).or_else(of_the_tick);
+        // It stays here until this look has another: one that is dropped at its first request leaves it to the next.
+        let last = looked.0.get(id).cloned().or_else(of_the_tick);
         // One request for a share at rest.
         let digest = crate::folder_digest::digest_now(&self.api, id, &Default::default()).await.ok();
         if let Some(last) = last.as_ref().filter(|last| digest.is_some() && digest == last.digest && keys == last.keys) {

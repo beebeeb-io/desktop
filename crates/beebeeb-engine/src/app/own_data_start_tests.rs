@@ -1237,7 +1237,7 @@ fn a_corrupt_state_db_found_by_a_start_is_moved_aside_and_the_start_goes_on() {
     assert_eq!(pc.engine.take_local_list_rebuilt_notice(), None);
 }
 
-/// W327: the rebuilt-list notice belongs to the account signed in when `state.db` was moved aside. A lock of the
+/// The rebuilt-list notice belongs to the account signed in when `state.db` was moved aside. A lock of the
 /// same account keeps it; a sign-out drops it, so the next account never sees the earlier one's notice.
 #[test]
 fn the_rebuilt_list_notice_belongs_to_the_signed_in_account() {

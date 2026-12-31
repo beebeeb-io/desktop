@@ -516,7 +516,7 @@ fn saves_of_a_new_file_in_a_shared_folder_stay_here_until_it_is_moved_out() {
     assert_eq!(pc.db.unsent_changes(0, 10, pc.now.get()).unwrap().total, 0, "nothing waits");
     let own = pc.db.get_file_by_path("new.txt").unwrap().expect("under an id of the account's own").file_id;
     let version = pc.db.get_file_contract_state(&own).unwrap().unwrap().current_version;
-    assert_eq!(version, 3, "the file as made, and both saves");
+    assert_eq!(version, 2, "the file as made, and the last save");
 }
 
 /// The bytes the new file `id` waits to be sent with.

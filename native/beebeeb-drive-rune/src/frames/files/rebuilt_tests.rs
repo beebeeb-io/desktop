@@ -87,7 +87,7 @@ fn rebuilt_notice_shows_once_and_dismissed_stays_gone_across_restart() {
     assert!(find(&rt, "banner").is_none(), "a restart: the engine said it already");
 }
 
-/// W327: the rebuilt-list notice ends with the account (a sign-out, another account), while a lock of the same
+/// The rebuilt-list notice ends with the account (a sign-out, another account), while a lock of the same
 /// account keeps it. The new-app words (from 0.8.x) are about the app and stay until they were dismissed.
 #[test]
 fn the_rebuilt_list_notice_ends_with_the_account_and_a_new_app_notice_stays() {

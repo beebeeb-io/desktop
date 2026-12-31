@@ -679,7 +679,7 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Result<LocalCopy, OpenFileError> {
         let began = std::time::Instant::now();
         let turn = self.acct.session_generation();
-        let at = self.id_of_the_row(file_id);
+        let (window, at) = (file_id, self.id_of_the_row(file_id));
         let file_id = at.as_str();
         // The row and whether its copy is behind, in one visit to the local state.
         let (entry, behind, unversioned) = self
@@ -706,7 +706,7 @@ impl<C: CredentialStores> Engine<C> {
         // asked, and before the "behind" rule, which is about those copies. Not read: nothing is staged, the staged
         // copy cannot be read or is not the version the local state holds; the copies below are asked as before.
         if recorded == OnThisPc::NotSentYet
-            && let Some(copy) = self.open_staged_copy(file_id, max_bytes, cancel, turn, use_staged)?
+            && let Some(copy) = self.open_staged_copy(file_id, window, max_bytes, cancel, turn, use_staged)?
         {
             return Ok(LocalCopy::Opened(copy));
         }

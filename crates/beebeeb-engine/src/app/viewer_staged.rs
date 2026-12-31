@@ -56,9 +56,11 @@ impl<C: CredentialStores> Engine<C> {
     /// save is staged (or it is not made from the version the local state holds, or is sealed): the caller goes on to the
     /// copies it always read. A staged save that cannot be read, and one that was replaced or landed while the read ran,
     /// is [`OpenFileError::CopyNotReadable`] (asked again on Try again), never an older save's bytes.
+    /// `window`: the id the asking window has for the file; its opening is known by that one.
     pub(super) fn open_staged_copy(
         &self,
         file_id: &str,
+        window: &str,
         max_bytes: u64,
         cancel: &AtomicBool,
         turn: SessionGeneration,
@@ -127,7 +129,7 @@ impl<C: CredentialStores> Engine<C> {
             }
             let continued = match how {
                 StagedUse::Continue(opening) if !save.parked => {
-                    self.continue_unsent_save(turn, file_id, opening, &save)
+                    self.continue_unsent_save(turn, window, opening, &save)
                 }
                 _ => false,
             };
