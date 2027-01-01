@@ -50,7 +50,7 @@ pub(super) fn said(trial: Trial, t: &Theme) -> Vec<El> {
                 "If you do not choose a plan by then, your files become read-only and are deleted {KEPT_DAYS} days \
                  after it ends."
             );
-            let mut lines = vec![line("trial-after", &after, tokens::type_::BODY_SM, t.text_tertiary)];
+            let mut lines = vec![line("trial-after", &after, tokens::type_::CAPTION, t.text_tertiary)];
             if let Some(refused) = trial.refused.and_then(refusal) {
                 lines.push(
                     line("trial-refused", refused, scale::text::SUB, tokens::red_text(t.dark))
