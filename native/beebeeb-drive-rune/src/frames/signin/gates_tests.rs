@@ -5,7 +5,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::super::source::{CodeKind, GateState as SourceGate, SharedSession, SignInEvent, SignInSource};
+use super::super::source::{
+    CodeKind, GateState as SourceGate, SharedSession, SignInEvent, SignInSource, Trial, TrialOffer, TrialStart,
+};
 use super::super::Ui;
 use crate::engine_host::signin::OPENED;
 use crate::frames::viewers::source::{Body, FixtureViewerSource, OpenError, OpenFile, ViewerSource};
@@ -21,6 +23,7 @@ use rune::{Env, Runtime};
 struct Script {
     calls: Rc<RefCell<Vec<&'static str>>>,
     unfinished: Rc<Cell<bool>>,
+    trial: Rc<Cell<Trial>>,
 }
 
 impl SignInSource for Script {
@@ -46,6 +49,12 @@ impl SignInSource for Script {
         None
     }
     fn discard_partial_sign_in(&mut self) {}
+    fn trial(&self) -> Trial {
+        self.trial.get()
+    }
+    fn start_trial(&mut self) {
+        self.calls.borrow_mut().push("start_trial");
+    }
     fn recheck_gate(&mut self) {
         self.calls.borrow_mut().push("recheck_gate");
     }
@@ -311,4 +320,110 @@ fn coming_back_to_the_no_plan_screen_checks_the_plan() {
     let (engine, _, mut rt) = window(GateState::Ready);
     super::super::on_window_focus(&mut rt.state, true);
     assert_eq!(checks(&engine), 0, "only the no-plan screen");
+}
+
+/// The no-plan screen of an account that may start a trial of 14 days and 10 GB, with `starting` and `refused`.
+fn offered(starting: bool, refused: Option<TrialStart>) -> Script {
+    let script = Script::default();
+    script.trial.set(Trial {
+        offer: Some(TrialOffer::Offered {
+            days: 14,
+            cap_bytes: 10_000_000_000,
+        }),
+        starting,
+        refused,
+    });
+    script
+}
+
+#[test]
+fn an_account_that_may_have_a_trial_is_offered_one_and_enter_alone_starts_none() {
+    let (_, script, mut rt) = window_with(GateState::NoPlan, offered(false, None));
+    assert_eq!(says(&rt, "gate-title"), "Start with a free trial");
+    assert_eq!(
+        says(&rt, "gate-text"),
+        "Your account is ready. Try Beebeeb for 14 days with up to 10 GB. No card, nothing to cancel."
+    );
+    assert_eq!(
+        says(&rt, "trial-after"),
+        "If you do not choose a plan by then, your files become read-only and are deleted 14 days after it ends."
+    );
+    assert_eq!(says(&rt, "gate-trial-label"), "Start 14-day trial, no card");
+    assert_eq!(says(&rt, "gate-plans-label"), "See the plans on beebeeb.io");
+    assert_eq!(says(&rt, "gate-btn-2-label"), "Sign out");
+    assert!(find(&rt, "gate-btn-0").is_none() && find(&rt, "gate-btn-1").is_none());
+    assert!(find(&rt, "trial-refused").is_none() && find(&rt, "trial-why").is_none());
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    settle(&mut rt);
+    assert!(script.calls.borrow().is_empty(), "Enter without the focus starts nothing");
+    click(&mut rt, "gate-trial");
+    assert_eq!(*script.calls.borrow(), vec!["start_trial"]);
+}
+
+#[test]
+fn while_the_trial_starts_no_button_takes_a_press() {
+    let (_, script, mut rt) = window_with(GateState::NoPlan, offered(true, None));
+    assert_eq!(says(&rt, "gate-trial-label"), "Starting your trial\u{2026}");
+    for key in ["gate-trial", "gate-plans", "gate-btn-2"] {
+        click(&mut rt, key);
+    }
+    assert!(script.calls.borrow().is_empty());
+}
+
+#[test]
+fn a_refused_start_says_why_above_the_buttons() {
+    for (refused, words) in [
+        (TrialStart::ConfirmEmail, "Confirm your email address first, then start the trial."),
+        (
+            TrialStart::TooMany,
+            "Too many trials were started from your network today. Try again later.",
+        ),
+        (
+            TrialStart::Failed,
+            "We could not start the trial. Nothing was charged and your files are unchanged.",
+        ),
+        (
+            TrialStart::NoAnswer,
+            "We could not start the trial. Nothing was charged and your files are unchanged.",
+        ),
+    ] {
+        let (_, _, rt) = window_with(GateState::NoPlan, offered(false, Some(refused)));
+        assert_eq!(says(&rt, "trial-refused"), words, "{refused:?}");
+        assert_eq!(says(&rt, "gate-trial-label"), "Start 14-day trial, no card");
+    }
+}
+
+#[test]
+fn without_a_trial_the_screen_keeps_its_buttons_and_says_why() {
+    for (offer, words) in [
+        (
+            TrialOffer::UsedBefore,
+            "This email inbox has already had a free trial, so this account starts without one. You can pick a plan now.",
+        ),
+        (
+            TrialOffer::NotNow,
+            "We are not starting new trials right now. You can still subscribe to a plan.",
+        ),
+    ] {
+        let script = Script::default();
+        script.trial.set(Trial {
+            offer: Some(offer),
+            ..Trial::default()
+        });
+        let (_, _, rt) = window_with(GateState::NoPlan, script);
+        assert_eq!(says(&rt, "gate-title"), "Choose a plan");
+        assert_eq!(says(&rt, "trial-why"), words);
+        assert_eq!(says(&rt, "gate-btn-1-label"), "Check again");
+    }
+    let script = Script::default();
+    script.trial.set(Trial {
+        offer: Some(TrialOffer::Unknown),
+        ..Trial::default()
+    });
+    let (_, _, rt) = window_with(GateState::NoPlan, script);
+    assert_eq!(says(&rt, "gate-title"), "Choose a plan");
+    assert!(find(&rt, "trial-why").is_none());
 }

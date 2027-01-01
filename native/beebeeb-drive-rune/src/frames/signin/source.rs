@@ -14,6 +14,8 @@
 
 use std::collections::VecDeque;
 
+pub use beebeeb_engine::app::trial_api::{TrialOffer, TrialStart};
+
 use super::create_source::{PasswordVerdict, SignUpEvent, SignUpScript};
 
 /// `auth_v2::gate::GateState`: which screen the window shows before Files.
@@ -293,11 +295,33 @@ pub enum ScreenPasswordOutcome {
     Overtaken,
 }
 
+/// What the no-plan screen knows of the free trial. The default knows nothing: the screen without an offer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Trial {
+    /// `None`: not asked, or no answer yet.
+    pub offer: Option<TrialOffer>,
+    /// A start is out.
+    pub starting: bool,
+    /// How the last start was refused.
+    pub refused: Option<TrialStart>,
+}
+
 pub trait SignInSource {
     fn gate(&self) -> GateState;
     /// The gate screens' "Try again" and "Check again" (w16-gates): read the gate once more and publish it, so
     /// `gate()` follows the credential store and the plan check. Never the start path. The default asks nothing.
     fn recheck_gate(&mut self) {}
+    /// What is known of the free trial. Read while drawing, so it never waits.
+    fn trial(&self) -> Trial {
+        Trial::default()
+    }
+    /// Engine: `start_trial`, off the window's thread: `trial` follows. The default starts nothing.
+    fn start_trial(&mut self) {}
+    /// On every poll: while the gate is `NoPlan`, asks once whether a trial is offered (and again after
+    /// `recheck_gate`), off the window's thread. `true`: `trial` changed since the last poll.
+    fn follow_trial(&mut self) -> bool {
+        false
+    }
     /// The key store kept something at a sign-out: Try again finishes it. Read while drawing, so it never waits.
     fn sign_out_unfinished(&self) -> bool {
         false
