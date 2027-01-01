@@ -2048,7 +2048,7 @@ fn fa2_the_copy_the_file_provider_delivered_is_read_and_a_photo_not_yet_here_is_
         contract.current_version,
         contract.local_base_version,
         contract.local_hash,
-    ) = (1, 1, Some("a-hash".into()));
+    ) = (1, 1, Some(beebeeb_engine::engine_bridge::sha256_hex(&bytes)));
     db.set_file_contract_state(&contract).unwrap();
     let finder = tempfile::tempdir().unwrap();
     let copy = finder.path().join("harbour.png");
