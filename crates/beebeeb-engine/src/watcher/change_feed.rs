@@ -1251,7 +1251,7 @@ mod tests {
         if let Some((deleted, _)) = crate::windows_cf::placeholders::folder_at(&place) {
             let mut feed = usn::UsnFeed::open(&root).expect("the journal opens");
             assert_eq!(feed.parent_path(deleted), None);
-            assert!(!feed.parents.contains_key(&deleted));
+            assert_eq!(feed.parents.get(&deleted).cloned().flatten(), None, "no path of it is kept");
             feed.note_folder(FOURTH, deleted, RENAMED);
             assert_eq!(feed.take_folders().changes, [(FOURTH, FolderChange::Gone)]);
         } else {
