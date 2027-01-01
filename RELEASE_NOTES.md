@@ -11,6 +11,7 @@
 - **Files that are only online in OneDrive (Windows):** they are not backed up. The Backups page names what could not be backed up.
 - **Names with an unfinished ending (Windows):** a file you rename to a name ending in `.tmp`, `.part` or `~` while Beebeeb is closed is listed as not sent. It keeps its old name in your account, and you can upload it as a new file from the list.
 - **A copy with a colon in its name (Windows):** a copy made before with a colon in its name needs another name once.
+- **While "Preparing your files" shows (Mac):** a link to Beebeeb opens Files and not its own page, and a Quit from outside the app is not followed. Both work once Files is open.
 - **Linux:** the Linux app cannot sign in yet.
 
 ### What's New
@@ -40,8 +41,10 @@
 
 ### Verification
 
-- Counts and by-hand steps to be filled in after the one test: <!-- lead: counts of the one test -->
-- Read and compiled, not tried by hand: the other points under What's New and Bug Fixes / Hardening.
+- Tests on macOS, on the final code: the sync engine's library 4566 pass / 0 fail (`test result: ok. 4566 passed`), with its other tests 4700 pass / 0 fail, app 4738 pass / 0 fail, the Finder extension's part 146 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4754 pass / 0 fail, app 4486 pass / 0 fail. On Windows: sync engine 4654 pass / 0 fail.
+- By hand on a Mac, with test accounts: a 3 GB upload over the update from 0.9.11, whole on the other side; the server away for a minute; a save in the app, seen in Finder; words not saved over a lock; a new document made and saved twice without a connection; a file of an ended share saved twice; a change by somebody else in a shared folder while a large file went up; signing out while a large file was being opened; a damaged list made again. Every step was right but one, which is under Known limitations: a link or a Quit while "Preparing your files" shows.
+- By hand on Windows 11, with test accounts: a large upload over the update from 0.9.11, whole on the other side; a computer switched off hard right after a save, also in a program that kept the file open; a file whose end was left as zeros, held open by a program at the next start; a new sheet, a text and a document made and saved twice without a connection; words not saved over a lock; a file of an ended share saved twice; a change by another device and by somebody else in a shared folder while 300 MB went up; the server away for a minute, and answering with errors for a minute; a folder renamed elsewhere, and two folders that swapped names; a folder deleted while a program was in it; "Keep both" after two devices changed one file, in File Explorer and in the account; files and folders deleted, moved and put back from the Recycle Bin; changes made while the app was closed, stopped or offline; the key of an earlier account shown and removed; signing out and in. Every step was right.
+- Read and compiled, not tried by hand when these notes were written: the update from 0.8.25, and the other points under What's New and Bug Fixes / Hardening.
 - Not measured yet: how much the app reads and how much memory it holds in a very large account.
 - Not verified: Linux on real hardware.
 
