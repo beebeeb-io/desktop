@@ -86,3 +86,34 @@ fn rebuilt_notice_shows_once_and_dismissed_stays_gone_across_restart() {
     let rt = window(&flag);
     assert!(find(&rt, "banner").is_none(), "a restart: the engine said it already");
 }
+
+/// The rebuilt-list notice ends with the account (a sign-out, another account), while a lock of the same
+/// account keeps it. The new-app words (from 0.8.x) are about the app and stay until they were dismissed.
+#[test]
+fn the_rebuilt_list_notice_ends_with_the_account_and_a_new_app_notice_stays() {
+    use super::protected::NEW_APP_WORDS;
+    use crate::frames::files::reset::end_session;
+
+    let mut s = crate::init();
+    s.actions.protected.rebuilt = Some(REBUILT_WORDS.to_string());
+    end_session(&mut s, false);
+    assert_eq!(
+        s.actions.protected.rebuilt.as_deref(),
+        Some(REBUILT_WORDS),
+        "a lock of the same account keeps it"
+    );
+    end_session(&mut s, true);
+    assert_eq!(s.actions.protected.rebuilt, None, "a sign-out drops it");
+
+    let mut s = crate::init();
+    s.actions.protected.show_new_app_notice();
+    end_session(&mut s, true);
+    assert_eq!(
+        s.actions.protected.rebuilt.as_deref(),
+        Some(NEW_APP_WORDS),
+        "the new-app words stay over a sign-out and another account"
+    );
+    s.actions.protected.dismiss_rebuilt();
+    end_session(&mut s, true);
+    assert_eq!(s.actions.protected.rebuilt, None, "dismissed stays gone");
+}

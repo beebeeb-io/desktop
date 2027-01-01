@@ -542,8 +542,8 @@ fn the_sync_pane_reads_the_view_and_changes_go_to_the_engine_and_the_platform() 
 }
 
 /// Fix-all 2 (04-first-sync): the Sync pane, and the Finder page that shows the same words, never say "Up to date"
-/// for a first list that did not come or a pull that failed: they say what the engine's tracker said ("Sync stopped"),
-/// and "Up to date" only after the pull that came back.
+/// for a first list that did not come or a pull that failed: a server that answered 500 is a missing connection
+/// ("Offline", as the flyout says), and "Up to date" only after the pull that came back.
 #[test]
 fn the_sync_pane_never_says_up_to_date_for_a_first_list_that_failed() {
     let fake = account();
@@ -552,13 +552,14 @@ fn the_sync_pane_never_says_up_to_date_for_a_first_list_that_failed() {
     let states = |status: &beebeeb_engine::engine_status::StatusPayload| {
         let mut view = fake.view.lock().unwrap();
         view.reported = Some(status.state);
+        view.reported_reason = status.reason.as_ref().map(|r| r.code);
         view.last_check_at = status.last_tick_ok_at;
     };
     for (what, status) in &before {
         states(status);
         assert_eq!(
             source.sync().status,
-            SyncStatus::Running(crate::ui::status_line::SYNC_STOPPED.to_string()),
+            SyncStatus::Running(crate::frames::global::samples::OFFLINE.to_string()),
             "after {what}"
         );
     }

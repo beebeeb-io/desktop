@@ -5,7 +5,8 @@
 //! - [`Engine::save_office_for`]: the bytes as the file's next version, bound to the version they were edited from.
 //!   It is [`Engine::save_text_for`]'s sibling and shares its body (`save_bytes_for`): the same opening epoch, the same
 //!   [`SaveEnd::Conflict`] (a version past `base` is the person's choice, never overwritten), the same chain rule
-//!   behind an unsent write, the same one write path every local edit takes, the same land wait.
+//!   behind an unsent write, the same one write path every local edit takes. A save of a document whose create still
+//!   waits in the queue is stored behind it and answered [`SaveEnd::Queued`].
 //! - [`Engine::save_office_copy_for`]: Keep both, under the Keep-both name every conflict copy takes.
 //! - [`Engine::save_office_at_the_top_for`]: a new file at the account's own top level, for a document that is not here or
 //!   can not be changed any more.
@@ -276,6 +277,8 @@ impl<C: CredentialStores> Engine<C> {
             .map_err(|err| new_document_queue_refused(&err))?;
         match outcome {
             FinderWriteOutcome::Queued { file_id: Some(id), .. } => {
+                #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+                crate::runner::finder_now::a_save_is_stored(self.runtime.handle(), &id);
                 // w29: sent now, not at the runner's next tick (the Windows test machine run 11: a New document took 11-26 s to open).
                 self.nudge_runner();
                 Ok(id)

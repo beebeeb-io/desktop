@@ -100,6 +100,8 @@ fn the_status_is_never_up_to_date_without_an_engine() {
         words::SYNC_STOPPED,
         words::SOME_NOT_SYNCED,
         OFFLINE,
+        beebeeb_engine::power::PausedFor::Metered.words(),
+        beebeeb_engine::power::PausedFor::BatterySaver.words(),
     ];
     let views = without_an_engine();
     assert_eq!(views.len(), 2 * (2 + KINDS.len()));
@@ -127,39 +129,127 @@ fn the_status_is_never_up_to_date_without_an_engine() {
         );
     }
     // A running engine says what it last reported, and "Up to date" only after a finished check.
-    let running = |reported: Option<Reported>, checked: bool| SyncView {
+    let running = |reported: Option<Reported>, reason: Option<&'static str>, checked: bool| SyncView {
         reported,
+        reported_reason: reason,
         last_check_at: checked.then_some(1_794_000_000),
         ..ready(Start::Running)
     };
-    assert_eq!(sync_word(&running(Some(Reported::Idle), true)), Some(words::UP_TO_DATE));
-    assert_eq!(sync_word(&running(Some(Reported::Idle), false)), Some(words::CHECKING));
-    assert_eq!(sync_word(&running(None, false)), Some(words::CHECKING));
+    assert_eq!(sync_word(&running(Some(Reported::Idle), None, true)), Some(words::UP_TO_DATE));
+    assert_eq!(sync_word(&running(Some(Reported::Idle), None, false)), Some(words::CHECKING));
+    assert_eq!(sync_word(&running(None, None, false)), Some(words::CHECKING));
     assert_eq!(
-        sync_word(&running(Some(Reported::Running), false)),
+        sync_word(&running(Some(Reported::Running), None, false)),
         Some(words::CHECKING)
     );
-    assert_eq!(sync_word(&running(Some(Reported::Syncing), true)), Some(words::SYNCING));
-    assert_eq!(sync_word(&running(Some(Reported::Offline), true)), Some(OFFLINE));
+    assert_eq!(sync_word(&running(Some(Reported::Syncing), None, true)), Some(words::SYNCING));
+    assert_eq!(sync_word(&running(Some(Reported::Offline), None, true)), Some(OFFLINE));
     assert_eq!(
-        sync_word(&running(Some(Reported::Error), true)),
+        sync_word(&running(
+            Some(Reported::Error),
+            Some(beebeeb_engine::engine_status::REASON_ENGINE_ERROR),
+            true
+        )),
         Some(words::SYNC_STOPPED)
+    );
+    assert_eq!(
+        sync_word(&running(
+            Some(Reported::Error),
+            Some(beebeeb_engine::engine_status::REASON_AUTH),
+            true
+        )),
+        Some(words::CHECKING)
+    );
+    // A server that answers 502 (and any other error that is not a stopped engine) is a missing connection.
+    assert_eq!(
+        sync_word(&running(Some(Reported::Error), Some("http_5xx"), true)),
+        Some(OFFLINE)
+    );
+    assert_eq!(
+        sync_word(&running(Some(Reported::Error), None, true)),
+        Some(OFFLINE)
+    );
+    // The engine's own holds, in its words: no Resume beside them.
+    assert_eq!(
+        sync_word(&running(
+            Some(Reported::Paused),
+            Some(beebeeb_engine::power::PausedFor::Metered.code()),
+            true
+        )),
+        Some(beebeeb_engine::power::PausedFor::Metered.words())
+    );
+    assert_eq!(
+        sync_word(&running(
+            Some(Reported::Paused),
+            Some(beebeeb_engine::power::PausedFor::BatterySaver.code()),
+            true
+        )),
+        Some(beebeeb_engine::power::PausedFor::BatterySaver.words())
+    );
+    assert_eq!(
+        sync_word(&running(Some(Reported::Paused), None, true)),
+        Some(words::CHECKING)
+    );
+    assert_eq!(
+        sync_word(&running(Some(Reported::Stopped), None, true)),
+        Some(words::CHECKING)
     );
     let one_left = SyncView {
         not_synced: 1,
-        ..running(Some(Reported::Idle), true)
+        ..running(Some(Reported::Idle), None, true)
     };
     assert_eq!(sync_word(&one_left), Some(words::SOME_NOT_SYNCED));
     let paused = SyncView {
         paused: true,
-        ..running(Some(Reported::Idle), true)
+        ..running(Some(Reported::Idle), None, true)
     };
     assert_eq!(sync_word(&paused), Some(words::PAUSED));
     let ended = SyncView {
         session_ended: true,
-        ..running(Some(Reported::Idle), true)
+        ..running(Some(Reported::Idle), None, true)
     };
     assert_eq!(sync_word(&ended), Some(words::SIGN_IN_AGAIN));
+}
+
+/// The status line says what is so, as the flyout does, for a server that answers 502, a missing connection,
+/// an engine that stopped, a metered connection and battery saver. A hold shows its own words and no Resume.
+#[test]
+fn the_status_line_says_the_flyouts_words_for_an_offline_server_a_stop_and_a_hold() {
+    use beebeeb_engine::power::PausedFor;
+    let reported = |state: Reported, reason: Option<&'static str>| SyncView {
+        reported: Some(state),
+        reported_reason: reason,
+        last_check_at: Some(1_794_000_000),
+        ..ready(Start::Running)
+    };
+    let cases: [(SyncView, &str); 5] = [
+        // A 502 the server answered.
+        (
+            reported(Reported::Error, Some("http_5xx")),
+            OFFLINE,
+        ),
+        // No connection at all.
+        (reported(Reported::Offline, None), OFFLINE),
+        // The engine itself stopped.
+        (
+            reported(Reported::Error, Some(beebeeb_engine::engine_status::REASON_ENGINE_ERROR)),
+            words::SYNC_STOPPED,
+        ),
+        // The engine holds sync on a metered connection: its own words, no Resume.
+        (
+            reported(Reported::Paused, Some(PausedFor::Metered.code())),
+            PausedFor::Metered.words(),
+        ),
+        // The engine holds sync while the system saves its battery: its own words, no Resume.
+        (
+            reported(Reported::Paused, Some(PausedFor::BatterySaver.code())),
+            PausedFor::BatterySaver.words(),
+        ),
+    ];
+    for (view, word) in cases {
+        assert_eq!(sync_word(&view), Some(word));
+        assert_ne!(word, words::PAUSED, "a hold is not the person's pause");
+    }
 }
 
 /// Ten asks in a row while a start runs make one start; once it is done, the next ask makes the next.
@@ -432,8 +522,8 @@ fn w31_before_the_first_file_list_the_status_says_loading_or_failed_never_nothin
 
 /// What the engine's own tracker says for a first list that did not come: the failed tick (the server answered 500),
 /// the ticks a wait held (they made no request; one more inside the same wait). Each as the engine's report the window
-/// reads (`ViewHost` keeps its `state` and `last_tick_ok_at` in the view). Then the pull that came back. (A pull that
-/// went out and failed without the link monitor seeing it: `engine_status` tests.)
+/// reads (`ViewHost` keeps its `state`, its reason code and `last_tick_ok_at` in the view). Then the pull that came
+/// back. (A pull that went out and failed without the link monitor seeing it: `engine_status` tests.)
 pub(crate) fn first_list_reports() -> (
     Vec<(&'static str, beebeeb_engine::engine_status::StatusPayload)>,
     beebeeb_engine::engine_status::StatusPayload,
@@ -462,20 +552,22 @@ pub(crate) fn first_list_reports() -> (
 }
 
 /// Fix-all 2 (04-first-sync): the window's status line (and Shared, Trash, Photos, the Sync pane and the Finder page,
-/// which all read this word) never says "Up to date" while the first list has not come or the last pull failed: it says
-/// what is true ("Sync stopped"), and "Up to date" only after a pull that came back. Before, a tick that made no
-/// request counted as a good check and put "Up to date" under the banner that said the files could not be loaded.
+/// which all read this word) never says "Up to date" while the first list has not come or the last pull failed: a
+/// server that answered 500 is a missing connection ("Offline", as the flyout says), and "Up to date" only after a
+/// pull that came back. Before, a tick that made no request counted as a good check and put "Up to date" under the
+/// banner that said the files could not be loaded.
 #[test]
 fn a_first_list_that_failed_is_never_up_to_date_on_the_status_line_until_a_pull_came_back() {
     let (before, good) = first_list_reports();
     let view_after = |status: &beebeeb_engine::engine_status::StatusPayload| SyncView {
         reported: Some(status.state),
+        reported_reason: status.reason.as_ref().map(|r| r.code),
         last_check_at: status.last_tick_ok_at,
         ..ready(Start::Running)
     };
     for (what, status) in &before {
         let word = sync_word(&view_after(status)).expect("running: the line says something");
-        assert_eq!(word, words::SYNC_STOPPED, "after {what}");
+        assert_eq!(word, OFFLINE, "after {what}");
     }
     assert_eq!(
         sync_word(&view_after(&good)),

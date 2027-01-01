@@ -63,8 +63,8 @@ struct Pending {
     request: u64,
     /// This PC's clock (seconds) when the person pressed Save: a recovery blob kept after it may hold edits typed since.
     pressed_at: i64,
-    /// The file is a document made here whose upload had not landed when it was opened (no version then): the save
-    /// waits for that landing first.
+    /// The file had no version when it was opened (its create waits to be sent, or this version does not send it): the
+    /// save asks which one it has by now, and goes behind the create while there is none.
     unlanded: bool,
     /// When the person pressed Save (for `office save: total_ms`).
     pressed: Instant,
@@ -191,33 +191,6 @@ impl Default for Work {
             unconfirmed: Arc::default(),
             made_on: None,
             made_here: Vec::new(),
-        }
-    }
-}
-
-/// How long the save of a document made here waits for that document's upload to land; also how long the save of a
-/// received file waits for the upload of the new file it made.
-pub(in crate::engine_host::viewer) const SAVE_LAND_WAIT: Duration = Duration::from_secs(20);
-const LAND_POLL: Duration = Duration::from_millis(100);
-
-/// The save of a document made here whose own upload has not landed yet: nothing is stored, the edit stays open.
-pub(super) const NEW_NOT_SENT: &str = "Not saved yet: your new document is still being sent to Beebeeb. \
-     Your edit stays open: save again in a moment.";
-
-/// A new file is only queued when `create_office` answers: the local state holds no version for it (0) until its
-/// upload lands (w24, the Windows test machine). A worker's: bounded by `wait`, and it ends at once when the version cannot be read
-/// or the file is one that is not sent.
-pub(in crate::engine_host::viewer) fn wait_until_landed<E: ViewerEngine>(
-    engine: &E,
-    session: SessionGeneration,
-    file_id: &str,
-    wait: Duration,
-) {
-    let deadline = Instant::now() + wait;
-    while Instant::now() < deadline {
-        match engine.edit_facts(session, file_id, 0) {
-            Some(facts) if facts.version == 0 && !facts.only_here => std::thread::sleep(LAND_POLL),
-            _ => return,
         }
     }
 }
@@ -530,10 +503,11 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
     /// The press: the stamp and the base now, the session asked for the document's bytes. `Working`: they come on a
     /// later poll (`office_pump_save`).
     fn office_ask_save(&mut self, file_id: &str, base: i64, how: How) -> SaveOutcome {
-        // A document made here is saved although it had no version when it was opened: its save waits for its upload.
+        // A document that had no version when it was opened is saved too: behind its create.
         let facts = self.change_facts().map(|(opening, facts)| (opening.session, facts));
         let unlanded = facts.is_some_and(|(session, facts)| {
-            facts.version == 0 && (facts.only_here || self.office_made_here(file_id, session))
+            facts.version == 0
+                && (facts.only_here || facts.not_made_yet || self.office_made_here(file_id, session))
         });
         // An editor that is open is saved also when the account may only look at the file by now: the engine says so, and
         // the save becomes a new file.
@@ -865,7 +839,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                     Ok(copy) => new_file(copy, at),
                     Err(_) => Settled::Failed,
                 };
-                goes_to(engine, session, &made, Beside::NotYours, &beside);
+                goes_to(&made, Beside::NotYours, &beside);
                 (made, None)
             };
             let save = |from: i64| match engine.save_office(session, &id, &bytes, from, epoch) {
@@ -882,25 +856,18 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             // The version this save is made from: what its landing is told apart by ([`Unconfirmed::base`]).
             let mut from = base;
             let end = match how {
-                // A document made here, opened before its upload landed: saved from the version that upload became (a
-                // new file's first, 1; a file already past it answers Conflict). Not landed in time: said, nothing stored.
-                How::Save if unlanded => {
-                    wait_until_landed(engine, session, &id, SAVE_LAND_WAIT);
-                    match engine.edit_facts(session, &id, epoch) {
-                        // Not sent by this version: there is no landing to wait for, and the save is stored with it.
-                        Some(now) if now.only_here => {
-                            from = now.version;
-                            save(from)
-                        }
-                        Some(now) if now.version > 0 => {
-                            from = base.max(1);
-                            save(from)
-                        }
-                        Some(_) => (Settled::Refused(NEW_NOT_SENT.to_string()), None),
-                        None if engine.not_here(session, &id).is_some() => in_files(),
-                        None => (Settled::Failed, None),
+                // Opened before it had a version. It still has none: the save is stored behind the create, or with a file
+                // that this version does not send. Its upload landed since: saved from the version that became (a new
+                // file's first, 1; a file already past it answers Conflict, unless this opening's own saves made it so). A
+                // first version that is not this opening's own is saved from none, which answers Conflict too.
+                How::Save if unlanded => match engine.edit_facts(session, &id, epoch) {
+                    Some(now) => {
+                        from = if now.version > 0 && (now.own || base > 1) { base.max(1) } else { 0 };
+                        save(from)
                     }
-                }
+                    None if engine.not_here(session, &id).is_some() => in_files(),
+                    None => (Settled::Failed, None),
+                },
                 How::Save => save(base),
                 // Mine becomes the newest version: saved from the version the file is at now.
                 How::Mine => match engine.edit_facts(session, &id, epoch) {
@@ -921,11 +888,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                         Ok(copy) => {
                             let elsewhere = copy.elsewhere;
                             let made = new_file(copy, at);
-                            // Answered once the window can open the new file.
                             if elsewhere {
-                                goes_to(engine, session, &made, Beside::NotYours, &beside);
+                                goes_to(&made, Beside::NotYours, &beside);
                             } else if received {
-                                goes_to(engine, session, &made, Beside::Received, &beside);
+                                goes_to(&made, Beside::Received, &beside);
                             }
                             (made, None)
                         }
@@ -959,8 +925,10 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                             last_look: Instant::now(),
                         });
                     }
-                    // Its landing is near: the blob goes then, also when the document is closed before it.
-                    if matches!(end.0, Settled::Uploading { .. }) {
+                    // Its landing is near: the blob goes then, also when the document is closed before it. A save behind
+                    // its create too: with a connection both go up now.
+                    let behind_its_create = unlanded && matches!(end.0, Settled::Queued { .. });
+                    if behind_its_create || matches!(end.0, Settled::Uploading { .. }) {
                         discard_blob_once_landed(shared, session, id.clone(), epoch, from, pressed_at);
                     }
                 }

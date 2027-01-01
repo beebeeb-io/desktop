@@ -643,3 +643,22 @@ fn a_row_written_between_the_two_halves_is_reconciled() {
     assert_eq!(merged.len(), 4);
     let _ = &mut memo;
 }
+
+#[test]
+fn a_row_whose_name_was_taken_gets_its_place_when_that_entry_left() {
+    let (r, mut memo) = placed_root();
+    // Its name reaches the entry of the other row, so it has none of its own.
+    track_in(&r.db, "d", "d/A.TXT");
+    for look in 0..2 {
+        let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[]));
+        assert!(ran.narrow && !ran.retry && memo.is_whole, "look {look}: {ran:?}");
+    }
+    let (old, new) = (r.root.join(r"d\a.txt"), r.root.join(r"d\b.txt"));
+    std::fs::rename(&old, &new).unwrap();
+    rename_row(&r.db, "d/a.txt", "d/b.txt");
+
+    let (ran, _) = passes_in(&r.db, &r.root, &mut memo, &around(&[&old, &new]));
+    assert!(ran.narrow && !ran.retry, "{ran:?}");
+    assert!(placeholders::is_cloud_placeholder(&r.root.join(r"d\A.TXT")));
+    assert!(placeholders::is_cloud_placeholder(&new));
+}

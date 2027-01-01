@@ -8,6 +8,7 @@
 //!   replacing it), and is in no other group. When it still has the size and time it was staged with and zeros at its
 //!   end, while the account has exactly that version, it goes the way of [`look_again`]: emptied when it is not the
 //!   agreed content, so the next read fetches it whole;
+//!   One that cannot be judged then is held by the scan until it can ([`judge_before_sending`]);
 //! - [`look_again`], beside the engine: a file that came here last and is in sync goes through the zero tail repair
 //!   (`repair_zero_tail`), which empties it when it is not the agreed content, so the next read fetches it whole.
 //!
@@ -16,10 +17,12 @@
 //!
 //! Must not: log a name, a path or an id.
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use windows::Win32::Foundation::HANDLE;
 
@@ -38,10 +41,37 @@ const TRY_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(20
 /// How much one step of a comparison reads.
 const STEP: usize = 1024 * 1024;
 
-/// A line of `sent_while_open` older than this (seconds) goes at the start and is not looked at.
+/// How long (seconds) a line of `sent_while_open` that a start left for later holds its file back.
 const A_DAY_SECONDS: i64 = 24 * 60 * 60;
 
 const SHARING_VIOLATION: i32 = 32;
+
+/// What is known of a file that was sent while a program had it open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Judged {
+    /// Nothing of it is to be sent as it was seen: it was emptied (`emptied`), it is the agreed content, or its bytes
+    /// are no longer there. The next look finds what is there then.
+    PutRight { emptied: bool },
+    /// It is not what a stop cut short: what differs in it is the person's.
+    RealChange,
+    /// Not known now: the word says why.
+    NotYet(&'static str),
+}
+
+/// The lines of `sent_while_open` that a start of this process left for later.
+#[derive(Default)]
+struct LeftForLater {
+    /// With the time of that start (seconds).
+    lines: HashMap<String, (SentWhileOpen, i64)>,
+    /// When a start could not read the lines (seconds): every line up to then counts as left.
+    not_read_at: Option<i64>,
+}
+
+static LEFT_FOR_LATER: LazyLock<Mutex<LeftForLater>> = LazyLock::new(Mutex::default);
+
+fn left_for_later() -> MutexGuard<'static, LeftForLater> {
+    LEFT_FOR_LATER.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// What was done with one file that waits to be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,19 +193,12 @@ pub fn look_again(sync_root: &Path, came: &CameLast) {
     }
 }
 
-/// After a stop, before the watcher: the files whose own upload landed while a program had them open. Lines older
-/// than a day go first. A file with another size or time than its line is the person's newer work: the line goes and
+/// After a stop, before the watcher: the files whose own upload landed while a program had them open, however long ago
+/// that was. A file with another size or time than its line is the person's newer work: the line goes and
 /// the file stays as it is. A file still with the line's size and time and zeros at its end, while the account has
 /// exactly the version of the line, goes the way of [`look_again`] and is emptied when it is not the agreed content.
 fn looked_at_sent_while_open(db: &StateDb, sync_root: &Path) {
     let now = now_secs();
-    if let Err(error) = db.forget_sent_while_open_before(now - A_DAY_SECONDS) {
-        tracing::warn!(
-            reason = crate::engine_bridge::error_category(&error),
-            "after a stop: the files sent while open could not be listed"
-        );
-        return;
-    }
     let lines = match db.sent_while_open() {
         Ok(lines) => lines,
         Err(error) => {
@@ -183,24 +206,28 @@ fn looked_at_sent_while_open(db: &StateDb, sync_root: &Path) {
                 reason = crate::engine_bridge::error_category(&error),
                 "after a stop: the files sent while open could not be listed"
             );
+            left_for_later().not_read_at = Some(now);
             return;
         }
     };
     let (mut looked_at, mut emptied, mut later) = (0usize, 0usize, 0usize);
-    for line in &lines {
+    for line in lines {
         looked_at += 1;
-        let mut outcome = look_at_sent_while_open(db, sync_root, line);
+        let mut judged = judge_sent_while_open(db, sync_root, &line);
         for _again in 0..2 {
-            if outcome != ZeroTail::Later("in_use") {
+            if judged != Judged::NotYet("in_use") {
                 break;
             }
             std::thread::sleep(TRY_AGAIN_AFTER);
-            outcome = look_at_sent_while_open(db, sync_root, line);
+            judged = judge_sent_while_open(db, sync_root, &line);
         }
-        match outcome {
-            ZeroTail::Emptied { .. } => emptied += 1,
-            ZeroTail::Fine(_) => {}
-            ZeroTail::Later(_) => later += 1,
+        match judged {
+            Judged::PutRight { emptied: true } => emptied += 1,
+            Judged::PutRight { emptied: false } | Judged::RealChange => {}
+            Judged::NotYet(_) => {
+                later += 1;
+                left_for_later().lines.insert(line.file_id.clone(), (line, now));
+            }
         }
     }
     if emptied + later > 0 {
@@ -213,9 +240,65 @@ fn looked_at_sent_while_open(db: &StateDb, sync_root: &Path) {
     }
 }
 
+/// Before the scan sends the file `file_id` as changed: whether what is in it is the person's. Only a line that a start
+/// of this process left for later is asked about; one made since is of a save of this run and holds nothing back. A
+/// database that does not answer is [`Judged::NotYet`]. Blocking.
+pub(crate) fn judge_before_sending(db: &StateDb, sync_root: &Path, file_id: &str) -> Judged {
+    judge_before_sending_at(db, sync_root, file_id, now_secs())
+}
+
+/// [`judge_before_sending`] at the time `now` (seconds).
+fn judge_before_sending_at(db: &StateDb, sync_root: &Path, file_id: &str, now: i64) -> Judged {
+    let (left, not_read_at) = {
+        let left = left_for_later();
+        (left.lines.get(file_id).cloned(), left.not_read_at)
+    };
+    // Nearly every file ends here, without a question to the database.
+    if left.is_none() && not_read_at.is_none() {
+        return Judged::RealChange;
+    }
+    let line = match db.sent_while_open_of(file_id) {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            left_for_later().lines.remove(file_id);
+            return Judged::RealChange;
+        }
+        Err(_) => return Judged::NotYet("row"),
+    };
+    let held_since = match left {
+        Some((left, since)) if left == line => since,
+        _ => match not_read_at {
+            Some(at) if line.sent_at <= at => at,
+            _ => return Judged::RealChange,
+        },
+    };
+    let mut judged = judge_sent_while_open(db, sync_root, &line);
+    // Held for a day: it goes up as it is, and the version before it stays in the history. Not while the database does
+    // not answer.
+    if matches!(judged, Judged::NotYet(why) if why != "row") && now - held_since > A_DAY_SECONDS {
+        forget_line(db, file_id);
+        judged = Judged::RealChange;
+    }
+    if !matches!(judged, Judged::NotYet(_)) {
+        left_for_later().lines.remove(file_id);
+    }
+    judged
+}
+
+/// The one rule for a file of `sent_while_open`, at the start and before the scan sends it: [`look_at_sent_while_open`],
+/// and what its answer says of the bytes in the file.
+fn judge_sent_while_open(db: &StateDb, sync_root: &Path, line: &SentWhileOpen) -> Judged {
+    match look_at_sent_while_open(db, sync_root, line) {
+        ZeroTail::Emptied { .. } => Judged::PutRight { emptied: true },
+        ZeroTail::Fine("agreed" | "missing" | "not_wholly_on_disk") => Judged::PutRight { emptied: false },
+        ZeroTail::Fine(_) => Judged::RealChange,
+        ZeroTail::Later(why) => Judged::NotYet(why),
+    }
+}
+
 /// One line of `sent_while_open`: its file goes the way of [`look_again`] when it still has the line's size and time,
 /// zeros at its end, and the account has exactly the version of the line. Every other line goes and the file is left
-/// as it is. A line left `Later` stays for the next start.
+/// as it is. A line left `Later` stays: the scan asks again before it sends the file, and so does the next start.
 fn look_at_sent_while_open(db: &StateDb, sync_root: &Path, line: &SentWhileOpen) -> ZeroTail {
     // This process's own fetch of the file is refused, so no read below is ever one.
     let _scope = crate::no_fetch_scope::enter(&[line.file_id.as_str()]);

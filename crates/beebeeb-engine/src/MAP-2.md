@@ -17,6 +17,7 @@ Modules 32–67, sorted by path.
 | `first_list_retry_tests.rs` | Fix-all 2, row 04-first-sync: the first file list that failed, how soon it is asked for again, and what Try again does. | — |
 | `flushed.rs` | A small file of the app's own that is whole after the computer stopped at any moment: its bytes are on the disk before it takes its name. | — |
 | `follow_places.rs` | 0.9.4: the entry follows a rename or move made elsewhere. | — |
+| `follow_places_tests.rs` | What a pass over the lines says of the places it left and filled. | — |
 | `found_while_paused.rs` | Task 2267: what the person decides about the changes Beebeeb found while sync was paused. | — |
 | `found_while_paused/tests.rs` | `found_while_paused` unit tests, split out of `found_while_paused.rs`. | — |
 | `free_up_space.rs` | Free up space: make unpinned local files online-only again. | free_up_space_unix |
@@ -39,6 +40,5 @@ Modules 32–67, sorted by path.
 | `lib.rs` | The Beebeeb desktop engine without a UI toolkit. | format_compact, free_up_space_blocking, free_up_space_windows, is_disposable_cache_path, purge_macos_hydrate_cache, is_contained, reject_unsafe_rel_path |
 | `link_health.rs` | Can Beebeeb reach its server, and when did it last get an answer? | — |
 | `linux_thumbnail.rs` | Freedesktop thumbnails for Linux: encode a synced file's preview into the user's thumbnail cache and delete it on removal. | — |
-| `local_state.rs` | Local state the engine itself opens or empties: the state database for a configuration, and the macOS hydrate cache; and the one gate every | — |
+| `local_state.rs` | Local state the engine itself opens or empties: the state database for a configuration, and the macOS hydrate cache; and the one gate every | DAMAGE_NOTE_DAMAGED, DAMAGE_NOTE_FILENAME, note_damage |
 | `local_state_tests.rs` | The deletion safety gate every purge asks (`is_disposable_cache_path`) and its roots: a path is disposable only under one of the app's throw | — |
-| `lockfile.rs` | `.beebeeb-sync.lock` — mutual exclusion between sync agents. | — |

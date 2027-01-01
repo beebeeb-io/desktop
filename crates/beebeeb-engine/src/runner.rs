@@ -749,6 +749,7 @@ async fn run(
         app: app.clone(),
         live: Arc::clone(&live),
         pulled: Arc::new(AtomicBool::new(false)),
+        shares: Default::default(),
         #[cfg(target_os = "windows")]
         kept: kept_refetch.clone(),
     };
@@ -785,6 +786,8 @@ async fn run(
     // Windows at rest: when the running tick began, and from when the server's word may bring the next one forward.
     let mut tick_began: Option<tokio::time::Instant> = None;
     let mut looks_from = tokio::time::Instant::now();
+    // A Sync anyway from before this start counts again, for the tick to weigh.
+    crate::power::restore(identity);
     loop {
         if let Some(began) = tick_began.take() {
             let now = tokio::time::Instant::now();
@@ -994,10 +997,14 @@ async fn run(
                 let log_before = db.fp_change_tip();
                 // A shared folder is listed one folder at a time, minutes for a large one: the changes made elsewhere in
                 // this account's own files keep coming in meanwhile. Not before the first pull of a run: its passes go
-                // first.
+                // first. The pulls beside it do not look at the shares meanwhile.
+                let mut looked_beside = beside.shares.lock().await;
                 let refresh = bridge.refresh_shared_roots();
                 let refreshed =
                     if pulled_this_run { beside.beside(PullLock::Held, refresh).await } else { refresh.await };
+                // From here the looks beside a step compare with this one.
+                *looked_beside = Default::default();
+                drop(looked_beside);
                 match refreshed {
                     Ok(outcome) if !outcome.removed_shared_file_ids.is_empty() => {
                         shared_roots_changed = true;
@@ -1098,19 +1105,24 @@ async fn run(
                         // Off the async workers, under the pull's lock.
                         #[cfg(target_os = "windows")]
                         let followed = {
-                            let ended = if db.any_moved_place().unwrap_or(true) {
+                            let moved = if db.any_moved_place().unwrap_or(true) {
                                 let follow_root = sync_root.clone();
                                 tokio::task::spawn_blocking(move || crate::windows_cf::follow_moved_places(&follow_root))
                                     .await
                                     .unwrap_or_else(|e| {
                                         tracing::warn!(error = %e, "items renamed elsewhere: the pass panicked; next tick retries");
-                                        0
+                                        Freed::Unknown
                                     })
                             } else {
-                                0
+                                Freed::Nothing
                             };
                             // What was held back for these, or for the first walk of the sync folder, is placed now.
-                            ended + usize::from(crate::state_db::take_places_freed())
+                            // Which rows those are is not said.
+                            if crate::state_db::take_places_freed() {
+                                Freed::Unknown
+                            } else {
+                                moved
+                            }
                         };
                         // Task 10 — surface freshly detected conflicts.
                         // The engine bridge already flipped status to
@@ -1280,7 +1292,7 @@ async fn run(
                         tick_changed |= bridge.take_noted_for_members();
                         #[cfg(target_os = "windows")]
                         {
-                            tick_changed |= followed > 0;
+                            tick_changed |= followed != pass_gate::Freed::Nothing;
                         }
                         // The first backup, or what waits to be sent, can take hours from here on: Finder and the windows
                         // hear before it what this pull brought, and on Windows the pulls beside it place that.
@@ -1873,6 +1885,7 @@ mod tests {
     use super::*;
 
     mod abort;
+    mod beside_shares;
     mod heartbeat;
     mod live;
     mod mid_tick;
@@ -1912,7 +1925,10 @@ use tick_loop::*;
 // RC2-6b: the tick's placeholder passes run only when something can have changed.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod pass_gate;
-pub use pass_gate::{PassGate, PassOutcome, RunWhy, Scope, TickWork};
+pub use pass_gate::{Freed, PassGate, PassOutcome, RunWhy, Scope, TickWork};
+
+#[cfg(any(target_os = "macos", any(test, feature = "test-support")))]
+pub(crate) mod finder_now; // A save made in the app is told to Finder at the save.
 
 mod working_set_signal;
 #[cfg(any(target_os = "macos", any(test, feature = "test-support")))]

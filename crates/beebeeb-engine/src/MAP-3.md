@@ -6,6 +6,7 @@ Modules 68–106, sorted by path.
 
 | Module | Purpose | Public API |
 |---|---|---|
+| `lockfile.rs` | `.beebeeb-sync.lock` — mutual exclusion between sync agents. | — |
 | `moved_aside.rs` | The state databases that were moved aside: a corrupt one (`crate::local_state`) and the one of a lost sync folder (`crate::app::setup_api`), | — |
 | `name_alias.rs` | Task 2407, the desktop half of core's task 2404. | — |
 | `no_fetch_scope.rs` | Task 2284 A1.2: the no-fetch scope. | — |
@@ -19,13 +20,14 @@ Modules 68–106, sorted by path.
 | `path_safety.rs` | Path guards for a relative path that arrives from outside (an IPC call, a server row): no traversal, and containment under a root. | — |
 | `path_safety_tests.rs` | Tests of the path guards in `path_safety.rs`. | — |
 | `photo_previews.rs` | Photo previews made on this PC (PREV-1): the account's preview setting, a JPEG preview of a photo whose original is already here, sealed the | — |
-| `power.rs` | Power and network policy for the sync tick: pause uploads/downloads on a metered network (when the person set `metered`) and while the OS ba | — |
+| `power.rs` | Power and network policy for the sync tick: pause uploads/downloads on a metered network (when the person set `metered`) and while the OS ba | KeptLift (2), restore, sync_anyway |
+| `power/kept.rs` | A Sync anyway kept over a restart: written to the settings of this computer (not of an account) when a lift begins, removed when it ends, on | — |
 | `preview_store.rs` | The local preview store (dm-154): the pictures Photos shows (server thumbnails at medium and large, stored previews), kept encoded on this P | — |
 | `preview_store_tests.rs` | The preview store's keys-at-stake proofs (dm-154). | — |
 | `reauth.rs` | Ruling R8 (spec 2026-10-06 §3): a sign-in on a Mac that already holds an account is either the same account signing in again (only the sessi | — |
 | `reconcile_measure_tests.rs` | Tasks 1888 + 2226, plan Task 1 Step 7: the reconcile pass on a copy of a real queue, timed per transaction, to set [`super::RECONCILE_UNITS_ | — |
 | `resnapshot_stage.rs` | mac-257: stage a re-snapshot that a quit cuts, so RC45 check 250 can be watched on a real launch. | — |
-| `runner.rs` | Long-running engine task: owns the lock file + state DB + API client, runs a periodic sync tick, emits status events to the WebView via Taur | AuthHealth (6), device_name, hostname_or_unknown, window_in_front, AbortOutcome (2), AttemptSignals (3), EngineRunner, ResumeTicket (5), SendPhaseLink (2), Wake (4), nudge_wait, phase_step_due, … (+7 more) |
+| `runner.rs` | Long-running engine task: owns the lock file + state DB + API client, runs a periodic sync tick, emits status events to the WebView via Taur | AuthHealth (6), device_name, hostname_or_unknown, window_in_front, AbortOutcome (2), AttemptSignals (3), EngineRunner, ResumeTicket (5), SendPhaseLink (2), Wake (4), nudge_wait, phase_step_due, … (+8 more) |
 | `session.rs` | The signed-in session as the engine holds it: the token and the vault key, wiped when dropped. | — |
 | `session_commands.rs` | Windows command admission, independent of whether a sync root/runner exists. | — |
 | `session_tests.rs` | The engine's signed-in `Session` (the token and the vault key) wipes itself when dropped and prints neither. | — |
@@ -43,5 +45,3 @@ Modules 68–106, sorted by path.
 | `surfaces/phase.rs` | The popover's phase: ONE reducer decides what the popover body shows (spec section 3 "State machine", section 9 "Popover phase"). | — |
 | `sync_activity.rs` | What Settings › Sync and the Windows tray popover read to say what sync is doing (0.8.15). | — |
 | `sync_folder_rule.rs` | Which folder may be chosen as the sync folder: the rule a first run asks before the first start. | — |
-| `sync_folder_rule_tests.rs` | The sync-folder rule, on Windows' paths and on Unix's, from any OS (the rule reads the path as text). | — |
-| `sync_root_owner.rs` | Whose sync folder is this? | — |

@@ -1001,10 +1001,11 @@ fn poll_screen(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             let screen_lock =
                 !other_account && now.0 == super::app::GateState::Locked && s.shell.actions.screen_lock_holds();
             SCREEN_LOCK_HELD.set(screen_lock);
-            if screen_lock {
+            if !other_account && now.0 == super::app::GateState::Locked {
                 // What the person was looking at is kept for the first frame after the lock screen.
                 crate::frames::viewers::lock_covers(s);
-            } else if !no_plan {
+            }
+            if !screen_lock && !no_plan {
                 crate::engine_host::office_host::end_session(now.0 == super::app::GateState::Locked);
             }
             // An item's Details or Preview: the page and what its read decrypted go too.

@@ -1236,3 +1236,39 @@ fn a_corrupt_state_db_found_by_a_start_is_moved_aside_and_the_start_goes_on() {
     assert!(pc.engine.take_local_list_rebuilt_notice().is_some());
     assert_eq!(pc.engine.take_local_list_rebuilt_notice(), None);
 }
+
+/// The rebuilt-list notice belongs to the account signed in when `state.db` was moved aside. A lock of the
+/// same account keeps it; a sign-out drops it, so the next account never sees the earlier one's notice.
+#[test]
+fn the_rebuilt_list_notice_belongs_to_the_signed_in_account() {
+    let pc = Pc::new();
+    pc.sign_in(&owner());
+    std::fs::write(pc.state_db(), vec![0xCDu8; 8192]).unwrap();
+    let _ = pc.start();
+    pc.engine.forget_session(SessionTransition::Lock);
+    assert!(
+        pc.engine.take_local_list_rebuilt_notice().is_some(),
+        "a lock of the same account keeps it"
+    );
+
+    pc.sign_in(&owner());
+    std::fs::write(pc.state_db(), vec![0xCDu8; 8192]).unwrap();
+    let _ = pc.start();
+    let _ = pc.engine.sign_out_keeping_local_data();
+    assert_eq!(
+        pc.engine.take_local_list_rebuilt_notice(),
+        None,
+        "a sign-out drops it"
+    );
+
+    pc.sign_in(&owner());
+    std::fs::write(pc.state_db(), vec![0xCDu8; 8192]).unwrap();
+    let _ = pc.start();
+    let _ = pc.engine.sign_out_keeping_local_data();
+    pc.sign_in(&other());
+    assert_eq!(
+        pc.engine.take_local_list_rebuilt_notice(),
+        None,
+        "another account never sees the earlier one's notice"
+    );
+}

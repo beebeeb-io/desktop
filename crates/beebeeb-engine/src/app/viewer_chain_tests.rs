@@ -124,6 +124,26 @@ fn the_same_openings_next_save_still_queues_behind_its_own_unsent_save() {
     );
 }
 
+/// A saved text and its copy beside it are each told to Finder from the save itself: no runner, no connection.
+#[test]
+fn a_saved_text_is_told_to_finder_at_the_save() {
+    use crate::file_provider_port::{with_port, FinderCopiesPort};
+    let fake = fake("chain-finder");
+    let engine = engine_at("http://127.0.0.1:9");
+    let (_dir, _root, _db) = writable_note_at_4(&engine, &fake);
+    let session = engine.acct.session_generation();
+    let opening = engine.viewer_opening(session, NOTE);
+    let port = Arc::new(FinderCopiesPort::default());
+    with_port(port.clone(), || {
+        let saved = engine.save_text_for(session, NOTE, "first invented edit\n", 4, opening);
+        assert!(matches!(saved, Ok(SaveEnd::Queued { base: 4 })), "{:?}", saved.map(|_| ()));
+        assert_eq!(port.signals(), 1);
+        let copy = engine.save_text_copy_for(session, NOTE, "another invented edit\n", "Invented Mac", "1200", opening);
+        assert!(copy.is_ok(), "{:?}", copy.map(|_| ()));
+        assert_eq!(port.signals(), 2);
+    });
+}
+
 /// Once the earlier opening's save has landed, the refusal is over: the new opening's save from the version it shows
 /// answers the two-versions question (the file is at the version that save became), and nothing is queued.
 #[test]

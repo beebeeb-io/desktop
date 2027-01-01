@@ -197,6 +197,7 @@ impl ViewerEngine for World {
                 can_trash: true,
                 own: false,
                 only_here: false,
+                not_made_yet: false,
             })
     }
 

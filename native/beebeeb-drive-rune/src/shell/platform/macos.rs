@@ -16,6 +16,8 @@ mod autostart;
 mod control_socket;
 #[path = "macos_fp/mod.rs"]
 pub(crate) mod macos_fp;
+#[path = "macos_preparing.rs"]
+mod preparing;
 #[path = "macos_screen_lock.rs"]
 mod screen_lock;
 #[path = "macos_tray.rs"]
@@ -81,6 +83,12 @@ impl Platform for MacPlatform {
     }
     fn show_start_refusal(&self, title: &str, message: &str) {
         eprintln!("{title}: {message}");
+    }
+    fn while_preparing(&self, title: &str, words: [&str; 2], work: Box<dyn FnOnce() + Send>) {
+        preparing::run(title, words, work);
+    }
+    fn show_preparing(&self) {
+        preparing::bring_forward();
     }
     fn serve_control(
         &self,

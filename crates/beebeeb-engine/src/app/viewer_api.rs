@@ -483,7 +483,7 @@ impl<C: CredentialStores> Engine<C> {
         let entry = self
             .local_state()
             .map_err(refused)?
-            .with(|db| db.get_file(file_id))
+            .with(|db| db.get_file(&super::viewer_edit_api::row_id_of(db, file_id)?))
             .map_err(refused)?
             .map_err(|_| OpenFileError::Failed)?
             .ok_or(OpenFileError::NotFound)?;
@@ -649,6 +649,25 @@ impl<C: CredentialStores> Engine<C> {
             .ok_or(OpenFileError::NotSignedIn)
     }
 
+    /// The id the file's row has now: a window keeps the id it was opened with, also when the file landed under another.
+    fn id_of_the_row(&self, file_id: &str) -> String {
+        self.local_state()
+            .ok()
+            .and_then(|state| state.with(|db| super::viewer_edit_api::row_id_of(db, file_id)).ok()?.ok())
+            .unwrap_or_else(|| file_id.to_string())
+    }
+
+    /// Whether anything stands at the file's place on this computer.
+    fn is_placed(&self, file_id: &str, entry: &crate::state_db::FileEntry) -> bool {
+        let mut there = false;
+        if crate::file_provider_port::local_copies_are_finders() {
+            crate::file_provider_port::with_finder_copy(file_id, &mut |path| {
+                there = std::fs::symlink_metadata(path).is_ok();
+            });
+        }
+        there || self.local_copy_path(entry).is_some_and(|path| std::fs::symlink_metadata(path).is_ok())
+    }
+
     fn open_local_copy(
         &self,
         file_id: &str,
@@ -660,6 +679,8 @@ impl<C: CredentialStores> Engine<C> {
     ) -> Result<LocalCopy, OpenFileError> {
         let began = std::time::Instant::now();
         let turn = self.acct.session_generation();
+        let (window, at) = (file_id, self.id_of_the_row(file_id));
+        let file_id = at.as_str();
         // The row and whether its copy is behind, in one visit to the local state.
         let (entry, behind, unversioned) = self
             .local_state()
@@ -685,7 +706,7 @@ impl<C: CredentialStores> Engine<C> {
         // asked, and before the "behind" rule, which is about those copies. Not read: nothing is staged, the staged
         // copy cannot be read or is not the version the local state holds; the copies below are asked as before.
         if recorded == OnThisPc::NotSentYet
-            && let Some(copy) = self.open_staged_copy(file_id, max_bytes, cancel, turn, use_staged)?
+            && let Some(copy) = self.open_staged_copy(file_id, window, max_bytes, cancel, turn, use_staged)?
         {
             return Ok(LocalCopy::Opened(copy));
         }
@@ -754,6 +775,10 @@ impl<C: CredentialStores> Engine<C> {
                 .and_then(|s| s.with(|db| copy_behind_reason(db, file_id)).ok().and_then(Result::ok).flatten())
                 .unwrap_or_else(|| "reason not readable".into());
             eprintln!("open: local copy behind: {why}");
+            // A new file that landed and was not placed yet: there is no copy here to be behind.
+            if recorded == OnThisPc::InSync && !self.is_placed(file_id, &entry) {
+                return Ok(LocalCopy::NotHere);
+            }
             return Ok(LocalCopy::Behind);
         }
         // The hand-over below asks whether it is still the session the read is for.
@@ -819,6 +844,21 @@ impl<C: CredentialStores> Engine<C> {
                 };
             });
             finders_copy = answer?.filter(|bytes| Some(bytes.len() as u64) == synced_size);
+            // What Finder was given is on record before Finder has taken it, and it may never have: a copy with other
+            // bytes than the ones on record is an older one, whatever its length.
+            if !proving && finders_copy.is_some() {
+                let agreed = self
+                    .local_state()
+                    .ok()
+                    .and_then(|s| s.with(|db| db.get_file_contract_state(file_id)).ok())
+                    .and_then(Result::ok)
+                    .flatten()
+                    .and_then(|contract| contract.local_hash);
+                finders_copy = finders_copy.filter(|bytes| {
+                    let agreed = agreed.as_ref();
+                    agreed.is_none_or(|hash| *hash == crate::engine_bridge::sha256_hex(bytes))
+                });
+            }
             if finders_copy.is_none() && proving {
                 eprintln!("open proof: {said}");
             }
@@ -1163,6 +1203,8 @@ impl<C: CredentialStores> Engine<C> {
             })
             .ok_or(OpenFileError::NotSignedIn)?;
         let state = self.local_state_for_changes().map_err(refused)?;
+        let at = self.id_of_the_row(file_id);
+        let file_id = at.as_str();
         // Dm-231: the version the row holds BEFORE the download: the bytes are at least that version's, so a
         // proof recorded under it can say less than the bytes are, never more.
         let version_before = self

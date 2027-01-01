@@ -8,7 +8,7 @@ Modules 103–138, sorted by path.
 |---|---|---|
 | `media.rs` | The player's bytes from the engine. | ImageRefusal (4) |
 | `media_tests.rs` | Slice M7: `EngineViewerSource` playing, against an engine of the test's own (`World`), a real `PlayerHandle` and a helper that is a fake (`F | — |
-| `mod.rs` | The bridge between the engine crate and the native shell's trait system. | EngineSignInSource (13), EngineGlobalSource (2), EngineTraySource (5) |
+| `mod.rs` | The bridge between the engine crate and the native shell's trait system. | EngineSignInSource (14), EngineGlobalSource (2), EngineTraySource (5) |
 | `new_app_note.rs` | The note 0.8.25 left when it updated to this app (`update-handoff.json`, beside the settings file): the Files window says once that this is | — |
 | `notifications.rs` | The notices outside the window: the one function that shows them ([`show`]), and what the one about files only the person can open yet in a | — |
 | `office_host.rs` | The app's side of the Office helper: one confined renderer per open document, every answer checked before use, killed on close, lock and sig | Anchor (10), CellData (7), CellRange (4), DocKind (7), DroppedPart, EditKind, EditOp (23), Edited (11), HitMode, OutlineEntry (3), PageSize (2), Purpose (5), … (+9 more) |

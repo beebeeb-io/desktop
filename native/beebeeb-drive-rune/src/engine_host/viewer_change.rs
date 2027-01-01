@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use super::viewer_office::text_draft::TextDraft;
-use super::viewer_office::{SAVE_LAND_WAIT, wait_until_landed};
 use super::*;
 use crate::frames::viewers::source::{Conflict, NOT_SET_ASIDE, Newer};
 
@@ -113,19 +112,11 @@ impl Changes {
     }
 }
 
-/// The window goes to the new file `made`: answered once it can open that one, with why it was made.
-pub(super) fn goes_to<E: ViewerEngine>(
-    engine: &E,
-    session: SessionGeneration,
-    made: &Settled,
-    why: Beside,
-    beside: &BesideSlot,
-) {
-    let Settled::Saved { id, only_here, .. } = made else {
+/// The window goes to the new file `made`, with why it was made. That file opens for editing while its create still waits
+/// to be sent.
+pub(super) fn goes_to(made: &Settled, why: Beside, beside: &BesideSlot) {
+    if !matches!(made, Settled::Saved { .. }) {
         return;
-    };
-    if !*only_here {
-        wait_until_landed(engine, session, id, SAVE_LAND_WAIT);
     }
     *beside.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
 }
@@ -393,12 +384,13 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
         opening.cancel = Arc::new(AtomicBool::new(false));
     }
 
-    /// The open file is a text or a note whose version was read, or which stays on this PC: a save of the edit the window
-    /// holds is asked of the engine. Also when the account may only look at the file by now: the engine says so, and the
-    /// save becomes a new file.
+    /// The open file is a text or a note whose version was read, which stays on this PC or is not made yet: a save of the
+    /// edit the window holds is asked of the engine. Also when the account may only look at the file by now: the engine
+    /// says so, and the save becomes a new file.
     fn takes_a_save(&self) -> bool {
         self.change_facts().is_some_and(|(opening, edit)| {
-            (edit.version > 0 || edit.only_here) && matches!(opening.shows, Shows::Text | Shows::Markdown)
+            (edit.version > 0 || edit.only_here || edit.not_made_yet)
+                && matches!(opening.shows, Shows::Text | Shows::Markdown)
         })
     }
 
@@ -427,7 +419,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
                 return match save_beside(engine, session, &id, &text, shows, epoch) {
                     Ok((saved, elsewhere)) => {
                         let why = if elsewhere { Beside::NotYours } else { Beside::Received };
-                        goes_to(engine, session, &saved, why, &beside);
+                        goes_to(&saved, why, &beside);
                         (saved, None)
                     }
                     Err(EditRefused::Gone) => in_files(),
@@ -551,7 +543,7 @@ impl<E: ViewerEngine> EngineViewerSource<E> {
             Keep::Both => match save_beside(engine, session, &id, &text, shows, epoch) {
                 Ok((saved, elsewhere)) => {
                     if elsewhere {
-                        goes_to(engine, session, &saved, Beside::NotYours, &beside);
+                        goes_to(&saved, Beside::NotYours, &beside);
                     }
                     (saved, None)
                 }
@@ -890,7 +882,7 @@ fn save_in_files<E: ViewerEngine>(
         Ok(copy) => new_file(copy, text, shows, at),
         Err(_) => Settled::Failed,
     };
-    goes_to(engine, session, &settled, Beside::NotYours, beside);
+    goes_to(&settled, Beside::NotYours, beside);
     (settled, None)
 }
 

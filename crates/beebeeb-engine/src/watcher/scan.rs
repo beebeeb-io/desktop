@@ -533,6 +533,39 @@ impl ScanMemo {
     }
 }
 
+/// Asked right before the changed bytes of the synced file `file_id` are queued: whether the file is held back this time.
+/// Only on Windows, for a file that was sent while a program had it open and that the start could not judge
+/// (`windows_cf::after_a_stop`). It is held while that is so, and when it was put right just now; the caller then answers
+/// [`ScanDispatch::NotQueued`], so the next pass asks again.
+pub(super) fn held_before_sending(bridge: &EngineBridge, sync_root: &std::path::Path, file_id: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use crate::windows_cf::after_a_stop::{Judged, judge_before_sending};
+        // An engine that stops changes nothing on the disk any more, and sends nothing.
+        if bridge.is_stopping() {
+            return true;
+        }
+        match judge_before_sending(bridge.db(), sync_root, file_id) {
+            Judged::RealChange => false,
+            Judged::PutRight { emptied } => {
+                if emptied {
+                    tracing::info!("after a stop: a file sent while open was looked at and emptied");
+                }
+                true
+            }
+            Judged::NotYet(reason) => {
+                tracing::debug!(reason, "after a stop: a file sent while open is looked at again later");
+                true
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (bridge, sync_root, file_id);
+        false
+    }
+}
+
 /// The CREATE trigger. Every [`SCAN_INTERVAL`] (debounced by awaiting each walk
 /// before scheduling the next), recursively walk `sync_root`, run the shared
 /// [`EngineBridge::classify_local_path`] on every regular file not found settled

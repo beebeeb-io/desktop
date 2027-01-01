@@ -117,7 +117,7 @@ fn save_a_copy_after_the_refusal_keeps_the_original() {
         .unwrap_or_else(|refused| panic!("the copy is made: {refused:?}"));
     assert_ne!(copy.id, NOTE, "a new file");
     assert_eq!(
-        copy.name, "Invented note (Invented-PC, 09:41).txt",
+        copy.name, "Invented note (Invented-PC, 09.41).txt",
         "named as every conflict copy is"
     );
     // The note: its version, its write, its queued change and its row are as the first save left them.
@@ -145,5 +145,5 @@ fn save_a_copy_after_the_refusal_keeps_the_original() {
     let parent = |id: &str| db.get_file_contract_state(id).unwrap().expect("a record").parent_id;
     assert_eq!(parent(&copy.id), parent(NOTE), "next to the note");
     let path = db.get_file(&copy.id).unwrap().expect("the copy's row").path;
-    assert_eq!(path.rsplit('/').next(), Some("Invented note (Invented-PC, 09:41).txt"));
+    assert_eq!(path.rsplit('/').next(), Some("Invented note (Invented-PC, 09.41).txt"));
 }

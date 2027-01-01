@@ -86,20 +86,89 @@ const SETTING_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600
 type SettingRead = ((SessionGeneration, String, String), std::time::Instant, PreviewSetting);
 static SETTING_READ: std::sync::Mutex<Option<SettingRead>> = std::sync::Mutex::new(None);
 
-/// The server's mark of the previews: how many entries its media answer has, how many of them have a preview, and the
-/// newest version time in it.
+/// The server's mark of the previews: how many entries its media answer has, how many of them have a preview, the
+/// newest version time in it, and a digest over each entry's id, `has_preview` and `updated_at`, so two answers with
+/// the same counts and newest time but another file or another state still differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PreviewsMark {
     files: usize,
     previews: usize,
     newest: Option<i64>,
+    digest: [u8; 32],
 }
 
 fn previews_mark(states: &[PreviewState]) -> PreviewsMark {
+    use sha2::{Digest, Sha256};
+
+    let mut ordered: Vec<&PreviewState> = states.iter().collect();
+    ordered.sort_by(|left, right| left.id.as_bytes().cmp(right.id.as_bytes()));
+    let mut hasher = Sha256::new();
+    for state in &ordered {
+        hasher.update((state.id.len() as u32).to_le_bytes());
+        hasher.update(state.id.as_bytes());
+        hasher.update([u8::from(state.has_preview)]);
+        match state.updated_at {
+            Some(at) => {
+                hasher.update([1]);
+                hasher.update(at.to_le_bytes());
+            }
+            None => hasher.update([0]),
+        }
+    }
     PreviewsMark {
         files: states.len(),
         previews: states.iter().filter(|state| state.has_preview).count(),
         newest: states.iter().filter_map(|state| state.updated_at).max(),
+        digest: hasher.finalize().into(),
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    fn state(id: &str, has_preview: bool, updated_at: Option<i64>) -> PreviewState {
+        PreviewState {
+            id: id.to_string(),
+            has_preview,
+            format: None,
+            px: None,
+            bytes: None,
+            updated_at,
+            size: None,
+        }
+    }
+
+    #[test]
+    fn another_order_gives_the_same_mark() {
+        let first = state("d0000000-0000-4000-8000-000000000001", true, Some(10));
+        let second = state("d0000000-0000-4000-8000-000000000002", false, Some(20));
+        let third = state("d0000000-0000-4000-8000-000000000003", true, None);
+        assert_eq!(
+            previews_mark(&[first.clone(), second.clone(), third.clone()]),
+            previews_mark(&[third, first, second])
+        );
+    }
+
+    #[test]
+    fn two_that_trade_their_state_give_another_mark() {
+        let one = state("d0000000-0000-4000-8000-000000000001", true, Some(10));
+        let two = state("d0000000-0000-4000-8000-000000000002", false, Some(10));
+        let before = previews_mark(&[one.clone(), two.clone()]);
+        let after = previews_mark(&[
+            PreviewState {
+                has_preview: false,
+                ..one
+            },
+            PreviewState {
+                has_preview: true,
+                ..two
+            },
+        ]);
+        assert_eq!(before.files, after.files);
+        assert_eq!(before.previews, after.previews);
+        assert_eq!(before.newest, after.newest);
+        assert_ne!(before, after);
     }
 }
 

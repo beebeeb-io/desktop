@@ -19,6 +19,8 @@
 //!   with a device request, a sign-in that went ahead is NOT signed out again when its page was left: the page is also
 //!   left by the gate that very sign-in opened (`signin_device.rs`).
 //!
+//! The free trial of the no-plan screen is bound in `signin_trial.rs`.
+//!
 //! Creating an account is bound in `signup.rs` (owner ruling 2026-11-14: sign-up in any app).
 //!
 //! Threads: nothing here waits for Beebeeb on the window's thread. Every step is a job on ONE worker, run in the
@@ -57,12 +59,14 @@ use beebeeb_engine::app::signup_api::SignupAttempt;
 mod signin_device;
 #[path = "signin_recovery.rs"]
 mod signin_recovery;
+#[path = "signin_trial.rs"]
+mod signin_trial;
 #[path = "signup.rs"]
 mod signup;
 use crate::frames::signin::create_source::{PasswordVerdict, SignUpEvent};
 use crate::frames::signin::source::{
     CodeKind, GateState, HelloOutcome, NextAfterSignIn, OFFLINE_TITLE, PasskeyOutcome, PhraseProblem,
-    ScreenPasswordOutcome, SharedSession, SignInEvent, SignInProblem, SignInSource,
+    ScreenPasswordOutcome, SharedSession, SignInEvent, SignInProblem, SignInSource, Trial,
 };
 
 /// The waits an answer can belong to. An attempt of one is over when the person leaves its screen.
@@ -147,6 +151,8 @@ pub struct EngineSignInSource<C: CredentialStores> {
     shared: Arc<Mutex<SharedLook>>,
     /// Ends the sign-in with that account that runs, if any.
     continuing: Option<Arc<ContinueStop>>,
+    /// The free trial as the no-plan screen knows it; shared with the threads that ask and start (`signin_trial.rs`).
+    trial: Arc<Mutex<signin_trial::TrialLook>>,
 }
 
 impl<C: CredentialStores> EngineSignInSource<C> {
@@ -212,6 +218,7 @@ impl<C: CredentialStores> EngineSignInSource<C> {
             device: signin_device::DeviceSeat::default(),
             shared: Arc::default(),
             continuing: None,
+            trial: Arc::default(),
         }
     }
 
@@ -567,6 +574,7 @@ impl<C: CredentialStores> SignInSource for EngineSignInSource<C> {
 
     /// w16-gates: the gate read once more and published, on the worker (the credential store may be slow to answer).
     fn recheck_gate(&mut self) {
+        self.ask_trial_again();
         let job: Job<C> = Box::new(|engine| {
             engine.recheck_gate();
             engine.wake_host();
@@ -574,6 +582,18 @@ impl<C: CredentialStores> SignInSource for EngineSignInSource<C> {
         if self.jobs.as_ref().is_none_or(|jobs| jobs.send(job).is_err()) {
             log("sign-in: the gate re-check could not be passed to the engine");
         }
+    }
+
+    fn trial(&self) -> Trial {
+        self.trial_known()
+    }
+
+    fn start_trial(&mut self) {
+        self.start_free_trial();
+    }
+
+    fn follow_trial(&mut self) -> bool {
+        self.follow_trial_offer()
     }
 
     fn sign_out_unfinished(&self) -> bool {

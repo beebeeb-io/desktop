@@ -154,8 +154,8 @@ fn each_report_of_the_engine_moves_the_view_the_flyout_and_the_b_read() {
             Report::Quiet,
             EngineState::Checking,
         ),
-        // 090b: the engine's own hold on a metered connection (the flyout offers Sync anyway).
-        (metered(), "paused", Report::Metered, EngineState::Checking),
+        // 090b: the engine's own hold on a metered connection (the flyout offers Sync anyway); the icon waits.
+        (metered(), "paused", Report::Metered, EngineState::Waiting),
         // And while the system saves its battery.
         (
             held(beebeeb_engine::power::PausedFor::BatterySaver),
@@ -838,18 +838,21 @@ fn report_to_surfaces(
     status: beebeeb_engine::engine_status::StatusPayload,
 ) {
     let (state, checked_at) = (status.state, status.last_tick_ok_at);
+    let reason = status.reason.as_ref().map(|r| r.code);
     engine.set_view_for_test(|view| {
         view.offline = state == beebeeb_engine::engine_status::State::Offline;
         view.reported = Some(state);
+        view.reported_reason = reason;
         view.last_check_at = checked_at;
     });
     reports.send(report(status)).unwrap();
 }
 
 /// Fix-all 2 (04-first-sync): the b, the flyout and the window's status word never say "Up to date" for a first list
-/// that did not come: the engine's tracker's reports for the tick whose list failed, the ticks a wait held and a pull
-/// that failed are each read by all three, and each says what is true ("Can't reach", "Offline", "Sync stopped"), with a
-/// Try again that asks the engine. "Up to date" only after the pull that came back.
+/// that did not come: the engine's tracker's reports for the tick whose list failed (the server answered 500), the
+/// ticks a wait held and a pull that failed are each read by all three, and each says what is true (the flyout's
+/// "Can't reach", the b's and the window's "Offline"), with a Try again that asks the engine. "Up to date" only after
+/// the pull that came back.
 #[test]
 fn a_first_list_that_failed_is_never_up_to_date_on_any_surface_until_a_pull_came_back() {
     let (engine, board, _fake, _slot) = running_engine_with_board();
@@ -871,7 +874,7 @@ fn a_first_list_that_failed_is_never_up_to_date_on_any_surface_until_a_pull_came
         let (window, b, flyout, button) = surfaces(&live, &tray);
         assert_eq!(
             window.as_deref(),
-            Some("Sync stopped"),
+            Some("Offline"),
             "the window's word after {what}"
         );
         assert_eq!(b, "Offline", "the b after {what}");
@@ -897,4 +900,109 @@ fn a_first_list_that_failed_is_never_up_to_date_on_any_surface_until_a_pull_came
     assert_eq!(window.as_deref(), Some("Up to date"));
     assert_eq!(b, "Up to date");
     assert_eq!(flyout, "Up to date");
+}
+
+/// The status line and the flyout say the same for a server that answers 502, a missing connection, an engine
+/// that stopped, a metered connection and battery saver. On the line a hold shows its own words, with no Resume.
+#[test]
+fn the_status_line_and_the_flyout_say_the_same_for_an_offline_server_a_stop_and_a_hold() {
+    use beebeeb_engine::engine_status::plain_status;
+    use beebeeb_engine::power::PausedFor;
+
+    let (engine, _board, _fake, _slot) = running_engine_with_board();
+    let (live, reports) = live_on(&engine);
+    let tray = EngineTraySource::new(live.clone());
+
+    let server_502 = || {
+        let mut status = plain_status("error", None, None);
+        status.reason = Some(Reason {
+            code: "http_5xx",
+            detail: Some("HTTP 502".into()),
+        });
+        status
+    };
+    let stopped = || plain_status("error", None, None);
+    let no_connection = || plain_status("offline", None, None);
+    let metered_hold = || {
+        let mut status = plain_status("paused", None, None);
+        status.reason = Some(Reason {
+            code: PausedFor::Metered.code(),
+            detail: None,
+        });
+        status
+    };
+    let battery_hold = || {
+        let mut status = plain_status("paused", None, None);
+        status.reason = Some(Reason {
+            code: PausedFor::BatterySaver.code(),
+            detail: None,
+        });
+        status
+    };
+
+    let cases: [(beebeeb_engine::engine_status::StatusPayload, &str, &str, Status); 5] = [
+        (
+            server_502(),
+            "Offline",
+            "Offline",
+            Status::Offline,
+        ),
+        (
+            no_connection(),
+            "Offline",
+            "Offline",
+            Status::Offline,
+        ),
+        (
+            stopped(),
+            "Sync stopped",
+            "Stopped",
+            Status::Stopped { files: 0 },
+        ),
+        (
+            metered_hold(),
+            PausedFor::Metered.words(),
+            "Waiting",
+            Status::WaitingMetered,
+        ),
+        (
+            battery_hold(),
+            PausedFor::BatterySaver.words(),
+            "Waiting",
+            Status::WaitingPower,
+        ),
+    ];
+    for (status, line_word, b_label, flyout_status) in cases {
+        report_to_surfaces(&engine, &reports, status);
+        assert_eq!(
+            crate::engine_host::sync::sync_word(&engine.view()),
+            Some(line_word),
+            "the status line's word for {flyout_status:?}"
+        );
+        assert_eq!(
+            tray_model(&live.tray_inputs()).label,
+            b_label,
+            "the b for {flyout_status:?}"
+        );
+        let snapshot = tray.snapshot();
+        assert_eq!(snapshot.status, flyout_status, "the flyout for {flyout_status:?}");
+        let expected_button = match flyout_status {
+            Status::Offline => Some((Action::TryAgain, false)),
+            Status::Stopped { .. } => Some((Action::ShowProblems, true)),
+            _ => Some((Action::SyncAnyway, false)),
+        };
+        assert_eq!(snapshot.button, expected_button, "the flyout's button for {flyout_status:?}");
+    }
+    // The engine's own stop says "Sync stopped" in the line and in the flyout; the auth reason says "Checking".
+    let mut auth = plain_status("error", None, None);
+    auth.reason = Some(Reason {
+        code: beebeeb_engine::engine_status::REASON_AUTH,
+        detail: None,
+    });
+    report_to_surfaces(&engine, &reports, auth);
+    assert_eq!(
+        crate::engine_host::sync::sync_word(&engine.view()),
+        Some(crate::ui::status_line::CHECKING)
+    );
+    assert_eq!(tray.snapshot().status, Status::Checking);
 }

@@ -114,9 +114,9 @@ pub struct VersionConflictEntry {
 
 /// Task 2190 (plan §3.3, D4): the name of the "Keep both" copy, `{stem} ({device}, HH.MM){ext}`.
 /// While that is taken, it becomes `{stem} ({device}, HH.MM) 2{ext}`, then ` 3`, and so on. It is
-/// never a name in `taken` (the parent's names, lowercased). The time uses a dot, not D4's colon:
-/// a `:` in a Mac file name shows as `/` in Finder, which is why 1887's kept folders use dots too. A
-/// leading dot (`.env`) is not an extension.
+/// never a name in `taken` (the parent's names, lowercased). The time takes a dot for every colon given in `hhmm`,
+/// on every system: Windows refuses a `:` in a name, and a `:` in a Mac file name shows as `/` in Finder, which is
+/// why 1887's kept folders use dots too. A leading dot (`.env`) is not an extension.
 ///
 /// Review-169 F3: the whole name fits the file-name limit, as a kept file's does
 /// ([`crate::sign_out::kept_names`]'s `with_suffix`, 255 bytes): the stem is cut at a character boundary,
@@ -127,6 +127,7 @@ pub struct VersionConflictEntry {
 /// the whole name.
 pub fn keep_both_name(original: &str, device: &str, hhmm: &str, taken: &std::collections::HashSet<String>) -> String {
     let device = crate::sign_out::kept_names::prefix_within(device, KEEP_BOTH_DEVICE_MAX_BYTES);
+    let hhmm = hhmm.replace(':', ".");
     let mut counter = 1u32;
     loop {
         let suffix = if counter == 1 {
@@ -1500,5 +1501,21 @@ mod windows_cf {
         assert_eq!(r.names(), ["same.txt"], "no copy is made");
         r.trash("aaaa0000-0000-4000-8000-00000000a283");
         assert!(r.names().is_empty(), "the row's own entry is removed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The time in a copy's name is a dot for every colon, so the same name is taken on every system.
+    #[test]
+    fn a_copy_name_takes_a_dot_for_every_colon_of_the_time() {
+        let none = std::collections::HashSet::new();
+        assert_eq!(keep_both_name("Plan.docx", "PC", "08:42", &none), "Plan (PC, 08.42).docx");
+        assert_eq!(keep_both_name("Plan.docx", "PC", "08.42", &none), "Plan (PC, 08.42).docx");
+        // Where an unfinished ending is left out, the copy gets another one.
+        let part = if cfg!(target_os = "macos") { "gear (PC, 08.42).part" } else { "gear.part (PC, 08.42)" };
+        assert_eq!(keep_both_name("gear.part", "PC", "08:42", &none), part);
     }
 }

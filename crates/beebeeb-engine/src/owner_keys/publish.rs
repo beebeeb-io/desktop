@@ -434,13 +434,12 @@ impl EngineBridge {
         }
     }
 
-    /// Beside a step: the keys the shared folders wait for are maintained and the folders are looked at under the tick's
-    /// own rules. May be given up at any point. `true`: something was noted for the person to be asked about, and the
-    /// windows read their lists again then, not after the step.
+    /// Beside a step: the shared folders are looked at under the tick's own rules. The search index of a shared folder is
+    /// left to the tick: making it anew reads the whole folder, and the next pull beside the step would wait for that. May
+    /// be given up at any point. `true`: something was noted for the person to be asked about, and the windows read their
+    /// lists again then, not after the step.
     pub(crate) async fn maintain_members_after_a_pull_beside(&self, now: i64) -> bool {
-        if self.maintain_owned_keys(now).await.is_err() {
-            tracing::debug!("member keys after a pull beside a step did not complete");
-        }
+        self.look_for_own_shared_folders(now).await;
         self.take_noted_for_members()
     }
 }

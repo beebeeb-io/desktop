@@ -76,6 +76,7 @@ app
 app-local
 applied
 apply
+approval
 approval_unanswered
 approved
 apps
@@ -90,6 +91,7 @@ asked
 asked_by
 asked_ms
 asking
+asks
 at
 at_ms
 at_root
@@ -106,6 +108,7 @@ auto-resolving
 auto_resolve_keep_both
 av1
 available
+avfoundation
 away
 b
 back
@@ -163,6 +166,7 @@ built
 bulk
 bundle
 busy
+busy_for
 but
 by
 bypassing
@@ -212,6 +216,7 @@ checked
 checks
 child
 children_ms
+chip
 choice
 chosen
 chunk
@@ -330,10 +335,12 @@ deferred
 degraded
 dehydrate
 dehydrated
+delay
 delete
 delete_count
 deleted
 deletes
+deletion
 delivered
 denied
 depth
@@ -378,8 +385,10 @@ download
 downloaded
 downloading
 draft
+drafts
 drained
 drift
+drive
 driver
 dropped
 dropping
@@ -439,6 +448,7 @@ exit
 exited
 expired
 expires_in
+expiry
 explorer
 factory
 failed
@@ -455,6 +465,7 @@ fetch_data_callback
 fetch_ms
 fetched
 fetches
+figures
 file
 file_id
 file_ids
@@ -465,6 +476,7 @@ fileidentity
 filename
 files
 files_found_in_folder
+fill
 filled
 final
 finalization
@@ -538,15 +550,18 @@ go
 goes
 going
 gone
+good
 got
 graceful
 grant
 guard
 guarded
+guide
 h264
 had
 half-made
 hand
+hand-off
 handed-over
 handle
 has
@@ -560,6 +575,7 @@ held
 held_back
 held_for_review
 held_key_replaced
+hello
 helper
 helper_ms
 here
@@ -574,9 +590,11 @@ home
 home_dir
 hook_ms
 host
+hosted
 how
 hr
 hresult
+https
 hydrate
 hydrate-cache
 hydrate_file_to_memory
@@ -609,8 +627,10 @@ initialized
 inside
 inside_backed_up
 inside_sync_folder
+insights
 inspect
 install
+installer
 instance
 instead
 intent
@@ -620,6 +640,7 @@ interval
 into
 invalid_identifier
 invalid_secret
+invitation
 invite
 invite_id
 invoked
@@ -668,6 +689,7 @@ layout
 ld-0105
 lease
 leaves_its_share
+leaving
 left
 leftover
 leftover_files_of_another_account
@@ -697,6 +719,7 @@ live
 load
 load_ms
 loaded
+loading
 local
 local_id
 local_ms
@@ -712,6 +735,9 @@ longer
 longest_ms
 longest_rows
 look
+look_asked
+look_failed
+look_in_flight
 looked
 looked_at
 lookup
@@ -742,9 +768,12 @@ max_bytes
 max_ms
 max_new_uploads
 may
+maybe
 mb
 meanwhile
+measured
 media
+medium
 megabytes
 member
 memory
@@ -753,6 +782,7 @@ merged
 message
 met
 metadata
+metered
 mid-hydrate
 migrated
 migration
@@ -838,6 +868,7 @@ nothing_synced
 notice
 notices
 notification
+notifications
 notify
 notify_conflict
 notify_quota_warning
@@ -900,6 +931,7 @@ opus
 or
 ordinary
 original
+original_held
 original_removed
 orphaned
 os
@@ -922,6 +954,7 @@ override
 overrides
 overtaken
 overwriting
+overwritten
 owed
 own
 own-tree
@@ -938,6 +971,7 @@ pages
 pages_changed
 pages_left
 pages_pushed
+panel
 panic
 panicked
 parallel
@@ -953,7 +987,10 @@ partly
 partly_on_disk
 parts
 pass
+passed
 passes
+passkey
+passkeys
 password
 path
 paths
@@ -977,8 +1014,10 @@ photos
 phrase
 picked
 picker
+picture
 pin
 pinned
+pins
 pipes
 pixels
 place
@@ -986,6 +1025,7 @@ placed
 placeholder
 placeholders
 placement
+places
 places_ms
 plain
 plaintext
@@ -995,6 +1035,7 @@ planned
 planner
 plans
 platform
+play
 played
 player
 plays
@@ -1012,6 +1053,7 @@ presented
 presents
 preserved
 preserving
+press
 presses
 preview
 previews
@@ -1076,6 +1118,7 @@ ranges
 rate
 rc
 re-bootstrapping
+re-check
 re-download
 re-materialise
 re-snapshot
@@ -1099,6 +1142,8 @@ reason
 rebuilt
 received
 receiver
+recent
+reclaim
 recognised
 reconcile
 reconcile_os_state
@@ -1106,6 +1151,7 @@ reconcile_placeholder_state
 reconciler
 record
 recorded
+recording
 records
 recovery
 recurse
@@ -1126,6 +1172,7 @@ reimport
 rejected
 rejecting
 relative
+release
 released
 remapped
 remembered
@@ -1143,6 +1190,7 @@ renames
 render_ms
 reopened
 repair
+repaired
 replaced
 replacement
 replay
@@ -1203,8 +1251,10 @@ runs
 runtime
 s
 safe
+safety
 same
 same_payload
+sample
 sandbox
 save
 saved
@@ -1223,14 +1273,17 @@ sealed
 sealed-key
 search
 search-index
+searches
 second
 seconds
 secs
+security
 see
 seeded
 seeding
 seen
 seen_ms
+selection
 self-minted
 send
 sender
@@ -1252,6 +1305,8 @@ sessions
 sessions_own
 set
 setting
+setting_enabled
+setting_px
 settings
 settled
 settles
@@ -1264,6 +1319,7 @@ share
 shared
 shared_look_only
 shares
+sharing
 shell
 shell_id
 show
@@ -1275,6 +1331,7 @@ shows
 shutdown
 shutting
 sidebar
+sign
 sign-in
 sign-out
 sign-up
@@ -1312,9 +1369,11 @@ source
 sources
 space
 spawn
+speed
 spelling
 src
 sta
+stage
 staged
 staging
 stale
@@ -1352,13 +1411,17 @@ stop
 stop_finishing
 stop_unconfirmed
 stopped
+stopping
 stops
 storage
 store
+store_hit
 stored
+stream
 streamed
 streaming
 success
+suggested
 support
 suspected
 sweep
@@ -1393,6 +1456,7 @@ ten
 terminal
 termination
 terms
+test
 text
 than
 that
@@ -1400,6 +1464,7 @@ the
 their
 theirs
 them
+theme
 then
 there
 these
@@ -1447,6 +1512,7 @@ trashed
 trashes
 trashing
 tree
+trial
 tried
 tries
 trigger
@@ -1458,6 +1524,7 @@ turn
 turn-off
 turned
 turned_off
+two
 type
 typing
 uid
@@ -1498,6 +1565,7 @@ unwrap
 up
 update
 updated
+updater
 updates
 updating
 upgrade
@@ -1520,12 +1588,15 @@ variant
 vault
 vc1
 verb
+verdict
 verified
 verify
 version
 version_number
+versions
 via
 video
+view
 viewer
 violation
 visited
@@ -1551,6 +1622,7 @@ watcher
 watching
 way
 web
+well
 went
 were
 what
@@ -1584,12 +1656,14 @@ working
 working-set
 working_set
 write
+writer
 writes
 written
 wrong
 x
 yes
 yet
+you
 your
 yours
 zero

@@ -25,6 +25,7 @@ fn what_the_local_state_says_is_what_the_switch_and_the_version_show() {
         can_trash: true,
         own: false,
         only_here: false,
+        not_made_yet: false,
     });
     let (source, file, _) = opened(&fake, NOTE);
     assert!(source.knows_offline());
@@ -50,6 +51,7 @@ fn what_the_local_state_says_is_what_the_switch_and_the_version_show() {
         can_trash: true,
         own: false,
         only_here: false,
+        not_made_yet: false,
     });
     let (source, _, _) = opened(&fake, NOTE);
     assert!(source.knows_offline() && !source.can_save());
@@ -182,6 +184,7 @@ fn the_three_keeps() {
         can_trash: true,
         own: false,
         only_here: false,
+        not_made_yet: false,
     });
     assert_eq!(source.resolve(NOTE, "mine", Keep::Mine), SaveOutcome::Working);
     assert!(matches!(settled(&mut source, NOTE), Settled::Saved { .. }));
@@ -241,6 +244,7 @@ fn bump(fake: &Fake, version: i64) {
         can_trash: true,
         own: false,
         only_here: false,
+        not_made_yet: false,
     });
 }
 

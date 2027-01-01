@@ -49,6 +49,8 @@
 #![cfg(target_os = "windows")]
 
 pub mod callbacks;
+#[cfg(test)]
+mod fault_place;
 pub mod placeholders;
 // LD-0105 S6 / I5: emptying placeholders a failed fetch wrote into.
 pub mod poison;

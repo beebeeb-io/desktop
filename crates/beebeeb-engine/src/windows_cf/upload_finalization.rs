@@ -121,7 +121,8 @@ fn finish(db: &StateDb, root: &Path, row: &UploadFinalization) -> anyhow::Result
         // 0.9.4: renamed elsewhere while it was an ordinary file: it can be moved now that it says which item it is.
         db.try_moved_place_now(&row.server_file_id)?;
     }
-    forget_sent_while_open(db, &row.server_file_id);
+    // Its line in `sent_while_open` stays: [`settle_sent_while_open`] takes it once the file is in sync, and until then the
+    // scan asks it before it sends the file.
     crate::staged_payload::remove(db, Path::new(&row.payload_path))?;
     db.forget_upload_finalization(&row.op_id)?;
     tracing::info!(file_id = %row.server_file_id, "upload identity finalization completed");

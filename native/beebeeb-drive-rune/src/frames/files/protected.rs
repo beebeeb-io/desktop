@@ -91,7 +91,7 @@ pub const NEW_APP_WORDS: &str = "This is the new Beebeeb for Windows. Your files
                                  are where they were. Nothing was moved.";
 
 fn dismiss_rebuilt(s: &mut State, _: &mut Tx) {
-    s.actions.protected.rebuilt = None;
+    s.actions.protected.dismiss_rebuilt();
 }
 
 /// The calm banner for a rebuilt local list or the new app (DW-U2), with Dismiss. Its sentence wraps in a narrow window.
@@ -134,6 +134,31 @@ pub struct Ui {
     /// The "local file list was rebuilt" words, taken from the source once and shown until Dismiss (the engine says
     /// it once per move, so it is gone after a restart too).
     pub rebuilt: Option<String>,
+    /// The words in `rebuilt` are about the app itself (the new Beebeeb after 0.8.x), not the account's list: they
+    /// stay over a sign-out and another account until dismissed.
+    rebuilt_about_app: bool,
+}
+
+impl Ui {
+    /// Dismissing the banner clears whichever words it held.
+    pub fn dismiss_rebuilt(&mut self) {
+        self.rebuilt = None;
+        self.rebuilt_about_app = false;
+    }
+
+    /// Show the words about the app itself (the new Beebeeb), once until dismissed.
+    pub fn show_new_app_notice(&mut self) {
+        self.rebuilt = Some(NEW_APP_WORDS.to_string());
+        self.rebuilt_about_app = true;
+    }
+
+    /// The account left (a sign-out or another account): the rebuilt-list words go with it. The words about the app
+    /// itself (the new Beebeeb) stay until dismissed.
+    pub fn forget_rebuilt_notice(&mut self) {
+        if !self.rebuilt_about_app {
+            self.rebuilt = None;
+        }
+    }
 }
 
 /// Contacts in a device's backup (DW-0423).
@@ -389,9 +414,12 @@ pub fn show_backups(s: &mut State) -> bool {
 /// sidebar's Backups (Ctrl+4) shows the Backups folder, opening the Backups row in Files moves
 /// the sidebar to Backups, and Back out of it moves it to Files again.
 pub fn poll(s: &mut State) -> bool {
-    // The engine says a rebuilt local list once; kept here until the user dismisses it.
-    if s.actions.protected.rebuilt.is_none() && s.actions.source.take_rebuilt_notice().is_some() {
+    // The engine says a rebuilt local list once; kept here until the user dismisses it. Asked only when it can be shown.
+    if s.actions.protected.rebuilt.is_none()
+        && s.shell.app.gate() == crate::shell::app::GateState::Ready
+        && s.actions.source.take_rebuilt_notice().is_some() {
         s.actions.protected.rebuilt = Some(REBUILT_WORDS.to_string());
+        s.actions.protected.rebuilt_about_app = false;
         return true;
     }
     if s.actions.protected.rebuilt.is_none()
@@ -400,7 +428,7 @@ pub fn poll(s: &mut State) -> bool {
         && s.shell.main_is_shown()
         && s.actions.source.take_new_app_notice()
     {
-        s.actions.protected.rebuilt = Some(NEW_APP_WORDS.to_string());
+        s.actions.protected.show_new_app_notice();
         return true;
     }
     // The source is told which folder is shown, once per folder and per session, before anything else: every way a

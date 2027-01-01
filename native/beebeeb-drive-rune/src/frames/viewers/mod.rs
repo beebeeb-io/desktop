@@ -302,6 +302,8 @@ pub struct Ui {
     /// The screen locked and this file was held across the lock ([`lock_covers`]); read once by the notice after the
     /// unlock, which says nothing of a document that never left its editor ([`Ui::take_kept_over_lock`]).
     kept_over_lock: bool,
+    /// A lock of the screen took the route off this file ([`lock_covers`]), until the route is at it again ([`sync`]).
+    behind_the_lock: bool,
     /// What may go when the app quits for an update ([`unsaved_guard`]).
     pub(crate) consent: Option<unsaved_guard::Consent>,
     /// The draft this PC kept of the open text, until the person answers its band (`text_draft.rs`).
@@ -375,6 +377,7 @@ impl Ui {
             stand: false,
             covered: false,
             kept_over_lock: false,
+            behind_the_lock: false,
             consent: None,
             text_offer: None,
             text_offer_read: false,
@@ -822,6 +825,15 @@ impl Ui {
         self.consent = None;
     }
 
+    /// The same for a text with changes whose opening ended at the lock: it stays in its editor. The body may have gone
+    /// already, and then the line at the top is the one `pump` kept.
+    fn keep_text_for_later(&mut self) {
+        let kept = self.place.take().and_then(|place| place.text_at()).map(|at| at.first_line);
+        self.text_top = place::text_first_line(&self.file.body, true).or(kept);
+        self.caret_to_show = true;
+        self.consent = None;
+    }
+
     /// Leaving the file was asked for. `true`: there are unsaved changes, so the question is
     /// up (DW-1525) and the file stays.
     pub fn hold_for_changes(&mut self) -> bool {
@@ -1114,15 +1126,20 @@ pub fn close(s: &mut State) {
     }
 }
 
-/// A lock of the screen covers the window and the source holds the open file across it (item 7b): the route left the
-/// file only because the lock screen is what the window shows, so the file stays as it is. It is not closed and it
-/// asks no question about unsaved changes; its typed text, its scroll and its zoom are there when the screen opens.
+/// A lock covers the window: the route left the file only because the gate's screen is what the window shows, so the
+/// person is asked nothing. A text with changes stays in its editor behind every screen of the gate, whether the source
+/// holds the file or its opening ended there (a save after it opens the file again). Any other file stays while the
+/// source holds it across a lock of the screen (item 7b), and until the window's gate follows a lock that opened: the
+/// source may have taken the file up again by then.
 fn covered_by_the_lock(s: &State) -> bool {
-    matches!(s.shell.app.screen(), Screen::Gate(GateState::Locked))
-        && s.viewer
-            .ui
-            .as_ref()
-            .is_some_and(|ui| ui.source.kept_across_lock(&ui.file.id))
+    let Screen::Gate(gate) = s.shell.app.screen() else {
+        return false;
+    };
+    s.viewer.ui.as_ref().is_some_and(|ui| {
+        let opened_again =
+            || ui.behind_the_lock && !matches!(ui.file.body, Body::Stopped(_)) && s.shell.actions.screen_open();
+        ui.dirty() || (gate == GateState::Locked && (ui.source.kept_across_lock(&ui.file.id) || opened_again()))
+    })
 }
 
 /// The no-plan screen covers the window and the open file is an editor's: it stays as it is, with its text, and asks
@@ -1149,17 +1166,21 @@ pub fn keep_without_plan(s: &mut State) {
     crate::engine_host::viewer::viewer_office::text_draft::keep_without_plan();
 }
 
-/// A lock of the screen covers the window and the open file is held across it (item 7b; the shell calls this at the lock's
-/// edge): where the person was in it is kept, to go back to when the lock screen goes.
+/// A lock covers the window (the shell calls this at its edge) and the open file stays: held across a lock of the screen
+/// (item 7b), or a text with changes in its editor. Where the person was in it is kept, to go back to after the unlock.
 pub fn lock_covers(s: &mut State) {
     let own = {
         let Some(ui) = s.viewer.ui.as_mut() else {
             return;
         };
-        if !ui.source.kept_across_lock(&ui.file.id) {
+        if ui.source.kept_across_lock(&ui.file.id) {
+            ui.behind_the_lock = true;
+            ui.keep_for_later();
+        } else if ui.dirty() {
+            ui.keep_text_for_later();
+        } else {
             return;
         }
-        ui.keep_for_later();
         ui.draft_base().map(|base| (ui.file.id.clone(), base))
     };
     if own.is_some() {
@@ -1171,11 +1192,11 @@ pub fn lock_covers(s: &mut State) {
 /// keys): a stopped decryption is cancelled, decrypted content leaves memory.
 pub fn sync(s: &mut State) {
     let here = route_item(s);
-    if s.viewer
-        .ui
-        .as_ref()
-        .is_some_and(|ui| here.as_deref() != Some(ui.file.id.as_str()))
-    {
+    if let Some(ui) = s.viewer.ui.as_mut().filter(|ui| here.as_deref() == Some(ui.file.id.as_str())) {
+        ui.behind_the_lock = false;
+        return;
+    }
+    if s.viewer.ui.is_some() {
         if covered_by_the_lock(s) || covered_without_plan(s) {
             return;
         }
@@ -1464,7 +1485,12 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         if (caret || top.is_some())
             && let Some(editor) = ui.editor.as_ref()
         {
-            tx.focus(EDITOR_KEY, false);
+            // A question that was open stays in front, and the keyboard is its own.
+            match ui.dialog {
+                None => tx.focus(EDITOR_KEY, false),
+                Some(Dialog::Unsaved) => tx.focus("dlg-btn-0", false),
+                Some(_) => {}
+            }
             if top.is_none() {
                 tx.scroll_into_view(format!("caret-{}", editor.caret_line()));
             }

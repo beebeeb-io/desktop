@@ -644,6 +644,7 @@ impl ViewerEngine for TestEngine {
             can_trash: true,
             own: s.own,
             only_here: false,
+            not_made_yet: false,
         })
     }
 
@@ -1485,6 +1486,7 @@ fn the_first_save_of_a_new_document_waits_for_its_own_landing() {
     use crate::frames::viewers::source::Settled;
     let (mut source, engine, fake) = new_document_opens(0, 1);
     engine.s().versions.insert("new1".into(), 1);
+    engine.s().own = true;
     engine.s().save_says = Some(Ok(SaveEnd::Uploading { base: 1 }));
     assert!(matches!(source.save_document("new1", 0), SaveOutcome::Working));
     source.poll("new1");
@@ -1511,6 +1513,7 @@ fn the_first_save_of_a_new_document_after_a_screen_lock_is_made_from_its_own_ver
     use crate::frames::viewers::source::Settled;
     for landed_before in [true, false] {
         let (mut source, engine, fake) = new_document_opens(0, 1);
+        engine.s().own = true;
         if landed_before {
             engine.s().versions.insert("new1".into(), 1);
         }
@@ -1526,6 +1529,20 @@ fn the_first_save_of_a_new_document_after_a_screen_lock_is_made_from_its_own_ver
         assert!(matches!(settled, Settled::Saved { version: 2, .. }), "{settled:?}");
         assert_eq!(engine.s().stored, vec![("new1".to_string(), b"PK first words".to_vec(), 1)]);
     }
+}
+
+/// The first version of a new document is another program's: the person is asked, and nothing is written over it.
+#[test]
+fn the_first_save_of_a_new_document_asks_when_its_first_version_is_not_its_own() {
+    use crate::frames::viewers::source::Settled;
+    let (mut source, engine, fake) = new_document_opens(0, 1);
+    engine.s().versions.insert("new1".into(), 1);
+    assert!(matches!(source.save_document("new1", 0), SaveOutcome::Working));
+    source.poll("new1");
+    fake.saved(b"PK first words", 1);
+    let settled = until_settled(&mut source, "new1", || {});
+    assert!(matches!(settled, Settled::Conflict(_)), "{settled:?}");
+    assert!(engine.s().stored.is_empty());
 }
 
 /// "Save as a new version anyway" is made from the version the file is at: its upload is not asked about again.

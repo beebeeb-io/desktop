@@ -189,9 +189,8 @@ impl StateDb {
         Ok(Some(released))
     }
     /// The round-4 columns of one File Provider upload op; `None` when the op
-    /// is gone or carries no write id. Production reads them inside its transactions
+    /// is gone or carries no write id. The queue reads them inside its transactions
     /// (`finder_write_conn`).
-    #[cfg(any(test, feature = "test-support"))]
     pub fn finder_write(&self, op_id: &str) -> Result<Option<FinderWrite>> {
         let conn = self.0.lock().expect("state_db mutex poisoned");
         finder_write_conn(&conn, op_id)
@@ -392,6 +391,11 @@ impl StateDb {
         };
         // A file an app is still writing: the save waits, and takes the place of one that still does.
         let settled = settling::settle_conn(&tx, accept, after_write_id.as_deref(), &mut metadata_json)?;
+        // A save of a file that is not made yet takes the place of the window's own that waits behind the create.
+        let waiting = match superseded {
+            Some(own) => waiting_behind_its_create_conn(&tx, own, after_write_id.as_deref(), accept.parent_id)?,
+            None => None,
+        };
         tx.execute(
             "INSERT INTO operation_queue (
                 op_id, kind, file_id, parent_id, target_path, metadata_json, payload_path,
@@ -428,6 +432,9 @@ impl StateDb {
             ],
         )?;
         replaced.extend(settling::take_the_place_conn(&tx, accept.op_id, &write_id, settled)?);
+        if let Some(earlier) = waiting {
+            replaced.extend(take_over_waiting_conn(&tx, accept.op_id, &write_id, earlier)?);
+        }
         if parked {
             settle_status_after_park_conn(&tx, accept.file_id)?;
         }

@@ -275,9 +275,15 @@ fn gate_of(gate: EngineGate) -> Gate {
 /// it starts): the engine also says `idle` when the files that moved during its first check are done
 /// (`StatusTracker::pulse`), and that check goes on.
 pub(super) fn report_of(view: &EngineStatusView) -> Report {
-    match (view.state.as_str(), view.reason_code.as_deref()) {
+    report_of_parts(view.state.as_str(), view.reason_code.as_deref(), view.last_tick_ok_at)
+}
+
+/// The one rule the flyout, the b and the status line share: what a report of the engine means. The line reads it
+/// from the view's last report (`reported`, `reported_reason`, `last_check_at`), so the two cannot say two things.
+pub(super) fn report_of_parts(state: &str, reason: Option<&str>, last_tick_ok_at: Option<i64>) -> Report {
+    match (state, reason) {
         ("running", _) => Report::Starting,
-        ("idle", _) if view.last_tick_ok_at.is_some() => Report::Idle,
+        ("idle", _) if last_tick_ok_at.is_some() => Report::Idle,
         ("idle", _) => Report::Starting,
         ("syncing", _) => Report::Syncing,
         ("offline", _) => Report::Offline,
@@ -293,15 +299,16 @@ pub(super) fn report_of(view: &EngineStatusView) -> Report {
 
 /// The b's engine state from the same report, while the engine runs: the flyout's "Can't reach" is the b's
 /// offline, an error on this PC its stopped, and what the flyout draws as Checking is the b's checking.
-/// Only a finished check that left nothing to do is the b's idle ("up to date").
+/// Only a finished check that left nothing to do is the b's idle ("up to date"). A hold for the battery or a
+/// metered connection waits on the b too.
 pub(super) fn engine_state(view: &EngineStatusView) -> EngineState {
     match report_of(view) {
         Report::Syncing => EngineState::Syncing,
         Report::Offline | Report::ServerError => EngineState::Offline,
         Report::Failed => EngineState::Error,
         Report::Idle => EngineState::Idle,
-        Report::Unknown | Report::Starting | Report::Quiet | Report::Metered => EngineState::Checking,
-        Report::Saver => EngineState::Waiting,
+        Report::Unknown | Report::Starting | Report::Quiet => EngineState::Checking,
+        Report::Saver | Report::Metered => EngineState::Waiting,
     }
 }
 

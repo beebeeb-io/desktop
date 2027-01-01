@@ -108,12 +108,31 @@ impl Fixture {
     }
 }
 
+/// The fixtures by the number their connection has as its context, as the app finds its engine. `CfDisconnectSyncRoot`
+/// returns while a callback is still inside (measured), so a callback holds its fixture itself.
+static FIXTURES: Mutex<Vec<(usize, std::sync::Weak<Fixture>)>> = Mutex::new(Vec::new());
+
+fn number_of(fx: &Arc<Fixture>) -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let number = NEXT.fetch_add(1, Ordering::SeqCst);
+    let mut fixtures = FIXTURES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    fixtures.retain(|(_, held)| held.strong_count() > 0);
+    fixtures.push((number, Arc::downgrade(fx)));
+    number
+}
+
+fn fixture_of(info: &CF_CALLBACK_INFO) -> Option<Arc<Fixture>> {
+    let number = info.CallbackContext as usize;
+    let fixtures = FIXTURES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    fixtures.iter().find(|(held, _)| *held == number)?.1.upgrade()
+}
+
 /// The production callbacks' decision and answer, reached through the connection's context.
 unsafe extern "system" fn test_delete(info: *const CF_CALLBACK_INFO, params: *const CF_CALLBACK_PARAMETERS) {
     let started = Instant::now();
-    // SAFETY: valid for the duration of the callback; the context is the live `Fixture` (see `connect`).
+    // SAFETY: valid for the duration of the callback; the context is the number of a `Fixture` (see [`fixture_of`]).
     let info = unsafe { &*info };
-    let fx = unsafe { &*(info.CallbackContext as *const Fixture) };
+    let Some(fx) = fixture_of(info) else { return };
     fx.entered.fetch_add(1, Ordering::SeqCst);
     let params = (!params.is_null()).then(|| unsafe { &*params });
     let refusal = delete_refusal(&fx.db, &fx.own, Some(&fx.root), info, params);
@@ -125,7 +144,7 @@ unsafe extern "system" fn test_rename(info: *const CF_CALLBACK_INFO, params: *co
     let started = Instant::now();
     // SAFETY: as `test_delete`.
     let info = unsafe { &*info };
-    let fx = unsafe { &*(info.CallbackContext as *const Fixture) };
+    let Some(fx) = fixture_of(info) else { return };
     fx.entered.fetch_add(1, Ordering::SeqCst);
     let params = (!params.is_null()).then(|| unsafe { &*params });
     // SAFETY: the rename arm, read while the callback is live (before the answer).
@@ -145,9 +164,9 @@ const CONTENT: &[u8] = b"hello";
 /// FETCH_DATA for the read-only rungs (Amendment 7): the required range, up to the placeholder's
 /// size, in one transfer.
 unsafe extern "system" fn test_fetch(info: *const CF_CALLBACK_INFO, params: *const CF_CALLBACK_PARAMETERS) {
-    // SAFETY: valid for the duration of the callback; the context is the live `Fixture` (see `connect`).
+    // SAFETY: valid for the duration of the callback; the context is the number of a `Fixture` (see [`fixture_of`]).
     let info = unsafe { &*info };
-    let fx = unsafe { &*(info.CallbackContext as *const Fixture) };
+    let Some(fx) = fixture_of(info) else { return };
     fx.fetches.fetch_add(1, Ordering::SeqCst);
     // SAFETY: the FETCH_DATA arm, copied out while the callback is live.
     let fetch = unsafe { (*params).Anonymous.FetchData };
@@ -285,13 +304,12 @@ impl QaRoot {
             },
         ];
         let wide: Vec<u16> = self.root.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: the path and the table outlive the call; the context is the fixture, which this root
-        // holds until after it disconnects (Drop).
+        // SAFETY: the path and the table outlive the call; the context is a number, never an address.
         let key = unsafe {
             CfConnectSyncRoot(
                 PCWSTR(wide.as_ptr()),
                 table.as_ptr(),
-                Some(Arc::as_ptr(&self.fx) as *const std::ffi::c_void),
+                Some(number_of(&self.fx) as *const std::ffi::c_void),
                 CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
             )
         }
@@ -1161,7 +1179,7 @@ async fn one_file_to_the_recycle_bin_is_a_delete() {
         CfConnectSyncRoot(
             PCWSTR(wide.as_ptr()),
             table.as_ptr(),
-            Some(Arc::as_ptr(&qa.fx) as *const std::ffi::c_void),
+            Some(number_of(&qa.fx) as *const std::ffi::c_void),
             CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
         )
     };

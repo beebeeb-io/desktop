@@ -16,9 +16,12 @@
 //! lock's password screen (the screen lock's other way in, and a closed vault) is the sign-in
 //! group's DW-A30 with the lock's words, drawn here in place of the lock screen.
 //!
+//! An account that may start a free trial gets it offered on DW-0014 (`trial.rs`).
+//!
 //! DW-0009 shows no file name anywhere, and it is in the capture-exclusion decision as a whole
 //! (`FrameGroup::Locked`, `shell::registry`).
 
+use crate::frames::signin::source::{Trial, TrialOffer};
 use crate::frames::{GateNotice, SECOND_PRESS_AFTER};
 use crate::shell::app::{Event, GateState, Screen};
 use crate::shell::host;
@@ -95,6 +98,8 @@ const KEPT_GO: &str = concat!(
 mod gates_tests;
 #[path = "keystore.rs"]
 pub mod keystore;
+#[path = "trial.rs"]
+mod trial;
 
 /// Asks the window's sign-in source (the engine's) for one of the gate buttons; says [`NOT_AVAILABLE`] under the
 /// buttons when this window has none. The engine's gate then changes by itself and the window follows it.
@@ -171,7 +176,20 @@ fn open_page(s: &mut State, name: &'static str) {
 /// A button of the block (`ui::button::button`), as wide as its words unless the caller sets a width.
 /// Keys: `<key>`, `<key>-icon`, `<key>-label`.
 fn button(key: &str, label: &str, icon: Option<&'static Icon>, variant: Variant, size: Size, t: &Theme) -> El {
-    ui_button(keys(key), label, icon, variant, size, ButtonState::Enabled, t)
+    button_in(key, label, icon, variant, size, ButtonState::Enabled, t)
+}
+
+/// [`button`] in one of the block's states.
+fn button_in(
+    key: &str,
+    label: &str,
+    icon: Option<&'static Icon>,
+    variant: Variant,
+    size: Size,
+    state: ButtonState,
+    t: &Theme,
+) -> El {
+    ui_button(keys(key), label, icon, variant, size, state, t)
 }
 
 /// The head of the block: a neutral tile, the heading, one sentence, centred.
@@ -279,17 +297,26 @@ fn cover_sign_in(t: &Theme) -> El {
     )
 }
 
-/// DW-0014: where to get a plan (only on the website), Check again, Sign out.
-fn no_plan(t: &Theme) -> El {
+/// DW-0014: where to get a plan (only on the website), Check again, Sign out. With a free trial on offer, its words and
+/// buttons instead (`trial.rs`); with none, why not, above the buttons.
+fn no_plan(offer: Trial, t: &Theme) -> El {
     let mut block = col().key("gate").w(NO_PLAN_W).items_center().gap(space::S8);
-    for child in head(
-        &ic::DATABASE,
-        "Choose a plan",
-        "Your account is ready. Choose a plan on beebeeb.io, including the free trial. Beebeeb continues here by itself.",
-        true,
-        t,
-    ) {
+    let offered = trial::offered(offer);
+    let (title, words) = offered.as_ref().map_or(
+        (
+            "Choose a plan",
+            "Your account is ready. Choose a plan on beebeeb.io, including the free trial. Beebeeb continues here by itself.",
+        ),
+        |(title, words)| (title.as_str(), words.as_str()),
+    );
+    for child in head(&ic::DATABASE, title, words, true, t) {
         block = block.child(child);
+    }
+    for child in trial::said(offer, t) {
+        block = block.child(child);
+    }
+    if let Some(TrialOffer::Offered { days, .. }) = offer.offer {
+        return block.child(trial::actions(offer, days, t));
     }
     let wide = |key: &str, label: &str, icon, look| button(key, label, icon, look, Size::Lg, t).w_full();
     block.child(
@@ -392,7 +419,7 @@ fn drawn(s: &State, cx: &mut Cx<State>, is_locked: bool) -> El {
                 title: "Files",
                 sub: Some("No plan yet"),
             },
-            no_plan(&t),
+            no_plan(s.signin.as_ref().map(|ui| ui.source.trial()).unwrap_or_default(), &t),
             "Not syncing \u{00B7} no plan",
             Dot::Idle,
         )

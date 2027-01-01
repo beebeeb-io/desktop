@@ -369,3 +369,17 @@ fn what_is_in_no_shared_folder_asks_for_no_look() {
     run(bridge.look_for_own_shared_folders(NOW + 60 + LOOK_EVERY + 1));
     assert_eq!(comparisons(&seen), 1);
 }
+
+/// Beside a step the shared folders are looked at, and a search index that has to be made anew stays for the tick.
+#[test]
+fn a_look_beside_a_step_leaves_the_search_index_to_the_tick() {
+    let (bridge, seen, _temp, _fixture) = compared_world();
+    listed(bridge.db(), ADDED, "/Trip/ferry.pdf", Some(ROOT), ItemKind::File, EARLIER);
+    bridge.db().mark_shared_index_dirty(ROOT).unwrap();
+
+    assert!(run(bridge.maintain_members_after_a_pull_beside(NOW)), "what the folder does not hold is asked about");
+
+    assert_eq!(comparisons(&seen), 1);
+    assert_eq!(count(&seen, "/search-index/"), 0, "{seen:?}");
+    assert_eq!(bridge.db().dirty_shared_index_roots().unwrap(), vec![ROOT.to_string()]);
+}

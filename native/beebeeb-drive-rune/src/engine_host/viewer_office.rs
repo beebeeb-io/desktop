@@ -56,7 +56,6 @@ mod cells;
 #[path = "viewer_office/edit.rs"]
 mod edit;
 pub(crate) use edit::wait_for_dropped_saves;
-pub(in crate::engine_host::viewer) use edit::{SAVE_LAND_WAIT, wait_until_landed};
 #[path = "viewer_office/glue.rs"]
 mod glue;
 #[path = "viewer_office/recovery.rs"]

@@ -149,6 +149,7 @@ mod sent_while_open_on_a_sync_root {
     use crate::windows_cf::{own_save, placeholders, upload_finalization};
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::CloudFilters::*;
 
@@ -175,7 +176,7 @@ mod sent_while_open_on_a_sync_root {
 
     struct Root {
         key: CF_CONNECTION_KEY,
-        db: StateDb,
+        db: Arc<StateDb>,
         root: PathBuf,
         _temp: tempfile::TempDir,
     }
@@ -185,7 +186,7 @@ mod sent_while_open_on_a_sync_root {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("root");
             std::fs::create_dir(&root).unwrap();
-            let db = StateDb::open(temp.path().join("state.db")).unwrap();
+            let db = Arc::new(StateDb::open(temp.path().join("state.db")).unwrap());
             crate::windows_cf::register_test_sync_root(&root).unwrap();
             let table = [CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_NONE,
@@ -440,7 +441,7 @@ mod sent_while_open_on_a_sync_root {
     }
 
     #[test]
-    fn a_line_older_than_a_day_goes_at_the_start() {
+    fn a_line_of_days_ago_is_looked_at_too() {
         let root = Root::connected();
         let good = server_bytes(7);
         let path = root.add_file("old.doc", &cut_short(&good), &good, 1, false);
@@ -456,6 +457,168 @@ mod sent_while_open_on_a_sync_root {
             .unwrap();
         at_start(&root.db, &root.root);
         assert!(root.lines().is_empty());
-        assert_eq!(root.status("old.doc"), FileStatus::Local, "not looked at: emptied nothing");
+        assert_eq!(root.status("old.doc"), FileStatus::CloudOnly, "emptied, so the next read fetches it whole");
+    }
+
+    /// `id` cut short, sent while a program had it open, and still open in it while the engine starts.
+    fn left_for_later(root: &Root, id: &str, good: &[u8]) -> (PathBuf, std::fs::File) {
+        let path = root.add_file(id, &cut_short(good), good, 1, false);
+        root.note(id, 1, &path);
+        let held = std::fs::File::open(&path).unwrap();
+        at_start(&root.db, &root.root);
+        assert_eq!(root.lines().len(), 1, "precondition: left for later");
+        (path, held)
+    }
+
+    #[test]
+    fn a_file_still_in_use_is_held_and_put_right_once_it_is_let_go() {
+        let root = Root::connected();
+        let good = server_bytes(11);
+        let (path, held) = left_for_later(&root, "held-then-right.doc", &good);
+        let ask = || judge_before_sending(&root.db, &root.root, "held-then-right.doc");
+        assert_eq!(ask(), Judged::NotYet("in_use"));
+        assert_eq!(ask(), Judged::NotYet("in_use"), "as long as it is in use");
+        assert_eq!(std::fs::read(&path).unwrap(), cut_short(&good), "not written to");
+        drop(held);
+        assert_eq!(ask(), Judged::PutRight { emptied: true });
+        assert_eq!(root.status("held-then-right.doc"), FileStatus::CloudOnly);
+        assert!(!placeholders::fully_on_disk(&path), "the next read fetches it whole");
+        assert!(root.lines().is_empty());
+    }
+
+    /// A new file: its landing could not stamp it, so the next look at the journal does that first.
+    #[test]
+    fn a_new_file_still_in_use_is_put_right_after_its_stamp() {
+        const ID: &str = "new-in-use.doc";
+        let root = Root::connected();
+        let good = server_bytes(17);
+        let path = root.add_file(ID, &cut_short(&good), &good, 1, false);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, cut_short(&good)).unwrap();
+        placeholders::convert_to_unsynced_placeholder(&path, "temporary-local-id").unwrap();
+        let staged = root._temp.path().join("staged");
+        std::fs::write(&staged, &good).unwrap();
+        root.db
+            .put_upload_finalization(&crate::state_db::UploadFinalization {
+                op_id: "create".into(),
+                local_file_id: "temporary-local-id".into(),
+                server_file_id: ID.into(),
+                target_path: ID.into(),
+                payload_path: staged.to_string_lossy().into_owned(),
+                stamped: false,
+                review: None,
+            })
+            .unwrap();
+        root.note(ID, 1, &path);
+        let held = std::fs::File::open(&path).unwrap();
+        at_start(&root.db, &root.root);
+        drop(held);
+        upload_finalization::retry(&root.db, &root.root);
+        assert!(root.db.upload_finalizations().unwrap().is_empty(), "precondition: stamped");
+        assert_eq!(
+            judge_before_sending(&root.db, &root.root, ID),
+            Judged::PutRight { emptied: true }
+        );
+    }
+
+    #[test]
+    fn a_file_changed_since_goes_up() {
+        let root = Root::connected();
+        let good = server_bytes(12);
+        let (path, held) = left_for_later(&root, "changed-since.doc", &good);
+        // Saved again by the program that still has it open.
+        write_at(&path, &good[..4500], SystemTime::now() + Duration::from_secs(5));
+        assert_eq!(
+            judge_before_sending(&root.db, &root.root, "changed-since.doc"),
+            Judged::RealChange
+        );
+        drop(held);
+        assert!(root.lines().is_empty(), "the line goes");
+        assert_eq!(std::fs::read(&path).unwrap(), &good[..4500]);
+    }
+
+    #[test]
+    fn a_line_of_this_run_holds_nothing_back() {
+        let root = Root::connected();
+        let good = server_bytes(13);
+        at_start(&root.db, &root.root);
+        let path = root.add_file("this-run.doc", &cut_short(&good), &good, 1, false);
+        root.note("this-run.doc", 1, &path);
+        let held = std::fs::File::open(&path).unwrap();
+        let ask = |id: &str| judge_before_sending(&root.db, &root.root, id);
+        assert_eq!(ask("this-run.doc"), Judged::RealChange);
+        drop(held);
+        assert_eq!(root.lines().len(), 1, "its line stays for the next start");
+        root.db.forget_sent_while_open("this-run.doc").unwrap();
+
+        // Left by the start, and sent again since: the line is another one.
+        let (path, held) = left_for_later(&root, "sent-again.doc", &good);
+        root.note("sent-again.doc", 2, &path);
+        assert_eq!(ask("sent-again.doc"), Judged::RealChange);
+        drop(held);
+        assert_eq!(root.lines().len(), 1);
+    }
+
+    #[test]
+    fn a_database_that_does_not_answer_holds_the_file() {
+        let root = Root::connected();
+        let good = server_bytes(14);
+        let (path, held) = left_for_later(&root, "no-answer.doc", &good);
+        drop(held);
+        let rename = |sql: &str| root.db.hold_lock_for_test().execute_batch(sql).unwrap();
+        let in_two_days = now_secs() + 2 * A_DAY_SECONDS;
+        rename("ALTER TABLE sent_while_open RENAME TO away");
+        for now in [now_secs(), in_two_days] {
+            assert_eq!(
+                judge_before_sending_at(&root.db, &root.root, "no-answer.doc", now),
+                Judged::NotYet("row")
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), cut_short(&good), "not written to");
+        rename("ALTER TABLE away RENAME TO sent_while_open");
+        assert_eq!(
+            judge_before_sending(&root.db, &root.root, "no-answer.doc"),
+            Judged::PutRight { emptied: true }
+        );
+    }
+
+    #[test]
+    fn a_file_held_for_a_day_goes_up_as_it_is() {
+        let root = Root::connected();
+        let good = server_bytes(15);
+        let before_the_start = now_secs();
+        let (path, held) = left_for_later(&root, "held-a-day.doc", &good);
+        let after_the_start = now_secs();
+        let ask = |now: i64| judge_before_sending_at(&root.db, &root.root, "held-a-day.doc", now);
+        assert_eq!(ask(before_the_start + A_DAY_SECONDS), Judged::NotYet("in_use"));
+        assert_eq!(ask(after_the_start + A_DAY_SECONDS + 1), Judged::RealChange);
+        drop(held);
+        assert!(root.lines().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), cut_short(&good));
+    }
+
+    /// The scan itself: what is held is not queued and is asked again at the next pass; a change is queued.
+    #[test]
+    fn the_scan_queues_a_held_file_only_once_it_is_changed() {
+        const ID: &str = "5e47b1c0-0000-4000-8000-000000000313";
+        let root = Root::connected();
+        root.db.set_sync_cursor(1).unwrap();
+        root.db.full_walk_ended(true).unwrap();
+        let good = server_bytes(16);
+        let (path, held) = left_for_later(&root, ID, &good);
+        let api = crate::api_client::ApiClient::new("http://127.0.0.1:9".into(), "token".into(), [17u8; 32]);
+        let bridge =
+            crate::engine_bridge::EngineBridge::new(&crate::identity::TEST, root.db.clone(), Arc::new(api));
+        let mut memo = crate::watcher::ScanMemo::default();
+        for pass in 1..=2 {
+            crate::watcher::run_one_scan_with(&bridge, &root.root, &mut memo);
+            assert!(!root.db.sync_folder_upload_queued(ID).unwrap(), "pass {pass}: held");
+            assert_eq!(memo.classified, 1, "pass {pass}: looked at");
+        }
+        assert_eq!(root.lines().len(), 1);
+        drop(held);
+        write_at(&path, &good[..4500], SystemTime::now() + Duration::from_secs(5));
+        crate::watcher::run_one_scan_with(&bridge, &root.root, &mut memo);
+        assert!(root.db.sync_folder_upload_queued(ID).unwrap(), "the change goes up");
     }
 }

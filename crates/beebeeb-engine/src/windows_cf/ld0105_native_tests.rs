@@ -246,8 +246,7 @@ unsafe extern "system" fn slow_fetch(info: *const CF_CALLBACK_INFO, params: *con
     let process = unsafe { (*info).ProcessInfo };
     if !process.is_null() {
         let image = unsafe { (*process).ImagePath };
-        // SAFETY: a NUL-terminated wide string valid for the callback.
-        let text = unsafe { image.to_string() }.unwrap_or_default();
+        let text = crate::windows_cf::callbacks::wide_text(image.0).unwrap_or_default();
         S0_IMAGES.lock().unwrap_or_else(|p| p.into_inner()).push(text);
     }
     let runtime = tokio::runtime::Builder::new_current_thread()

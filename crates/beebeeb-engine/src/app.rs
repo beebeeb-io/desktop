@@ -48,6 +48,8 @@ use beebeeb_core::auth_flow::sign_in::PendingSecondFactor;
 use lock_api::SessionMoved;
 
 mod plan_gate;
+// The free trial, for the No plan screen.
+pub mod trial_api;
 pub mod account_actions_api;
 pub mod account_api;
 pub mod account_email_api;
@@ -500,7 +502,8 @@ impl<C: CredentialStores> Engine<C> {
         let gate = self.gate();
         let now = self.acct.session_generation();
         self.view.write(|view| {
-            view.gate = gate;
+            // An answer about the plan may have landed since the gate was read.
+            view.gate = self.plan.lock().unwrap_or_else(|p| p.into_inner()).settled(now, gate);
             view.plan_pending = self.plan_waits(now);
         });
         self.host.wake();
@@ -1106,6 +1109,7 @@ impl<C: CredentialStores> Engine<C> {
                 view.attempt += 1;
                 view.offline = false;
                 view.reported = None;
+                view.reported_reason = None;
                 view.last_check_at = None;
                 view.left = None;
             });

@@ -400,6 +400,17 @@ impl StateDb {
         .query_row(params![file_id], |row| row.get(0))
     }
 
+    /// Whether `file_id`, a file a share's list names while it goes up, is a new file of this device: its create is in the
+    /// queue, under this id or under the one it had before it was sent.
+    pub(crate) fn is_own_new_upload(&self, file_id: &str) -> Result<bool> {
+        if self.create_is_queued(file_id)? {
+            return Ok(true);
+        }
+        let conn = self.0.lock().expect("state_db mutex poisoned");
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM upload_resume WHERE server_file_id = ?1 AND is_create = 1)")?
+            .query_row(params![file_id], |row| row.get(0))
+    }
+
     /// [`new_item_follows_its_row_conn`] for an item whose move was queued by an older version.
     pub fn new_item_follows_its_row(&self, file_id: &str, now: i64) -> Result<bool> {
         let mut conn = self.0.lock().expect("state_db mutex poisoned");

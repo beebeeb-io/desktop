@@ -155,8 +155,9 @@ struct Seat {
 struct SeatState {
     /// The upgrade's adoption, as this handle's first startup fixed it.
     startup: Startup,
-    /// dc-144b: a corrupt `state.db` was moved aside and a fresh one is made; the window has not said so yet.
-    rebuilt: bool,
+    /// dc-144b: a corrupt `state.db` was moved aside and a fresh one is made; the window has not said so yet. The
+    /// sign-in it was moved aside in: a sign-out or another account ends it with the session (`take_local_list_rebuilt_notice`).
+    rebuilt: Option<crate::account::SessionGeneration>,
     /// The proof the last refused start owes; `ready` once that refusal is in the view.
     #[cfg(any(target_os = "windows", target_os = "macos", test, feature = "test-support"))]
     owed: Option<Owed>,
@@ -466,7 +467,9 @@ impl<C: CredentialStores> Engine<C> {
         match crate::local_state::move_corrupt_state_db_aside(&self.config.state_dir)? {
             crate::local_state::StateDbCheck::Sound => {}
             crate::local_state::StateDbCheck::MovedAside(_) => {
-                lock(&self.own_data_seat().state).rebuilt = true;
+                // With nobody signed in it is nobody's: who signs in next is not told of it.
+                let signed_in = self.auth_present.lock().is_ok_and(|present| *present);
+                lock(&self.own_data_seat().state).rebuilt = signed_in.then(|| self.acct.sign_in());
                 self.host.wake();
             }
         }
@@ -474,9 +477,16 @@ impl<C: CredentialStores> Engine<C> {
     }
 
     /// The words the window shows once after a corrupt `state.db` was moved aside, or `None`. Taking them clears
-    /// them: a second ask answers `None` until the next move.
+    /// them: a second ask answers `None` until the next move. They belong to the sign-in the move was made in: a
+    /// sign-out ends them, also before the next account is signed in, and a lock of the same account keeps them.
     pub fn take_local_list_rebuilt_notice(&self) -> Option<&'static str> {
-        std::mem::take(&mut lock(&self.own_data_seat().state).rebuilt).then_some(LOCAL_LIST_REBUILT_NOTICE)
+        let seat = self.own_data_seat();
+        let mut state = lock(&seat.state);
+        let current = self.acct.sign_in();
+        match state.rebuilt.take() {
+            Some(for_sign_in) if for_sign_in == current => Some(LOCAL_LIST_REBUILT_NOTICE),
+            _ => None,
+        }
     }
 
     /// The binding rule, from `restore` (under the step lock, after the stored key was or was not loaded): the first

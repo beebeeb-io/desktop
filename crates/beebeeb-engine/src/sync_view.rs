@@ -76,6 +76,8 @@ pub struct SyncView {
     pub server_answers: u64,
     /// What the running engine last reported of itself (`engine-status`); `None` before its first report.
     pub reported: Option<State>,
+    /// The reason code beside [`SyncView::reported`], as the engine's last report gave it; `None` when it gave none.
+    pub reported_reason: Option<&'static str>,
     /// When the running engine's last finished check reached the server (Unix seconds), as its last report said;
     /// `None` before its first finished check.
     pub last_check_at: Option<i64>,
@@ -100,6 +102,7 @@ impl Default for SyncView {
             session_ended: false,
             server_answers: 0,
             reported: None,
+            reported_reason: None,
             last_check_at: None,
             left: None,
             not_synced: 0,
@@ -171,6 +174,7 @@ impl EngineHost for ViewHost {
     fn event(&self, event: EngineEvent) {
         if let EngineEvent::Status(status) = &event {
             let (state, checked_at) = (status.status.state, status.status.last_tick_ok_at);
+            let reason = status.status.reason.as_ref().map(|r| r.code);
             let left = status.status.activity.filter(|a| a.files_remaining > 0).map(|a| Left {
                 files: a.files_remaining,
                 bytes_left: a.bytes_total.saturating_sub(a.bytes_done),
@@ -179,6 +183,7 @@ impl EngineHost for ViewHost {
             self.cell.write(|view| {
                 view.offline = state == State::Offline;
                 view.reported = Some(state);
+                view.reported_reason = reason;
                 view.last_check_at = checked_at;
                 view.left = left;
                 view.not_synced = NOT_SYNCED.load(Ordering::Relaxed);
