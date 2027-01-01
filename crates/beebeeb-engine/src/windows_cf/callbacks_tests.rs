@@ -85,6 +85,13 @@ fn safe_join_rejects_unsafe_paths() {
     assert_eq!(crate::stored_path::path_under(root, "docs//report.txt"), None);
 }
 
+#[test]
+fn a_text_windows_did_not_give_is_no_text() {
+    assert_eq!(wide_text(std::ptr::null()), None);
+    let player: Vec<u16> = "player.exe\0".encode_utf16().collect();
+    assert_eq!(wide_text(player.as_ptr()).as_deref(), Some("player.exe"));
+}
+
 /// Desktop 0.8.15 (deliverable 2), the hydration storm. 0.8.14's guard opened every placeholder
 /// for reading (as the reparse point); on the Windows test machine 5,294 cloud-only files were then fetched
 /// whole, one after another, in the guard's row order, ~42 GB in 2 h, until C: was full. On a

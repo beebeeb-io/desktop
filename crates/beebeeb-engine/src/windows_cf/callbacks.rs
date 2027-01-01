@@ -339,10 +339,10 @@ pub unsafe extern "system" fn fetch_data_callback(
         },
         // SAFETY: valid for the duration of the callback, like `info` itself.
         image: (!info.ProcessInfo.is_null())
-            .then(|| unsafe { (*info.ProcessInfo).ImagePath.to_string() }.ok())
+            .then(|| wide_text(unsafe { (*info.ProcessInfo).ImagePath.0 }))
             .flatten(),
         package: (!info.ProcessInfo.is_null())
-            .then(|| unsafe { (*info.ProcessInfo).PackageName.to_string() }.ok())
+            .then(|| wide_text(unsafe { (*info.ProcessInfo).PackageName.0 }))
             .flatten()
             .filter(|p| !p.is_empty()),
     };
@@ -1818,6 +1818,11 @@ pub(super) fn file_id_of(info: &CF_CALLBACK_INFO) -> Option<String> {
     // SAFETY: Windows hands us `FileIdentityLength` valid bytes for the duration of the callback.
     let bytes = unsafe { std::slice::from_raw_parts(info.FileIdentity as *const u8, info.FileIdentityLength as usize) };
     std::str::from_utf8(bytes).ok().map(str::to_string)
+}
+
+/// A text Windows gave a callback, or `None` for a null pointer and for text that is not UTF-16.
+pub(super) fn wide_text(ptr: *const u16) -> Option<String> {
+    String::from_utf16(&wide_to_vec(ptr)?).ok()
 }
 
 /// Copy a Windows `*const u16` NUL-terminated string into an owned Vec

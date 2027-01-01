@@ -787,12 +787,9 @@ pub unsafe extern "system" fn notify_file_open_completion_callback(
     // SAFETY: as above.
     let process = unsafe { &*info.ProcessInfo };
     // Review P2: only an open by a listed player is armed, so other openers never crowd it out.
-    // SAFETY: NUL-terminated wide strings valid for the callback.
-    let image = unsafe { process.ImagePath.to_string() }
-        .ok()
+    let image = super::callbacks::wide_text(process.ImagePath.0)
         .and_then(|nt| crate::stream_players::dos_image_path(&nt, devices()));
-    let package = unsafe { process.PackageName.to_string() }
-        .ok()
+    let package = super::callbacks::wide_text(process.PackageName.0)
         .filter(|p| !p.is_empty());
     let requester = crate::stream_players::Requester {
         package: package.as_deref(),
