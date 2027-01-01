@@ -1,6 +1,6 @@
-# Beebeeb Desktop 0.9.12 - the free trial in the app, and a quieter start
+# Beebeeb Desktop 0.9.12 - the free trial in the app, and fewer false alarms
 
-0.9.12 is the twelfth alpha of the native Beebeeb Drive app. A new account can start the free trial in the app, without a card. A file that opens as zeros after a power cut is not sent as a new version, a folder deleted while a program is in it is deleted here and in the account, and an open text returns as it was after a lock. Copies made beside a file get a name every system allows, with a dot instead of a colon; a copy made before with a colon in its name needs another name once. It is released to the alpha channel only. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
+0.9.12 is the twelfth alpha of the native Beebeeb Drive app. A new account can start the free trial in the app, without a card. A file that a power cut left empty is not sent as a new version, a folder deleted while a program is in it is gone here and in the account, and after a lock an open text is as you left it. The app no longer says that something is wrong when nothing is. It goes to the alpha channel first and then to the beta channel. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
 
 **Known limitations:**
 - **Shared with me in Finder (Mac):** you can open and copy what is there, but not change it: no renaming, moving, deleting or adding in Finder yet. A copy you make in Finder is locked at first; turn that off under Get Info.
@@ -16,30 +16,26 @@
 ### What's New
 
 - **A new account can start the free trial in the app, without a card.**
-- **After a power cut,** a file that opens as zeros is not sent as a new version.
-- **A new document saved without a connection** waits behind its create, and no longer waits 20 seconds for it to land.
-- **After a lock,** an open text returns as it was, and is not asked about.
-- **"Sync anyway"** holds over a restart.
-- **The status line** says Offline for a server error; "Sync stopped" only when the sync stopped.
-- **A device without a status file** is shown with its folders, not as unreadable.
-- **A notice about a rebuilt list** stays with its account.
-- **Changes in shared folders** arrive during a long upload.
-- **A rename elsewhere** costs only its places.
-- **A window on a file that moved home** saves into that file.
-- **Mac: a start that reads the list again** shows a preparing window while it waits.
-- **Mac: Finder hears of a save** when it is saved.
-- **Previews mark counts each file.**
+- **After a lock,** an open text is as you left it, without a question.
+- **A document made and saved without a connection** is sent as one file, with your last words.
+- **Changes in shared folders** arrive while a large file goes up.
+- **"Sync anyway"** stays on after a restart.
+- **The status line** says Offline when the server cannot be reached; "Sync stopped" only when the sync stopped.
+- **Backups of a phone or another computer** are shown with their folders, also when that device left no status.
+- **An open window on a file that somebody stopped sharing** saves into the file in your own Files.
+- **Mac: a start that has to read the list of files again** shows a window while you wait.
+- **Mac: a save** is in Finder at once.
+- **"Make missing thumbnails"** counts every file.
 
 ### Bug Fixes / Hardening
 
-- **A folder deleted for good while a program is in it** is gone here and in the account, and a folder moved to a known folder is a move.
-- **A copy made beside a file** gets a name every system allows, with a dot instead of a colon.
-- **Mac: copies handed to the system** are removed when the extension stops.
-- **Mac: in Finder and "Keep on this computer":** a change Finder gave no answer to in time is told again with the next tick; a Finder copy is read only when its content is the one on record; "Keep on this computer" waits for folder switching; and a folder moved out of a kept shared folder is not kept.
-- **A note about a damaged list** names its file once, and a note about another file is ignored.
-- **Files sent while open** are looked at again.
-- **A new document saved while its first version is not its own** is stored behind its create, never without a base.
-- **A file saved while another program held it open** is whole after a power cut.
+- **After a power cut (Windows),** a file that was left empty or filled with zeros is not sent as a new version.
+- **A folder deleted while a program is in it (Windows)** is gone here and in the account, and a folder moved into your Desktop, Documents or Pictures is a move, not a delete.
+- **The copy made when two devices change one file** has a name every system allows, so it is also in File Explorer.
+- **A folder renamed on another device** no longer makes this computer look at all folders again.
+- **A notice about a list that was made again** belongs to one account, and a damaged list is put aside once.
+- **Mac: copies handed to other apps** are removed when Beebeeb's Finder part stops.
+- **Mac: "Keep on this computer"** waits while the folder is being changed, and a folder moved out of a kept shared folder is not kept any more.
 - Repairs in keeping files, saving, signing in and sharing.
 
 ### Verification
@@ -98,38 +94,37 @@ For a fresh Windows install, download the NSIS `setup.exe` from the GitHub relea
 - Not verified: Linux on real hardware.
 
 <!-- app-notes 0.9.12
-- Come from 0.8.25? All your PCs need this update: update each one.
+- Do you come from 0.8.25? All your PCs need this update: update each one.
 - A new account can start the free trial in the app, without a card.
-- After a power cut, a file that opens as zeros is not sent as a new version.
-- A folder deleted while a program is in it is gone here and in the account.
-- After a lock, an open text returns as it was, without a question.
-- A new document saved without a connection waits behind its create.
-- "Sync anyway" holds over a restart; the status line says Offline for a server error.
-- A device without a status file is shown with its folders.
-- Finder hears of a save when it is saved.
-- Changes in shared folders arrive during a long upload.
-- A file that moved home saves into that file; a copy with a colon made before needs another name once.
+- After a power cut, a file that was left empty is not sent as a new version.
+- A folder deleted while a program is in it is gone here and in your account.
+- After a lock, an open text is as you left it, without a question.
+- A document made and saved offline is sent as one file, with your last words.
+- "Sync stopped" is only said when the sync stopped. Otherwise it says Offline.
+- Changes in shared folders arrive while a large file goes up.
+- Backups of your other devices are shown with their folders.
+- On a Mac, a save is in Finder at once.
+- The copy made when two devices change one file is in File Explorer too.
 - Repairs in keeping files, saving, signing in and sharing.
 -->
 
 <!-- changelog
-title: Desktop 0.9.12: the free trial in the app, and a quieter start
+title: Desktop 0.9.12: the free trial in the app, and fewer false alarms
 date: 2027-01-01
 tags: desktop
 release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.12
-summary: The twelfth alpha of the native app: a new account can start the free trial in the app, without a card, and a file that opens as zeros after a power cut is not sent as a new version.
+summary: A new account can start the free trial in the app, without a card. A file that a power cut left empty is not sent as a new version, and the app no longer says that something is wrong when nothing is.
 new:
 - A new account can start the free trial in the app, without a card
-- After a power cut, a file that opens as zeros is not sent as a new version
-- A new document saved without a connection waits behind its create
-- "Sync anyway" holds over a restart
-- A device without a status file is shown with its folders
-- Changes in shared folders arrive during a long upload
+- Changes in shared folders arrive while a large file goes up
+- "Sync anyway" stays on after a restart
+- Backups of your other devices are shown with their folders
 improved:
-- After a lock, an open text returns as it was, without a question
-- A rename elsewhere costs only its places
-- On a Mac, a start that reads the list again shows a preparing window
-- A window on a file that moved home saves into that file
-- Copies made beside a file get a name every system allows, with a dot instead of a colon
+- After a power cut, a file that was left empty is not sent as a new version
+- After a lock, an open text is as you left it, without a question
+- A document made and saved offline is sent as one file, with your last words
+- "Sync stopped" is only said when the sync stopped
+- On a Mac, a save is in Finder at once
+- The copy made when two devices change one file has a name every system allows
 note: Alpha and beta channels.
 -->
