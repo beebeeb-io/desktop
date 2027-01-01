@@ -866,6 +866,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let hold = ui.holds_open_gate();
     changed |= ui.follow_lock(gate == GateState::Locked);
     changed |= ui.follow_shared();
+    changed |= ui.source.follow_trial();
     // A focus that came before the first poll followed the lock: the prompt starts now (once per lock).
     if std::mem::take(&mut ui.focus_before_first_poll) {
         ui.lock_window_focused();
