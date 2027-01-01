@@ -30,6 +30,8 @@ struct Setup {
     document: Arc<Mutex<Reply>>,
     start: Arc<Mutex<Reply>>,
     meanwhile: Arc<Mutex<Option<Meanwhile>>>,
+    /// The next answer about the plan is what is so when it is asked, and takes this long to come back.
+    slow_plan: Arc<Mutex<Option<Duration>>>,
 }
 
 impl Setup {
@@ -65,6 +67,8 @@ fn setup(tag: &str) -> Setup {
     let document = Arc::new(Mutex::new(Reply::ok(json!({ "schema": 1 }))));
     let start = Arc::new(Mutex::new(Reply::json(201, json!({ "status": "trialing" }))));
     let meanwhile: Arc<Mutex<Option<Meanwhile>>> = Arc::default();
+    let slow_plan: Arc<Mutex<Option<Duration>>> = Arc::default();
+    let slow_plan_in = slow_plan.clone();
     let token = account.session_token.clone();
     let (document_in, start_in, meanwhile_in) = (document.clone(), start.clone(), meanwhile.clone());
     let api = FakeApi::start(Arc::new(move |req: &Request| {
@@ -77,6 +81,14 @@ fn setup(tag: &str) -> Setup {
                     step();
                 }
                 start_in.lock().unwrap().clone()
+            }
+            PLAN => {
+                let answer = rest(req);
+                let slow = slow_plan_in.lock().unwrap().take();
+                if let Some(slow) = slow {
+                    std::thread::sleep(slow);
+                }
+                answer
             }
             _ => rest(req),
         }
@@ -102,6 +114,7 @@ fn setup(tag: &str) -> Setup {
         document,
         start,
         meanwhile,
+        slow_plan,
     };
     setup.wait_for("the No plan gate", |s| s.engine.view().gate == GateState::NoPlan);
     setup
@@ -133,7 +146,7 @@ fn the_offer_is_what_the_document_says() {
         (offer(true, Value::Null), offered),
         (offer(false, json!("already_used")), TrialOffer::UsedBefore),
         (offer(false, json!("temporarily_unavailable")), TrialOffer::NotNow),
-        (offer(false, json!("email_unverified")), TrialOffer::NotNow),
+        (offer(false, json!("email_unverified")), TrialOffer::Unknown),
         // Without the offer, not the expected shape, and an error.
         (Reply::ok(json!({ "schema": 1, "offers": {} })), TrialOffer::Unknown),
         (Reply::ok(json!({ "schema": 1 })), TrialOffer::Unknown),
@@ -206,11 +219,48 @@ fn each_refusal_is_its_own_answer_and_the_gate_stays() {
 
 #[test]
 fn an_account_that_has_a_plan_already_counts_as_started() {
-    let s = setup("trial-active");
-    s.account.set_plan_state("active");
-    s.answer_start(Reply::error(409, "trial_has_active_subscription"));
+    // While the account's one trial runs, the server says that it was used.
+    for (tag, reply) in [
+        ("trial-active", Reply::error(409, "trial_has_active_subscription")),
+        ("trial-runs", Reply::error(409, "trial_already_used")),
+        ("trial-error", Reply::error(500, "internal")),
+    ] {
+        let s = setup(tag);
+        s.account.set_plan_state("trial");
+        s.answer_start(reply);
+        assert_eq!(s.engine.start_trial(), TrialStart::Started, "{tag}");
+        assert_eq!(s.engine.view().gate, GateState::Ready, "{tag}");
+        assert_eq!(s.sent(START), 1, "{tag}");
+    }
+}
+
+#[test]
+fn a_late_answer_to_an_earlier_plan_question_does_not_close_the_gate_again() {
+    let s = setup("trial-late-plan");
+    // The window asks for the plan (none yet); the answer is under way while the trial starts.
+    *s.slow_plan.lock().unwrap() = Some(Duration::from_millis(2000));
+    let asked = s.sent(PLAN);
+    let engine = s.engine.clone();
+    let earlier = std::thread::spawn(move || engine.recheck_gate());
+    s.wait_for("the earlier question", |s| {
+        s.sent(PLAN) == asked + 1 && s.slow_plan.lock().unwrap().is_none()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let account = s.account.clone();
+    s.meanwhile(move || account.set_plan_state("trial"));
     assert_eq!(s.engine.start_trial(), TrialStart::Started);
+    assert!(!earlier.is_finished(), "the earlier answer is still under way");
+    earlier.join().unwrap();
     assert_eq!(s.engine.view().gate, GateState::Ready);
+}
+
+#[test]
+fn a_refusal_that_may_be_a_running_trial_says_nothing_about_it_without_the_plan() {
+    let s = setup("trial-used-unreachable");
+    s.account.set_plan_unreachable(true);
+    s.answer_start(Reply::error(409, "trial_already_used"));
+    assert_eq!(s.engine.start_trial(), TrialStart::NoAnswer);
+    assert_eq!(s.engine.view().gate, GateState::NoPlan);
 }
 
 #[test]

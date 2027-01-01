@@ -502,7 +502,8 @@ impl<C: CredentialStores> Engine<C> {
         let gate = self.gate();
         let now = self.acct.session_generation();
         self.view.write(|view| {
-            view.gate = gate;
+            // An answer about the plan may have landed since the gate was read.
+            view.gate = self.plan.lock().unwrap_or_else(|p| p.into_inner()).settled(now, gate);
             view.plan_pending = self.plan_waits(now);
         });
         self.host.wake();

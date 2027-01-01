@@ -30,9 +30,10 @@ pub enum TrialOffer {
     Offered { days: u32, cap_bytes: u64 },
     /// This account had its trial, or paid before.
     UsedBefore,
-    /// Not at this moment: no trials are handed out now, or the account's email address is not confirmed yet.
+    /// Not at this moment: no trials are handed out now.
     NotNow,
-    /// The server did not say: no answer, one that does not read, or a document without the offer.
+    /// Nothing to say about a trial: no answer, one that does not read, a document without the offer, or an account
+    /// whose email address is not confirmed yet (the website takes the person through that).
     Unknown,
 }
 
@@ -115,34 +116,35 @@ impl<C: CredentialStores> Engine<C> {
             Ok(TrialStartAnswer::TooMany) => TrialStart::TooMany,
             Ok(TrialStartAnswer::Refused(code)) => match code.as_str() {
                 "email_unverified" => TrialStart::ConfirmEmail,
-                "trial_already_used" | "trial_previously_subscribed" => TrialStart::UsedBefore,
+                // Also the server's answer while the account's one trial runs (another device, or an earlier press
+                // whose answer was lost).
+                "trial_already_used" | "trial_previously_subscribed" => {
+                    self.started_after_all(session, TrialStart::UsedBefore)
+                }
                 "trial_requires_payment_method" | "trial_temporarily_unavailable" => TrialStart::NotNow,
-                // The account has a plan already (another device, or an earlier press that got no answer).
-                "trial_has_active_subscription" => self.started_after_all(session, TrialStart::Failed),
-                _ => TrialStart::Failed,
+                // `trial_has_active_subscription`, or a reason this app does not know: there may be a plan.
+                _ => self.started_after_all(session, TrialStart::Failed),
             },
             // It may have reached the server all the same.
             Err(AccountCallError::Offline | AccountCallError::Unavailable) => {
                 self.started_after_all(session, TrialStart::NoAnswer)
             }
-            Err(
-                AccountCallError::NotSignedIn
-                | AccountCallError::SessionEnded
-                | AccountCallError::ServerError
-                | AccountCallError::Unreadable,
-            ) => TrialStart::Failed,
+            Err(AccountCallError::ServerError | AccountCallError::Unreadable) => {
+                self.started_after_all(session, TrialStart::Failed)
+            }
+            Err(AccountCallError::NotSignedIn | AccountCallError::SessionEnded) => TrialStart::Failed,
         }
     }
 
     /// Ask the server for the plan: one is there, so the gate is published and the trial counts as started.
-    /// `otherwise`: none is, or the question got no answer either.
+    /// `otherwise`: none is. `NoAnswer`: this question got no answer either.
     fn started_after_all(&self, session: SessionGeneration, otherwise: TrialStart) -> TrialStart {
-        self.ask_plan(true);
+        let answered = self.ask_plan(true);
         if !self.account_session_is_still(session) {
             return TrialStart::NoAnswer;
         }
         if !self.plan_known_there(session) {
-            return otherwise;
+            return if answered { otherwise } else { TrialStart::NoAnswer };
         }
         self.publish();
         TrialStart::Started
@@ -158,6 +160,7 @@ fn offer_of(offer: &TrialOfferAnswer) -> TrialOffer {
     }
     match offer.unavailable_reason.as_deref() {
         Some("already_used") => TrialOffer::UsedBefore,
+        Some("email_unverified") => TrialOffer::Unknown,
         _ => TrialOffer::NotNow,
     }
 }

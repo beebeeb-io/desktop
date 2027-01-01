@@ -20,10 +20,40 @@ pub(super) struct PlanKnown {
     unreached: Option<SessionGeneration>,
     /// The last answer the server gave for a session: whether it has no active plan.
     answer: Option<(SessionGeneration, bool)>,
+    /// The number of the question `answer` came from, and the last number given out: an answer to an earlier question
+    /// that lands late never replaces the answer to a later one.
+    answered_by: u64,
+    questions: u64,
     /// The session whose first ask is still out: `SyncView::plan_pending`.
     waiting: Option<SessionGeneration>,
     /// The presses on "start the trial" (`trial_api`).
     pub(super) trial: std::sync::Arc<super::trial_api::TrialPresses>,
+}
+
+impl PlanKnown {
+    /// The number of a question about to be sent.
+    fn next_question(&mut self) -> u64 {
+        self.questions += 1;
+        self.questions
+    }
+
+    /// Takes the answer to `question`, unless a later one was answered already.
+    fn take_answer(&mut self, question: u64, session: SessionGeneration, none: bool) {
+        if question >= self.answered_by {
+            self.answered_by = question;
+            self.answer = Some((session, none));
+        }
+    }
+
+    /// `gate`, read a moment ago for `session`, by what is known of its plan now. Only between `Ready` and `NoPlan`.
+    /// Asked inside the view's write, so the last one to write the view writes what is known.
+    pub(super) fn settled(&self, session: SessionGeneration, gate: GateState) -> GateState {
+        match (self.answer, gate) {
+            (Some((of, true)), GateState::Ready) if of == session => GateState::NoPlan,
+            (Some((of, false)), GateState::NoPlan) if of == session => GateState::Ready,
+            (_, gate) => gate,
+        }
+    }
 }
 
 impl<C: CredentialStores> Engine<C> {
@@ -41,7 +71,11 @@ impl<C: CredentialStores> Engine<C> {
     /// The server just gave `session` a plan (a trial that started): known from here on, also when the question that
     /// follows finds no way to the server.
     pub(super) fn note_plan_given(&self, session: SessionGeneration) {
-        self.plan.lock().unwrap_or_else(|p| p.into_inner()).answer = Some((session, false));
+        let mut known = self.plan.lock().unwrap_or_else(|p| p.into_inner());
+        if self.acct.session_generation() == session {
+            let question = known.next_question();
+            known.take_answer(question, session, false);
+        }
     }
 
     /// Whether the first answer about the plan of the session `now` is still out. Asked inside the view's write, as
@@ -53,32 +87,33 @@ impl<C: CredentialStores> Engine<C> {
     /// Ask the server for the plan of the unlocked session. `again` false (the end of each transition, so the start
     /// path): only once per session, IN THE BACKGROUND with a timeout, so a slow or silent server never holds up a
     /// start or the first pull; the answer is applied when it lands. `again` true (Check again, a button the person
-    /// pressed): asks now and waits. Skipped inside an async context, where the blocking call is not allowed, and
-    /// when nobody is unlocked.
-    pub(super) fn ask_plan(&self, again: bool) {
+    /// pressed): asks now and waits; returns whether the server answered. Skipped inside an async context, where the
+    /// blocking call is not allowed, and when nobody is unlocked.
+    pub(super) fn ask_plan(&self, again: bool) -> bool {
         if tokio::runtime::Handle::try_current().is_ok() || !self.unlocked() {
-            return;
+            return false;
         }
         let generation = self.acct.session_generation();
-        {
+        let question = {
             let mut known = self.plan.lock().unwrap_or_else(|p| p.into_inner());
             if !again && known.asked == Some(generation) {
-                return;
+                return false;
             }
             known.asked = Some(generation);
             if !again {
                 // Asked now: the round of `ask_plan_again` does not ask it a second time beside this one.
                 known.unreached = None;
             }
-        }
+            known.next_question()
+        };
         if again {
             let Ok(stamped) = self.account_subscription() else {
-                return;
+                return false;
             };
             let mut known = self.plan.lock().unwrap_or_else(|p| p.into_inner());
-            known.answer = Some((stamped.session, none_of(&stamped.value)));
+            known.take_answer(question, stamped.session, none_of(&stamped.value));
             known.unreached = None;
-            return;
+            return true;
         }
         let (mut token, session) = match self.token_of_this_session() {
             Ok(held) => held,
@@ -92,7 +127,7 @@ impl<C: CredentialStores> Engine<C> {
                 if why.asks_again() && self.acct.session_generation() == generation {
                     known.unreached = Some(generation);
                 }
-                return;
+                return false;
             }
         };
         let api = ApiClient::new(self.config.api_base.clone(), std::mem::take(&mut *token), [0; 32]);
@@ -112,34 +147,30 @@ impl<C: CredentialStores> Engine<C> {
             if acct.session_generation() != session {
                 return;
             }
-            let none = match answered {
-                Ok(subscription) => Some(none_of(&subscription)),
-                Err(kind) => {
-                    // A late failure of an earlier session says nothing about this one's question.
-                    if kind.asks_again() {
-                        known.unreached = Some(session);
-                    }
-                    None
+            match answered {
+                Ok(subscription) => {
+                    known.unreached = None;
+                    known.take_answer(question, session, none_of(&subscription));
                 }
-            };
-            if let Some(none) = none {
-                known.answer = Some((session, none));
-                known.unreached = None;
+                // A late failure of an earlier session says nothing about this one's question.
+                Err(kind) if kind.asks_again() => known.unreached = Some(session),
+                Err(_) => {}
             }
             drop(known);
-            // The gate was Ready when the transition published; a no-plan answer blocks Files now.
+            // The gate was published before this answer: what is known of the plan now blocks Files, or opens them.
             let mut changed = false;
             view.write(|v| {
                 changed = std::mem::take(&mut v.plan_pending);
-                if none == Some(true) && v.gate == GateState::Ready {
-                    v.gate = GateState::NoPlan;
-                    changed = true;
-                }
+                let known = plan.lock().unwrap_or_else(|p| p.into_inner());
+                let gate = known.settled(acct.session_generation(), v.gate);
+                changed |= gate != v.gate;
+                v.gate = gate;
             });
             if changed {
                 host.wake();
             }
         });
+        false
     }
 
     /// Whether the plan of the session in memory is still to be asked: its question found no way to the server.
