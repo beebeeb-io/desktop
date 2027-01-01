@@ -26,6 +26,7 @@ Modules 139–175, sorted by path.
 | `signin_recovery.rs` | The in-app recovery on the real engine (DW-A45 to DW-A50): the recovery half of [`EngineSignInSource`]. | — |
 | `signin_recovery_tests.rs` | The in-app recovery on the real engine (`signin_recovery.rs`), against the engine's fake account on loopback, with the onboarding document a | — |
 | `signin_tests.rs` | Sign-in on the real engine (`EngineSignInSource`), against the engine's fake accounts on loopback, with the routes the fake account does not | — |
+| `signin_trial.rs` | The free trial of the no-plan screen on the real engine: whether this account may start one ([`Engine::trial_offer`]) and the start ([`Engin | — |
 | `signup.rs` | Creating an account on the real engine (DW-A31 to DW-A44): the sign-up half of [`EngineSignInSource`]. | — |
 | `signup_tests.rs` | Creating an account on the real engine (`EngineSignInSource`'s sign-up half), against the engine's fake server (`test_api::fake_signup`: the | — |
 | `stamp.rs` | The session and the account something is asked under: taken on the window's thread at the press, before a worker starts, handed to the engin | — |
@@ -42,4 +43,3 @@ Modules 139–175, sorted by path.
 | `thumbs.rs` | Thumbnails on the real engine: [`EngineThumbStore`], the one store behind every thumbnail the app draws, and [`EngineThumbs`], the `ThumbSou | MadeUpload (7) |
 | `thumbs_mac.rs` | macOS: the thumbnails' source of a HEIC/HEIF photo or a camera's RAW (CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2). | — |
 | `thumbs_mac_tests.rs` | Drive-macos-92: this process decodes no picture. | — |
-| `thumbs_tests.rs` | The thumbnail store's own rules, without an engine call: how much it holds and what goes first. | — |

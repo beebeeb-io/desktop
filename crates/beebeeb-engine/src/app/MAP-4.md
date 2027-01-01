@@ -29,6 +29,8 @@ Modules 105–139, sorted by path.
 | `trash_bulk_api_tests.rs` | The bulk permanent delete against the local fake API: ONE real OPAQUE proof for the whole batch, one call with the ids, the 500 cap with its | — |
 | `trash_purge_api.rs` | Delete from the account's Trash for good, for a host without a UI toolkit (the native Trash window): "Empty Trash" and "Delete permanently". | — |
 | `trash_purge_api_tests.rs` | The permanent delete against the local fake API: the password is proven with real OPAQUE, the server's single-use token is spent on the dele | — |
+| `trial_api.rs` | The free trial, for the No plan screen of a host without a UI toolkit: whether this account may start one, and starting it. | — |
+| `trial_api_tests.rs` | The free trial on a real handle against the engine's fake account on loopback, with the onboarding document and the start of the trial answe | — |
 | `unfinished_sign_out.rs` | A sign-out that did not finish is never taken for one that did. | — |
 | `unfinished_sign_out_tests.rs` | What a stop records, by what the engine's abort achieved (`record_the_stop`), and which session ends it refuses (`a_task_may_hold_the_keys`). | — |
 | `uploads_api.rs` | What this account uploads, for the native Files window's Uploads panel: the queue's uploads of files (what stopped, what moves, what waits), | — |
@@ -39,5 +41,3 @@ Modules 105–139, sorted by path.
 | `viewer_api.rs` | An open file, for a host without a UI toolkit (the native viewer window): what the local state says about the file ([`Engine::open_file_fact | — |
 | `viewer_api_tests.rs` | An open file at the engine (`Engine::open_file_facts`, `Engine::open_file_in_memory`), against the engine's own doubles: two invented accoun | — |
 | `viewer_chain_tests.rs` | The viewer's save and the write queue: a save never queues behind a write of the file that is not its own opening's. | — |
-| `viewer_copy_tests.rs` | A viewer save refused behind an earlier change to the file on this PC (task 2530, item 1): the refusal says whether that change is held back | — |
-| `viewer_edit_api.rs` | Keep a file on this PC and save a text edit, for the native viewer window: the pieces the viewer's switch and its editor ask of the engine, | — |
