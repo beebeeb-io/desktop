@@ -398,8 +398,8 @@ fn a_read_grant_to_a_service_carries_the_sealed_view() {
     assert_eq!(
         grants,
         [
-            (1, len as u64, false, sealed, 4 * 16384),
-            (2, len as u64, true, section.view as usize, 4 * 16384)
+            (1, len as u64, false, sealed, span(len)),
+            (2, len as u64, true, section.view as usize, span(len))
         ]
     );
     assert_ne!(sealed, section.view as usize);
@@ -529,6 +529,8 @@ fn the_signature_and_the_kernel_are_read_for_a_process_that_is_no_confined_servi
     // SAFETY: takes no pointer.
     let me = unsafe { sys::getpid() };
     let own = signature(me).expect("the system names the code of a running process");
+    // The linker signs a program for Apple silicon by itself. One for Intel has no signature until somebody signs it.
+    #[cfg(target_arch = "aarch64")]
     assert!(own.valid);
     assert_ne!(own.entitlements, Some((1, true)));
     assert!(
