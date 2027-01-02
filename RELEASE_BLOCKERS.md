@@ -1,8 +1,8 @@
 # Release blockers
 
 Each item below must be resolved before a desktop release is cut. While this file lists an item,
-the release checks refuse: the release workflow (`.github/workflows/release.yml`) and the macOS
-release script (`scripts/release-macos-local.sh`) both fail closed. Each blocker is one list item,
+the release checks refuse: the release workflow (`.github/workflows/release-native-windows.yml`; on the
+0.8.x line also `release.yml` and the macOS release script) fails closed. Each blocker is one list item,
 a line that starts with `- `. The change that resolves a blocker removes its item. An item prefixed
 `- [macOS] ` (exact token, case-sensitive) is scoped to macOS only and is skipped by the Windows
 and Linux release workflow; any other form, including `[macos]` or `[MacOS]`, is unscoped and
@@ -17,8 +17,6 @@ the date and the maintainer's words.
 
 Waived 2026-11-28 by the maintainer (desktop wave 40, PR #489): "that check is not needed". The three
 [macOS] items below no longer block a macOS release.
-
-These three were about the old 0.8.x app: look at them again before an 0.8.x macOS version is ever released.
 
 Waived [macOS] item 1: The macOS sign-out flow for Finder saves still waiting to upload shipped in 0.8.12 with 1 of its 12 device checks run (D1 passed; D2–D11 and D10b not run, waived for 0.8.12 only). No later desktop release ships until those cases pass on a signed build (spec `docs/specs/2026-10-10-macos-sign-out-waiting-writes.md` §13.4), or the maintainers waive again for that release.
 

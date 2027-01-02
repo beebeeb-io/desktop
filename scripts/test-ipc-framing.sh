@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-EXPECTED_TESTS=107
+EXPECTED_TESTS=146
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -79,7 +79,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
 fi
 
 cd "$ROOT_DIR"
-OUT_DIR="${IPC_FRAMING_TEST_OUT:-src-tauri/target/ipc-framing-tests}"
+OUT_DIR="${IPC_FRAMING_TEST_OUT:-target/ipc-framing-tests}"
 mkdir -p "$OUT_DIR"
 BIN="$OUT_DIR/ipc-framing-tests"
 LOG="$OUT_DIR/run.log"
@@ -108,8 +108,14 @@ xcrun swiftc \
   BeebeebFileProvider/UploadStaging.swift \
   BeebeebFileProvider/ExtensionLog.swift \
   BeebeebFileProvider/ModifyFields.swift \
+  BeebeebFileProvider/MayAlreadyExist.swift \
+  BeebeebFileProvider/ExcludedNames.swift \
+  BeebeebFileProvider/SharedItems.swift \
   BeebeebFileProviderTests/AddedBySomeoneElseTests.swift \
   BeebeebFileProviderTests/ProtectedItemTests.swift \
+  BeebeebFileProviderTests/MayAlreadyExistTests.swift \
+  BeebeebFileProviderTests/ExcludedNamesTests.swift \
+  BeebeebFileProviderTests/SharedItemsTests.swift \
   BeebeebFileProviderTests/FeatureChecks.swift \
   BeebeebFileProviderTests/main.swift
 

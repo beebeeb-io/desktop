@@ -67,7 +67,7 @@ func runProtectedItemChecks() {
         try expect(move?.localizedDescription == moveWords, "a move has the move words")
         // Amendment 7: a content edit is refused too (Backups are read-only); other metadata alone is not.
         let edit = BeebeebProviderItem.protectedRefusal(changedFields: .contents, newParent: nil, model: { item })
-        try expect(edit?.code == NSFileWriteNoPermissionError, "a content edit is refused, got \(String(describing: edit))")
+        try expect(edit?.domain == NSFileProviderErrorDomain && edit?.code == NSFileProviderError.cannotSynchronize.rawValue, "a content edit is refused, got \(String(describing: edit))")
         var asked = false
         let tagged = BeebeebProviderItem.protectedRefusal(changedFields: .tagData, newParent: nil, model: { asked = true; return item })
         try expect(tagged == nil && !asked, "a tag change is never intercepted, and asks the daemon nothing")
@@ -91,5 +91,22 @@ func runProtectedItemChecks() {
         let ordinary = decoded([:])!
         try expect(FileProviderItem(model: ordinary).decorations == nil, "an ordinary item has no badge")
         try expect(FileProviderItem(model: ordinary).capabilities.contains(.allowsWriting), "and is writable")
+    }
+
+    check("write request: QueueFinderModify says whether the name and the parent were changed") {
+        for (fields, name, parent) in [
+            (NSFileProviderItemFields.parentItemIdentifier, false, true),
+            (NSFileProviderItemFields.filename, true, false),
+            ([.filename, .parentItemIdentifier], true, true),
+            ([.contents, .tagData], false, false),
+        ] {
+            let request = IPCWriteRequest.modify(
+                itemIdentifier: "a", parentIdentifier: "b", filename: "c", kind: "file", contentsPath: nil, contentType: nil,
+                baseVersionIdentifier: nil, changedFields: UInt64(fields.rawValue), contents: nil
+            )
+            let payload = try requestPayload(request, "QueueFinderModify")
+            try expect(payload["name_changed"] as? Bool == name, "name_changed for \(fields.rawValue)")
+            try expect(payload["parent_changed"] as? Bool == parent, "parent_changed for \(fields.rawValue)")
+        }
     }
 }

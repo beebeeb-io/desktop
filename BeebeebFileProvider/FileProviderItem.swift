@@ -1,3 +1,4 @@
+import CryptoKit
 import FileProvider
 import Foundation
 import UniformTypeIdentifiers
@@ -39,6 +40,13 @@ struct BeebeebProviderItem: Codable {
     /// surfaced as the "Added by someone else" badge when no sync-state badge
     /// takes the one slot Finder renders.
     let addedBySomeoneElse: Bool
+    /// The item is one that others share with the person, or in a folder they share. The daemon decides it. What may be
+    /// done with it comes in `capabilities` and the `protected` words, as for any other item.
+    let fromAShare: Bool
+    /// Of a shared file this Mac fetched: the SHA-256 of its current version. The content version of such a file has none.
+    let knownSHA256: String?
+    /// Why the file is not sent, in the daemon's word; nil while nothing is wrong.
+    let sendTrouble: String?
     /// LD-0113 §6.3: the daemon's words for refusing the delete or trash, the rename and the move of
     /// a protected item (anything at or under the Backups root, Amendment 6).
     /// Present only on a protected item; core decides them, the daemon sends them.
@@ -59,7 +67,7 @@ struct BeebeebProviderItem: Codable {
     static let rename = 1 << 2
     static let delete = 1 << 3
     /// .allowsAddingSubItems — task 1694. Bit 4, identical numbering to the
-    /// Rust payload builder's CAP_ADD_SUBITEMS (src-tauri/src/ipc_socket.rs);
+    /// Rust payload builder's CAP_ADD_SUBITEMS (crates/beebeeb-engine/src/ipc_socket/protocol.rs);
     /// the payload crosses the XPC bridge as this plain Int.
     static let addSubItems = 1 << 4
     /// .allowsReparenting — task 1697. Bit 5, same numbering as Rust's
@@ -125,12 +133,15 @@ struct BeebeebProviderItem: Codable {
         metadataVersion: String? = nil,
         pinned: Bool = false,
         addedBySomeoneElse: Bool = false,
+        fromAShare: Bool = false,
+        knownSHA256: String? = nil,
         isProtected: Bool = false,
         protectedReason: String? = nil,
         protectedRenameReason: String? = nil,
         protectedMoveReason: String? = nil,
         protectedWriteReason: String? = nil,
-        readOnlyBadge: Bool = false
+        readOnlyBadge: Bool = false,
+        sendTrouble: String? = nil
     ) {
         self.identifier = identifier
         self.parentIdentifier = parentIdentifier
@@ -148,18 +159,21 @@ struct BeebeebProviderItem: Codable {
         self.metadataVersion = metadataVersion
         self.pinned = pinned
         self.addedBySomeoneElse = addedBySomeoneElse
+        self.fromAShare = fromAShare
+        self.knownSHA256 = knownSHA256
         self.isProtected = isProtected
         self.protectedReason = protectedReason
         self.protectedRenameReason = protectedRenameReason
         self.protectedMoveReason = protectedMoveReason
         self.protectedWriteReason = protectedWriteReason
         self.readOnlyBadge = readOnlyBadge
+        self.sendTrouble = sendTrouble
     }
 
-    /// Task 1701 (ruling: one root, no synthetic split): the SINGLE root
-    /// container — "Beebeeb", the user's own files, matching the Windows
-    /// app. The old synthetic namespace roots (`My files`, `Shared with me`,
-    /// `Offline`, `Conflicts`) are gone; shared files live in the webapp.
+    /// Task 1701 (ruling: one root): the SINGLE root container, "Beebeeb",
+    /// matching the Windows app: one root, with the person's own files and,
+    /// while something is shared with them, the folder "Shared with me", an
+    /// item of the daemon like any other.
     /// Root keeps READ | ADD_SUBITEMS (1694 semantics: drops into the root
     /// must keep working).
     static func root() -> BeebeebProviderItem {
@@ -181,7 +195,8 @@ struct BeebeebProviderItem: Codable {
     /// Trash; its contents come from the daemon's trash-container
     /// enumeration (Trashing rows). The container itself is a system
     /// container — answered locally, always materialized, never
-    /// created/renamed/deleted by us, so READ only.
+    /// created/renamed/deleted by us. Nothing is created in it
+    /// (`createItem` refuses that), but items are moved into and out of it.
     static func trashContainer() -> BeebeebProviderItem {
         BeebeebProviderItem(
             identifier: NSFileProviderItemIdentifier.trashContainer.rawValue,
@@ -191,7 +206,7 @@ struct BeebeebProviderItem: Codable {
             sizeBytes: 0,
             contentType: nil,
             status: "local",
-            capabilities: read,
+            capabilities: read | addSubItems,
             versionIdentifier: nil
         )
     }
@@ -221,7 +236,9 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         if model.kind == .folder {
             return .folder
         }
-        if let raw = model.contentType, let type = UTType(raw) {
+        // The app names a file's type as every device does (`image/jpeg`); a type of a folder is never a file's.
+        if let raw = model.contentType, let type = UTType(raw) ?? UTType(mimeType: raw),
+           !type.conforms(to: .directory), !type.conforms(to: .symbolicLink) {
             return type
         }
         return .data
@@ -257,16 +274,61 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
     var itemVersion: NSFileProviderItemVersion {
         let content = model.contentVersion ?? model.versionIdentifier ?? "\(model.status):\(model.sizeBytes)"
         let metadata = model.metadataVersion ?? "\(model.status):\(model.sizeBytes)"
-        return NSFileProviderItemVersion(contentVersion: Data(content.utf8), metadataVersion: Data(metadata.utf8))
+        return NSFileProviderItemVersion(contentVersion: Data(content.utf8), metadataVersion: Self.metadataVersion(metadata))
+    }
+
+    /// The system takes 128 bytes of a version at most, and a long file name is more: then its digest, with the words at its
+    /// end as they are (`FileProviderExtension.wasInTrash` reads the item's status there).
+    static func metadataVersion(_ text: String) -> Data {
+        guard text.utf8.count > 128 else {
+            return Data(text.utf8)
+        }
+        var words = ""
+        for word in text.split(separator: ":").reversed() {
+            guard word.utf8.allSatisfy({ (97...122).contains($0) || $0 == 45 || $0 == 95 }),
+                  words.utf8.count + word.utf8.count < 63 else {
+                break
+            }
+            words = ":\(word)\(words)"
+        }
+        let digest = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        return Data((digest + words).utf8)
     }
 
     var isUploaded: Bool {
+        // The system keeps a file that is not uploaded on the disk.
+        if model.sendTrouble != nil { return false }
         switch model.status {
         case "uploading", "conflict", "error":
             return false
         default:
             return true
         }
+    }
+
+    /// Why the file is not sent; Finder shows it with the item. The system takes only its own two error domains here. For a
+    /// full account it has its own sentence.
+    var uploadingError: Error? {
+        switch model.sendTrouble {
+        case "no_room":
+            return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.insufficientQuota.rawValue)
+        case "account":
+            return Self.notSent("Beebeeb can’t take changes for your account right now. Check your plan or payment. Nothing was lost.")
+        case "stopped":
+            return Self.notSent("Not sent. Open Beebeeb to see why. Nothing was lost.")
+        case "only_here":
+            return Self.notSent("Your account doesn’t have this file as it is on this Mac. This may be the only copy, so keep it here.")
+        default:
+            return nil
+        }
+    }
+
+    private static func notSent(_ words: String) -> NSError {
+        NSError(
+            domain: NSFileProviderErrorDomain,
+            code: NSFileProviderError.cannotSynchronize.rawValue,
+            userInfo: [NSLocalizedDescriptionKey: words]
+        )
     }
 
     var isDownloaded: Bool {
@@ -282,7 +344,10 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
     /// materialized+uploaded item the user PINNED must say "keep me":
     /// `.downloadEagerlyAndKeepDownloaded`. The root (always here, never a
     /// system-managed item) reports `.downloadLazily` — dataless until opened
-    /// is the single-root default. Everything else inherits.
+    /// is the single-root default. Everything else reports that same default
+    /// itself, never `.inherited`: the daemon settles what a folder's items
+    /// inherit, and an item a person took out of a kept folder must not be
+    /// kept by that folder's policy.
     var contentPolicy: NSFileProviderContentPolicy {
         if model.identifier == NSFileProviderItemIdentifier.rootContainer.rawValue {
             return .downloadLazily
@@ -290,7 +355,7 @@ final class FileProviderItem: NSObject, NSFileProviderItem {
         if model.pinned {
             return .downloadEagerlyAndKeepDownloaded
         }
-        return .inherited
+        return .downloadLazily
     }
 
     var capabilities: NSFileProviderItemCapabilities {
@@ -372,7 +437,11 @@ extension BeebeebProviderItem {
         } else {
             words = item.protectedWriteReason ?? deleteWords
         }
-        return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError, userInfo: shown(words))
+        // Definitive, as every other refusal here (`BeebeebIPCError.daemonRejected`): an error the system does not list is
+        // retried without end.
+        return NSError(
+            domain: NSFileProviderErrorDomain, code: NSFileProviderError.cannotSynchronize.rawValue, userInfo: shown(words)
+        )
     }
 }
 

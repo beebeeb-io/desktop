@@ -27,6 +27,13 @@ enum BeebeebIPCError: LocalizedError {
     /// error's domain and code only, never a path (see `UploadStaging`).
     case uploadStagingFailed(String)
 
+    /// The app's `Error` reply to a question. When it could not read its own state just now (`engine_busy` in the app, by
+    /// its words, as "not found" is) the system has to ask again: TRANSIENT. Any other refusal stands.
+    static func answered(_ error: [String: Any], otherwise: String) -> BeebeebIPCError {
+        let message = error["message"] as? String ?? otherwise
+        return message == "the engine could not answer; try again" ? .invalidResponse(message) : .daemonRejected(message)
+    }
+
     var errorDescription: String? {
         switch self {
         case .daemonUnavailable:
@@ -123,8 +130,8 @@ extension BeebeebIPCError: CustomNSError {
 final class XPCBridge {
     /// The App Group shared with the containing app — see
     /// `BeebeebFileProvider.entitlements`' `com.apple.security.application-
-    /// groups` and `src-tauri/entitlements.plist`'s identical entry. Mirrors
-    /// `crate::ipc_socket::MACOS_APP_GROUP_ID` on the Rust side (task 1524);
+    /// groups` and `packaging/macos/entitlements.plist`'s identical entry. Mirrors
+    /// `EngineIdentity::macos_app_group` on the Rust side (task 1524);
     /// keep both, plus the two entitlements plists, in sync if it ever
     /// changes.
     static let appGroupID = "R8352WDJJR.io.beebeeb.app.fileprovider"
@@ -143,6 +150,12 @@ final class XPCBridge {
     private static let hydrateCacheDirectoryName = "hydrate-cache"
 
     private let socketPath: String
+
+    /// The folders the system is taking the pages of.
+    let pages = ListedPages()
+    /// What went wrong for the system for a moment, shared by the extension and its enumerators: the first answer after it
+    /// tells the system that it is over.
+    let transientErrors = TransientErrorTracker()
 
     /// Task 1524: this extension is sandboxed (`com.apple.security.app-
     /// sandbox`), so `/tmp` and `$XDG_RUNTIME_DIR` (which macOS doesn't set
@@ -212,7 +225,7 @@ final class XPCBridge {
     /// contract this two-process architecture needs. Verifying the
     /// alternative empirically would require a signed build against a real,
     /// registered domain, which this round's restrictions rule out (no
-    /// touching Guus's real domain, no second daemon instance). Kept the
+    /// touching the owner's real domain, no second daemon instance). Kept the
     /// group-container location; see the task file for the full writeup with
     /// sources.
     ///
@@ -310,27 +323,87 @@ final class XPCBridge {
         return raw
     }
 
+    /// The most rows the app reads for one answer to a listing: far under the most a reply may hold.
+    private static let listingPart = 10_000
+
+    /// The whole folder, asked in parts. An app of an earlier version answers whole, without a `next`. An error in any part
+    /// is thrown: half a folder is never given as a whole one.
     func enumerate(containerIdentifier: NSFileProviderItemIdentifier) throws -> [BeebeebProviderItem] {
+        var items: [BeebeebProviderItem] = []
+        var after: String?
+        while true {
+            // The reply for a part takes many times the room of its items: let go of once they are read from it.
+            let next: String? = try autoreleasepool { () throws -> String? in
+                var question: [String: Any] = [
+                    "container_id": containerIdentifier.rawValue,
+                    "limit": Self.listingPart,
+                ]
+                if let after {
+                    question["after"] = after
+                }
+                let response = try sendRequest(["ListFileProviderItems": question])
+
+                if let error = response["Error"] as? [String: Any] {
+                    throw BeebeebIPCError.answered(error, otherwise: "daemon returned an error")
+                }
+                guard let payload = response["FileProviderItems"] as? [String: Any],
+                      let rawItems = payload["items"] as? [[String: Any]] else {
+                    throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderItems")
+                }
+
+                items.append(contentsOf: rawItems.compactMap(Self.decodeItem))
+                return payload["next"] as? String
+            }
+            guard let next else {
+                return items
+            }
+            guard next != after else {
+                throw BeebeebIPCError.invalidResponse("daemon response named the same part of the listing again")
+            }
+            after = next
+        }
+    }
+
+    /// mac-258: the child of `parent` with this name and kind, or nil: ONE row, read by the daemon
+    /// through the parent index (`FindFileProviderChild`), for the `.mayAlreadyExist` check. Listing
+    /// the whole parent for each replayed create took seconds on a large folder, and a reimport
+    /// replays thousands (mac-255). A daemon from before this request refuses it by name; the
+    /// parent's full list is the answer then, as before. Any other error is the answer to the create.
+    func findChild(
+        parent: NSFileProviderItemIdentifier,
+        filename: String,
+        kind: BeebeebItemKind
+    ) throws -> BeebeebProviderItem? {
         let response = try sendRequest([
-            "ListFileProviderItems": [
-                "container_id": containerIdentifier.rawValue,
+            "FindFileProviderChild": [
+                "container_id": parent.rawValue,
+                "filename": filename,
+                "kind": kind.rawValue,
             ],
         ])
-
         if let error = response["Error"] as? [String: Any] {
-            throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "daemon returned an error")
+            guard Self.isUnknownRequest(error) else {
+                throw BeebeebIPCError.answered(error, otherwise: "child lookup failed")
+            }
+            return try FileProviderExtension.existingItem(
+                parent: parent, filename: filename, kind: kind, list: { try self.enumerate(containerIdentifier: $0) }
+            )
         }
-        guard let payload = response["FileProviderItems"] as? [String: Any],
-              let rawItems = payload["items"] as? [[String: Any]] else {
-            throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderItems")
+        guard let payload = response["FileProviderChild"] as? [String: Any] else {
+            throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderChild")
         }
-
-        return rawItems.compactMap(Self.decodeItem)
+        // `item` is null (NSNull) when the parent has no such child.
+        guard let raw = payload["item"] as? [String: Any] else { return nil }
+        guard let item = Self.decodeItem(raw), item.filename == filename, item.kind == kind else {
+            throw BeebeebIPCError.invalidResponse("daemon answered FindFileProviderChild with another item")
+        }
+        return item
     }
 
     func item(identifier: NSFileProviderItemIdentifier) throws -> BeebeebProviderItem {
         if identifier == .rootContainer {
-            // Task 1701: the single "Beebeeb" root (no synthetic namespaces).
+            // Task 1701: one root, with the person's own files and, while something is shared with them, the folder
+            // "Shared with me", an item of the daemon like any other.
             return .root()
         }
         if identifier == .trashContainer {
@@ -346,7 +419,7 @@ final class XPCBridge {
         ])
 
         if let error = response["Error"] as? [String: Any] {
-            throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "item lookup failed")
+            throw BeebeebIPCError.answered(error, otherwise: "item lookup failed")
         }
         guard let payload = response["FileStatus"] as? [String: Any],
               let item = Self.decodeItem(payload) else {
@@ -383,8 +456,69 @@ final class XPCBridge {
             onProgress: onProgress
         )
         if let error = response["Error"] as? [String: Any] {
-            throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "hydration failed")
+            throw BeebeebIPCError.answered(error, otherwise: "hydration failed")
         }
+    }
+
+    /// `item`, for a file that is being opened. One the app has no more can have been somebody else's: the app says so
+    /// when it is asked to open it. Any other one stays "not found".
+    private func itemToOpen(
+        _ identifier: NSFileProviderItemIdentifier,
+        stagedAt destinationURL: URL,
+        cancellation: IPCCancellation
+    ) throws -> BeebeebProviderItem {
+        do {
+            return try item(identifier: identifier)
+        } catch BeebeebIPCError.daemonRejected("not found") {
+            // Letter for letter the daemon's `NO_LONGER` (ipc_socket/shared_items.rs).
+            let ended = "This file is no longer shared with you."
+            do {
+                try hydrateFile(itemIdentifier: identifier, destinationURL: destinationURL, cancellation: cancellation)
+            } catch BeebeebIPCError.daemonRejected(ended) {
+                throw BeebeebIPCError.daemonRejected(ended)
+            } catch {
+                // Another reason says nothing of a share.
+            }
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw BeebeebIPCError.daemonRejected("not found")
+        }
+    }
+
+    /// The contents of an item at `destinationURL`, and the item they are the contents of. The item can get another
+    /// version while its contents are on their way: under that version the old contents would count as the new ones, stay
+    /// on disk, and be the base of the next save. Then they are fetched again.
+    func fetchContents(
+        of itemIdentifier: NSFileProviderItemIdentifier,
+        to destinationURL: URL,
+        cancellation: IPCCancellation,
+        onProgress: @escaping (Int64, Int64) -> Void
+    ) throws -> BeebeebProviderItem {
+        var asked = try itemToOpen(itemIdentifier, stagedAt: destinationURL, cancellation: cancellation)
+        for _ in 0..<3 {
+            try hydrateFile(
+                itemIdentifier: itemIdentifier,
+                destinationURL: destinationURL,
+                cancellation: cancellation,
+                onProgress: onProgress
+            )
+            let now = try itemToOpen(itemIdentifier, stagedAt: destinationURL, cancellation: cancellation)
+            if Self.contentsVersion(now) == Self.contentsVersion(asked) {
+                return now
+            }
+            try? FileManager.default.removeItem(at: destinationURL)
+            asked = now
+        }
+        throw BeebeebIPCError.invalidResponse("The file changed while it was downloaded.")
+    }
+
+    /// The version of an item's contents, without the hash that is added to it (`{version}:{hash}`) once they are known. A
+    /// save made on this Mac is named by its own write (`{version}:w{write}`) and stays whole: the version before it and the
+    /// save after it have the same number, and other contents.
+    static func contentsVersion(_ item: BeebeebProviderItem) -> String? {
+        guard let version = item.contentVersion ?? item.versionIdentifier else { return nil }
+        let number = version.prefix { $0 != ":" }
+        if version.dropFirst(number.count).hasPrefix(":w") { return version }
+        return Int64(number) == nil ? version : String(number)
     }
 
     /// Task 1684: the request is built by `IPCWriteRequest` (IPCFraming.swift),
@@ -501,10 +635,13 @@ final class XPCBridge {
 
     func queueDeleteItem(
         itemIdentifier: NSFileProviderItemIdentifier,
-        baseVersionIdentifier: String?
+        baseVersionIdentifier: String?,
+        forGood: Bool
     ) throws -> WriteQueueResult {
         var payload: [String: Any] = [
             "file_id": itemIdentifier.rawValue,
+            // Only then may the app let go of a file the account never had: in the Trash it can still be put back.
+            "for_good": forGood,
         ]
         if let baseVersionIdentifier {
             payload["base_version_identifier"] = baseVersionIdentifier
@@ -578,7 +715,7 @@ final class XPCBridge {
     /// and nil for deletions.
     struct DaemonChange {
         let fileID: String
-        /// created | modified | deleted | reparented
+        /// created | modified | deleted | reparented | kept
         let kind: String
         let oldParentID: String?
         let newParentID: String?
@@ -596,16 +733,36 @@ final class XPCBridge {
     /// after `sinceAnchor` (nil = from the retained beginning). The reply
     /// carries the anchor to persist; paging stops when the reply's anchor
     /// equals the request's.
-    func listChanges(sinceAnchor: String?, limit: Int) throws -> ChangesPage {
+    func listChanges(sinceAnchor: String?, limit: Int, workingSet: Bool = false) throws -> ChangesPage {
+        let response = try sendRequest(
+            Self.changesRequest(sinceAnchor: sinceAnchor, limit: limit, workingSet: workingSet)
+        )
+        if let error = response["Error"] as? [String: Any] {
+            throw BeebeebIPCError.answered(error, otherwise: "change enumeration failed")
+        }
+        // An answer without changes in it is not "nothing changed": the system would never ask for them again.
+        guard response["FileProviderChanges"] is [String: Any] else {
+            throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderChanges")
+        }
+        return Self.decodeChanges(response)
+    }
+
+    /// `workingSet`: the question Finder follows the account by. The app notes from where it is asked. An app of an
+    /// earlier version does not read the field.
+    static func changesRequest(sinceAnchor: String?, limit: Int, workingSet: Bool) -> [String: Any] {
         var payload: [String: Any] = ["limit": limit]
         if let sinceAnchor {
             payload["since_anchor"] = sinceAnchor
         }
-        let response = try sendRequest(["ListChanges": payload])
-        if let error = response["Error"] as? [String: Any] {
-            throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "change enumeration failed")
+        if workingSet {
+            payload["working_set"] = true
         }
-        return Self.decodeChanges(response)
+        return ["ListChanges": payload]
+    }
+
+    /// The daemon is from before the request: it does not know its name (the words of its JSON reader).
+    static func isUnknownRequest(_ error: [String: Any]) -> Bool {
+        (error["message"] as? String)?.hasPrefix("unknown variant") == true
     }
 
     /// The `FileProviderChanges` payload decoder, internal so the framing
@@ -634,7 +791,7 @@ final class XPCBridge {
     func syncAnchor() throws -> String? {
         let response = try sendRequest(["GetSyncAnchor": [String: Any]()])
         if let error = response["Error"] as? [String: Any] {
-            throw BeebeebIPCError.daemonRejected(error["message"] as? String ?? "anchor lookup failed")
+            throw BeebeebIPCError.answered(error, otherwise: "anchor lookup failed")
         }
         guard let payload = response["FileProviderSyncAnchor"] as? [String: Any] else {
             throw BeebeebIPCError.invalidResponse("daemon response did not include FileProviderSyncAnchor")
@@ -657,6 +814,10 @@ final class XPCBridge {
         guard let identifier = dictionary["identifier"] as? String,
               let parentIdentifier = dictionary["parent_identifier"] as? String,
               let filename = dictionary["filename"] as? String,
+              // mac-258: a row without a name (it did not decrypt) is never handed to the system:
+              // an item without a filename is a fault there, and the system stops the extension
+              // (mac-255, `__FILEPROVIDER_BAD_ITEM_MISSING_FILENAME__`), failing every call in flight.
+              !filename.isEmpty,
               let kindRaw = dictionary["kind"] as? String,
               let kind = BeebeebItemKind(rawValue: kindRaw),
               let status = dictionary["status"] as? String else {
@@ -689,13 +850,16 @@ final class XPCBridge {
             metadataVersion: dictionary["metadata_version"] as? String,
             pinned: (dictionary["pinned"] as? NSNumber)?.boolValue ?? false,
             addedBySomeoneElse: (dictionary["added_by_someone_else"] as? NSNumber)?.boolValue ?? false,
+            fromAShare: (dictionary["from_a_share"] as? NSNumber)?.boolValue ?? false,
+            knownSHA256: dictionary["known_sha256"] as? String,
             // LD-0113: present only on a protected item (an older daemon sends none).
             isProtected: (dictionary["protected"] as? NSNumber)?.boolValue ?? false,
             protectedReason: dictionary["protected_reason"] as? String,
             protectedRenameReason: dictionary["protected_rename_reason"] as? String,
             protectedMoveReason: dictionary["protected_move_reason"] as? String,
             protectedWriteReason: dictionary["protected_write_reason"] as? String,
-            readOnlyBadge: (dictionary["read_only_badge"] as? NSNumber)?.boolValue ?? false
+            readOnlyBadge: (dictionary["read_only_badge"] as? NSNumber)?.boolValue ?? false,
+            sendTrouble: dictionary["send_trouble"] as? String
         )
     }
 
@@ -844,5 +1008,167 @@ final class TransientErrorTracker: @unchecked Sendable {
         let error = pending
         pending = nil
         return error
+    }
+
+    /// Task 1698: after a successful operation, tell the system that the
+    /// previously reported transient error (if any) is resolved. Best-effort:
+    /// the signal only cancels throttling; a failure to send it is harmless.
+    func resolve(in domain: NSFileProviderDomain) {
+        guard let pending = takePending() else {
+            return
+        }
+        NSFileProviderManager(for: domain)?.signalErrorResolved(pending) { error in
+            if let error {
+                ExtensionLog.signalErrorResolvedFailed(error)
+            }
+        }
+    }
+}
+
+/// The folders the system is taking the pages of. The app gives a folder by its ids and the system gets it by name, so one
+/// list is kept while its pages are taken, instead of read, sent and sorted again for each of them (a folder of 26,000
+/// items has more than a hundred).
+/// No page is given without the app: each asks it for its place in the change log first. When something changed in the
+/// folder since the list was read, or the list was let go of, the folder is listed again and the pages go on after the last
+/// item given.
+final class ListedPages: @unchecked Sendable {
+    struct Page {
+        let items: ArraySlice<BeebeebProviderItem>
+        /// The token of the next page; nil: this was the last.
+        let next: String?
+    }
+
+    private struct List {
+        let container: NSFileProviderItemIdentifier
+        let items: [BeebeebProviderItem]
+        /// The app's place in its change log just before the list was read; nil: the log is empty.
+        let anchor: String?
+        let use: Int
+    }
+
+    static let tokenPrefix = "beebeeb-page:"
+    /// A longer identifier is left out of a token: the system takes at most 500 bytes.
+    private static let mostIdentifierBytes = 200
+    /// The system asks for the next page at once: a list it does not take a page of for this long is let go.
+    private static let unusedSeconds = 5.0
+    private static let mostLists = 4
+
+    private let lock = NSLock()
+    private var lists: [String: List] = [:]
+    private var uses = 0
+
+    /// The page of `container` from `offset` in the list a token names (`id` nil: a first page, or a token of an earlier
+    /// version, which starts over: the system takes an item it was given before as the same one). `last` is the identifier
+    /// of the last item given, as the token names it.
+    func page(
+        of container: NSFileProviderItemIdentifier,
+        from offset: Int,
+        in id: String?,
+        after last: String?,
+        size: Int,
+        anchor: () throws -> String?,
+        changedSince: (String) throws -> Bool,
+        read: () throws -> [BeebeebProviderItem]
+    ) throws -> Page {
+        let kept = id.flatMap { list($0, of: container) }
+        let now: String?
+        do {
+            now = try anchor()
+        } catch {
+            letGoOfAll()
+            throw error
+        }
+        if let id, let kept, kept.anchor == now || kept.anchor.map({ (try? changedSince($0)) ?? true }) == false {
+            return give(kept.items, from: offset, size: size, id: id, container: container, anchor: now)
+        }
+        let items = Self.sorted(try read())
+        let start: Int
+        if let kept, offset > 0, offset <= kept.items.count {
+            start = Self.place(after: kept.items[offset - 1], in: items)
+        } else if id != nil {
+            start = Self.place(after: last, before: offset, size: size, in: items)
+        } else {
+            start = 0
+        }
+        return give(
+            items, from: start, size: size, id: String(UUID().uuidString.prefix(8)), container: container, anchor: now
+        )
+    }
+
+    private func give(
+        _ items: [BeebeebProviderItem],
+        from offset: Int,
+        size: Int,
+        id: String,
+        container: NSFileProviderItemIdentifier,
+        anchor: String?
+    ) -> Page {
+        let start = min(offset, items.count)
+        let end = min(start + size, items.count)
+        lock.lock()
+        defer { lock.unlock() }
+        guard end < items.count else {
+            lists[id] = nil
+            return Page(items: items[start..<end], next: nil)
+        }
+        uses += 1
+        let use = uses
+        lists[id] = List(container: container, items: items, anchor: anchor, use: use)
+        if lists.count > Self.mostLists, let oldest = lists.min(by: { $0.value.use < $1.value.use })?.key {
+            lists[oldest] = nil
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.unusedSeconds) { [weak self] in
+            self?.letGo(id, unusedSince: use)
+        }
+        var token = "\(Self.tokenPrefix)\(end):\(id)"
+        let last = items[end - 1].identifier
+        if last.utf8.count <= Self.mostIdentifierBytes {
+            token += ":\(last)"
+        }
+        return Page(items: items[start..<end], next: token)
+    }
+
+    private func list(_ id: String, of container: NSFileProviderItemIdentifier) -> List? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lists[id].flatMap { $0.container == container ? $0 : nil }
+    }
+
+    private func letGo(_ id: String, unusedSince use: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        if lists[id]?.use == use {
+            lists[id] = nil
+        }
+    }
+
+    private func letGoOfAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        lists = [:]
+    }
+
+    /// By name, then by identifier: every listing of a folder has the same order, so the pages of one list never overlap.
+    private static func sorted(_ items: [BeebeebProviderItem]) -> [BeebeebProviderItem] {
+        items.map { (name: $0.filename.lowercased(), item: $0) }
+            .sorted { ($0.name, $0.item.identifier) < ($1.name, $1.item.identifier) }
+            .map { $0.item }
+    }
+
+    private static func place(after last: BeebeebProviderItem, in items: [BeebeebProviderItem]) -> Int {
+        let given = (last.filename.lowercased(), last.identifier)
+        return items.firstIndex { ($0.filename.lowercased(), $0.identifier) > given } ?? items.count
+    }
+
+    /// The place to go on at when the list before is not kept: after the item named `last`, when it does not stand later
+    /// than it did. Else half a page before `offset`: an item that is given twice is the same one for the system, one that
+    /// is passed over is missing.
+    private static func place(
+        after last: String?, before offset: Int, size: Int, in items: [BeebeebProviderItem]
+    ) -> Int {
+        if let last, let index = items.firstIndex(where: { $0.identifier == last }), index + 1 <= offset {
+            return index + 1
+        }
+        return max(0, offset - size / 2)
     }
 }

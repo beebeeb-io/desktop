@@ -20,15 +20,19 @@
 //    scoped to Windows.
 //
 // Usage:
-//   node scripts/release-channel-checks.mjs notes <version> <channel> [RELEASE_NOTES.md]
+//   node scripts/release-channel-checks.mjs notes <version> <channel> [RELEASE_NOTES.md] [--no-macos] [--ready]
+//     (--ready: the notes are final, so an open lead marker or missing test counts are errors too)
 //   node scripts/release-channel-checks.mjs delivery
+//     (DESKTOP_STABLE_MANIFEST_URL / DESKTOP_LATEST_RELEASE_API override the two endpoints; the tests use them)
 
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 export const CHANNELS = ['alpha', 'beta', 'stable']
-export const STABLE_MANIFEST_URL = 'https://releases.beebeeb.io/desktop/latest.json'
-export const LATEST_RELEASE_API = 'https://api.github.com/repos/beebeeb-io/desktop/releases/latest'
+export const STABLE_MANIFEST_URL =
+  process.env.DESKTOP_STABLE_MANIFEST_URL || 'https://releases.beebeeb.io/desktop/latest.json'
+export const LATEST_RELEASE_API =
+  process.env.DESKTOP_LATEST_RELEASE_API || 'https://api.github.com/repos/beebeeb-io/desktop/releases/latest'
 
 // An unconditional promise of automatic delivery to existing installs. Only the
 // stable manifest reaches every existing install, so only a release whose first
@@ -52,20 +56,6 @@ export const MACOS_NOT_IN_RELEASE_LINE =
 
 // A sentence about delivering the release to existing installs (hyphen variants included).
 const DELIVERY_WORDS = /\b(?:in[-\u2010\u2011 ]?app|(?:auto[-\u2010\u2011 ]?)?updat(?:e|er|es|ed|ing)|automatically)\b/i
-
-// A line of the notes that the lead still has to fill before the release: `<!-- lead: ... -->`. HTML
-// comments are invisible on the release page, so a note left like this ships an evidence line
-// that says nothing ("- Test suite:"). `notes` fails while one remains.
-const LEAD_MARKER = /<!--\s*lead\s*:[\s\S]*?(?:-->|(?![\s\S]))/gi
-
-// The open lead markers of the notes, each as "line N: <its first words>".
-export function openLeadMarkers(notes) {
-  return [...notes.matchAll(LEAD_MARKER)].map((match) => {
-    const line = notes.slice(0, match.index).split('\n').length
-    const text = collapse(match[0].replace(/^<!--\s*/, '').replace(/\s*-->$/, ''))
-    return `line ${line}: ${text.length > 80 ? `${text.slice(0, 80)}...` : text}`
-  })
-}
 
 function collapse(text) {
   return text.replace(/\s+/g, ' ').trim()
@@ -133,13 +123,6 @@ export function validateReleaseNotes(notes, version, channel, options = {}) {
     }
   }
 
-  const markers = openLeadMarkers(notes)
-  if (markers.length > 0) {
-    errors.push(
-      `RELEASE_NOTES.md still holds ${markers.length} line(s) the lead has to fill before a release ("<!-- lead: ... -->"): ${markers.join('; ')}. Replace each with what was measured, or remove the item it belongs to.`,
-    )
-  }
-
   const section = installUpdateSection(notes)
   if (section === null) {
     errors.push(
@@ -161,14 +144,49 @@ export function validateReleaseNotes(notes, version, channel, options = {}) {
         `RELEASE_NOTES.md's Install / Update section must contain the macOS line, word for word: "${MAC_INSTALL_LINE}" On macOS the in-app update cannot install (task 2176).`,
       )
     }
-    for (const sentence of sentences(section)) {
-      if (macLine.includes(sentence) || !DELIVERY_WORDS.test(sentence)) continue
+  }
+
+  // LD-0077: in both modes a sentence about how existing installs get the release must name Windows
+  // only; the macOS lines themselves are exempt.
+  if (section !== null) {
+    const exempt = [collapse(MAC_INSTALL_LINE), collapse(MACOS_NOT_IN_RELEASE_LINE)]
+    // The not-in-this-release line may share a sentence with its neighbour ("... updater. macOS: not ...").
+    const notInReleaseRe = new RegExp(escapeRegExp(MACOS_NOT_IN_RELEASE_LINE).replace(/\s+/g, '\\s+'), 'g')
+    for (const sentence of sentences(section.replace(notInReleaseRe, '\n\n'))) {
+      if (exempt.some((line) => line.includes(sentence)) || !DELIVERY_WORDS.test(sentence)) continue
       if (!/\bwindows\b/i.test(sentence) || /\bmac(?:os)?\b/i.test(sentence)) {
         errors.push(
           `RELEASE_NOTES.md's Install / Update section says how existing installs get the release without scoping it to Windows ("${sentence}"). On macOS the in-app update cannot install (task 2176): name Windows only, and say what a Mac does with the macOS line from docs/RELEASING.md.`,
         )
       }
     }
+  }
+
+  return errors
+}
+
+/**
+ * What notes that are ready for a release must hold on top of validateReleaseNotes: no open lead
+ * marker, and real test counts. White space is collapsed first, so a count may span a hard wrap.
+ *
+ * @param {string} notes - File content.
+ * @returns {string[]} List of error messages; empty on success.
+ */
+export function validateReadyNotes(notes) {
+  const errors = []
+
+  notes.split('\n').forEach((line, index) => {
+    if (line.includes('<!-- lead:')) {
+      errors.push(`RELEASE_NOTES.md has unresolved lead markers: line ${index + 1}`)
+    }
+  })
+
+  const flat = collapse(notes)
+  if (!/(^|[^0-9])[1-9][0-9]* pass \/ 0 fail/.test(flat)) {
+    errors.push("RELEASE_NOTES.md carries no test counts ('<N> pass / 0 fail')")
+  }
+  if (!/test result: ok\. [1-9][0-9]* passed/.test(flat)) {
+    errors.push("RELEASE_NOTES.md carries no test counts ('test result: ok. <N> passed')")
   }
 
   return errors
@@ -203,24 +221,29 @@ async function fetchJson(url) {
   return res.json()
 }
 
+const NOTES_USAGE =
+  'usage: release-channel-checks.mjs notes <version> <channel> [notes-path] [--no-macos] [--ready]'
+
 async function main(argv) {
   const [command, ...rest] = argv
 
   if (command === 'notes') {
-    // Parse flags: --no-macos (Windows+Linux-only release; macOS follows in a later version).
+    // Parse flags: --no-macos (Windows+Linux-only release; macOS follows in a later version),
+    // --ready (the notes are final: validateReadyNotes counts too).
     const flags = rest.filter((a) => a.startsWith('--'))
     const positional = rest.filter((a) => !a.startsWith('--'))
     const noMacos = flags.includes('--no-macos')
-    const unknownFlags = flags.filter((f) => f !== '--no-macos')
+    const ready = flags.includes('--ready')
+    const unknownFlags = flags.filter((f) => f !== '--no-macos' && f !== '--ready')
     if (unknownFlags.length > 0) {
       console.error(`unknown flag(s): ${unknownFlags.join(' ')}`)
-      console.error('usage: release-channel-checks.mjs notes <version> <channel> [notes-path] [--no-macos]')
+      console.error(NOTES_USAGE)
       return 2
     }
 
     const [version, channel, notesPath = 'RELEASE_NOTES.md'] = positional
     if (!version || !channel) {
-      console.error('usage: release-channel-checks.mjs notes <version> <channel> [notes-path] [--no-macos]')
+      console.error(NOTES_USAGE)
       return 2
     }
     if (!fs.existsSync(notesPath)) {
@@ -229,7 +252,9 @@ async function main(argv) {
       )
       return 1
     }
-    const errors = validateReleaseNotes(fs.readFileSync(notesPath, 'utf8'), version, channel, { noMacos })
+    const notes = fs.readFileSync(notesPath, 'utf8')
+    const errors = validateReleaseNotes(notes, version, channel, { noMacos })
+    if (ready) errors.push(...validateReadyNotes(notes))
     for (const error of errors) console.error(`::error file=${notesPath}::${error}`)
     if (errors.length === 0) console.log(`release notes OK: ${version} on ${channel}${noMacos ? ' (windows+linux only, macOS follows)' : ''}`)
     return errors.length === 0 ? 0 : 1

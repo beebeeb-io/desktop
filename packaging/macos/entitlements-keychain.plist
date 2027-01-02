@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  entitlements.plist plus the Keychain groups of the app: its own (the first one, where an item goes that names no
+  group) and the one the Beebeeb apps on this Mac share. Restricted entitlements: macOS stops an app at its start
+  when it names a group its provisioning profile does not allow, so scripts/macos/sign-app.sh signs with this file
+  only when a profile is embedded and the bundle id is the real app's, and scripts/macos/preflight.sh checks the
+  profile. A local build and the test app keep entitlements.plist.
+
+  Every other key is entitlements.plist's; change both files together. The team id is written out: the signing
+  script fills in no variable. The File Provider extension names no group.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.application-identifier</key>
+    <string>R8352WDJJR.io.beebeeb.app</string>
+    <key>com.apple.developer.team-identifier</key>
+    <string>R8352WDJJR</string>
+    <key>keychain-access-groups</key>
+    <array>
+        <string>R8352WDJJR.io.beebeeb.app</string>
+        <string>R8352WDJJR.io.beebeeb.shared</string>
+    </array>
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>R8352WDJJR.io.beebeeb.app.fileprovider</string>
+    </array>
+    <key>com.apple.security.files.user-selected.read-write</key>
+    <true/>
+    <key>com.apple.security.files.downloads.read-write</key>
+    <true/>
+    <key>com.apple.security.files.bookmarks.app-scope</key>
+    <true/>
+    <key>com.apple.security.print</key>
+    <true/>
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <key>com.apple.security.network.server</key>
+    <true/>
+</dict>
+</plist>

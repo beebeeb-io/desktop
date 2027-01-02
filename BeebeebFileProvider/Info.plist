@@ -2,8 +2,6 @@
 <!--
   Info.plist for the BeebeebFileProvider extension target.
 
-  Spec: docs/superpowers/plans/2026-05-07-desktop-sync-client.md Phase 2 Task 5.
-
   Wired into Xcode by:
     1. Adding "BeebeebFileProvider" as a File Provider Extension target
     2. Pointing its Info.plist build setting at this file
@@ -15,7 +13,7 @@
   The CFBundleVersion / CFBundleShortVersionString are deliberately the
   same as the parent app's so the extension is signed and updated as a
   unit. Keep the bundle id paired with the stable domain identifier in
-  src-tauri/macos/FileProviderBridge.m (BeebeebDomainIdentifier; the Swift
+  packaging/macos/FileProviderBridge.m (BeebeebDomainIdentifier; the Swift
   DomainRegistration.swift was retired in task 1697); changing either
   after public release needs a Finder-domain migration plan.
 -->

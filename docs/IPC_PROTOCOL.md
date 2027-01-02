@@ -1,23 +1,22 @@
 # Daemon IPC protocol (Unix socket)
 
 Task 1670 issue 3. This is the contract between the desktop daemon
-(`src-tauri/src/ipc_socket.rs`) and its socket clients: the macOS File Provider
-extension (`BeebeebFileProvider/XPCBridge.swift`) and the Rust readiness probe
-(`wait_for_file_provider_ipc_ready`). The Linux FUSE prototype (`src-tauri/src/linux_fuse`)
-does not use this socket. Unix sockets do not exist on Windows, where Cloud Files runs
+(`crates/beebeeb-engine/src/ipc_socket.rs`) and its socket client: the macOS File Provider
+extension (`BeebeebFileProvider/XPCBridge.swift`). The 0.8.x Tauri shell also had a Rust
+readiness probe (`wait_for_file_provider_ipc_ready`); it went with that shell. The Linux FUSE
+prototype (`crates/beebeeb-engine/src/linux_fuse`) does not use this socket. Unix sockets do not exist on Windows, where Cloud Files runs
 in-process.
 
 Implementations that must stay in step:
 
 | Half | File |
 | --- | --- |
-| Rust framing | `src-tauri/src/ipc_frame.rs` |
-| Rust server | `src-tauri/src/ipc_socket.rs` (`handle_connection`, `hydrate_over_ipc`) |
+| Rust framing | `crates/beebeeb-engine/src/ipc_frame.rs` |
+| Rust server | `crates/beebeeb-engine/src/ipc_socket.rs` and `ipc_socket/` (`handle_connection` in `server.rs`, `hydrate_over_ipc` in `hydrate.rs`) |
 | Swift framing + exchange | `BeebeebFileProvider/IPCFraming.swift` |
 | Swift caller | `BeebeebFileProvider/XPCBridge.swift` |
-| Write-queue idempotency (Rust) | `src-tauri/src/ipc_write_dedup.rs` (table), `dedup_write` in `ipc_socket.rs` |
+| Write-queue idempotency (Rust) | `crates/beebeeb-engine/src/ipc_write_dedup.rs` (table), `dedup_write` in `ipc_socket/write_path.rs` |
 | Write-queue idempotency (Swift) | `IPCWriteKey` / `IPCWriteRequest` in `BeebeebFileProvider/IPCFraming.swift` |
-| Readiness probe (Rust client) | `wait_for_file_provider_ipc_ready` in `src-tauri/src/lib.rs` |
 
 ## Framing
 
@@ -390,7 +389,8 @@ again, the old identifier no longer matches, and the write meets 409 and parks.
     so it can meet 409 and park `stale_base`: a false park, with its bytes kept.
 - **Immediate parks.** The 409 "stale base version for replacement upload" at
   `init` parks a File Provider upload at once: the server's version only grows.
-  A staged copy that is gone (`NotFound`) parks it `payload_missing` at once. Any
+  A staged copy that is gone (`NotFound`) parks it `payload_missing` at once; one whose bytes are not the ones that
+  were staged (its recorded hash) parks it `payload_damaged`, and nothing of it is completed on the server. Any
   other error reading the copy retries, with a fixed text and no path.
 - **A failure that waiting or the person can cure never parks a File Provider
   upload** (spec §8.4, final review). Decided by the error's type and kind
@@ -575,10 +575,26 @@ which has no content to modify, so a second server folder appears.
   nothing. The extension reports `cannotSynchronize`: the system shows an error,
   keeps the edit on disk and backs off. It is never `NoSuchItem`, which would
   make the system delete the item on disk.
-- A name Finder writes for itself (`.DS_Store`, `~$…`, `….tmp` and the like) is
-  answered `Ignored` before that check, whatever its id.
+- A create under a name that is never sent is answered `Ignored`
+  (`engine_bridge/ignored_names.rs`; on a Mac only what the system, Office and
+  LibreOffice make for themselves: `.DS_Store`, `._…`, `Icon\r`, `~$…`,
+  `.~lock.…#`). The extension completes it with `excludedFromSync`: the system
+  keeps the file or folder on disk, sends one delete for it (an unknown id: a
+  success), and creates it again when its metadata changes, a rename included.
+- A modify is never `Ignored`, whatever the name: the item is in the account, so
+  the rename or the edit is queued. An app from another build may still answer
+  so; the extension then reports `cannotSynchronize`, which keeps the item and
+  its change on disk, and never `excludedFromSync`, whose delete would name the
+  account's item.
+- On a Mac a create or modify under an unfinished name (`….crdownload`, `….part`, `….tmp`,
+  `….temp`, `….swp`, `….swo`, `…~`) is an ordinary write that waits in the queue
+  until a minute passed without a newer one, at most half an hour for a file the
+  account does not have yet and four hours for one it has. A newer one
+  takes its place, also when the earlier one was refused for space or found no
+  connection; a rename or a move of the file, or a trash of it or of a folder
+  above it, ends the wait (`state_db/settling.rs`).
 - A delete of an unknown id stays an idempotent success (see "Trash semantics").
-- No create or modify reply carries `item: None` unless the write was ignored. A
+- No create or modify reply carries `item: None` unless it is an ignored create. A
   queued create or modify whose row cannot be read back answers `Error`
   (`row_unreadable`). The write stays queued and uploads; the message says the
   change will upload and that Finder shows an error on the item until the file
@@ -711,7 +727,8 @@ never knew).
 | Branch | Item returned | `shouldFetchContent` |
 | --- | --- | --- |
 | queued, with an item | the item as the daemon describes it: its content version is the write's token | false |
-| ignored (a temporary Finder item the daemon does not sync) | none | false |
+| an ignored create (a name the daemon never sends) | none, with the `excludedFromSync` error: the item stays on disk, not synced | false |
+| a modify an app from another build answers as ignored | none, with the `cannotSynchronize` error: the item and its change stay on disk | false |
 | queued, but the daemon sent no item | never a nil item: the transient `serverUnreachable` error, so the system retries and keeps the item on disk. The daemon itself answers `Error` (`row_unreadable`) instead of such a reply | n/a |
 
 ~~The item in a reply describes the bytes the system holds: its content version is
@@ -764,7 +781,7 @@ parked op stops logging.
 
 | Event | Line (`warn!` unless noted) | Fields |
 | --- | --- | --- |
-| a create, modify or delete the daemon refused | `Finder write refused` | `op`, `reason`: a staging category (`malformed_path`, `traversal`, `outside_staging`, …), `contents_not_a_file`, `engine_stopping`, `write_policy`, `malformed_request`, `io`, `database`, `other`; `unknown_item` (with `id`, or `id_kind`); `staging_root_unavailable` (the reply is `WriteRetryLater`); `staged_copy_gone` (an engine-start sweep removed the accept's staged copy before it committed; nothing queued, the reply is `WriteRetryLater`); `row_unreadable` (a queued create or modify whose row cannot be read back; added during implementation, beyond the spec's original table); (fix round 12) `in_trash` (a content save of an item in the trash; nothing queued, the reply is `Error`) — lead, 2026-10-11 (final review); `accepts_closed` (a sign-out closed Finder accepts after its engine stop; nothing queued for a save, a rename or move, a folder create or a delete, and the reply is `WriteRetryLater`) — lane for the lead, 2026-10-19 (1887) |
+| a create, modify or delete the daemon refused | `Finder write refused` | `op`, `reason`: a staging category (`malformed_path`, `traversal`, `outside_staging`, …), `contents_not_a_file`, `engine_stopping` (the reply is `WriteRetryLater`), `write_policy`, `malformed_request`, `io`, `database`, `other`; `unknown_item` (with `id`, or `id_kind`); `staging_root_unavailable` (the reply is `WriteRetryLater`); `staged_copy_gone` (an engine-start sweep removed the accept's staged copy before it committed; nothing queued, the reply is `WriteRetryLater`); `row_unreadable` (a queued create or modify whose row cannot be read back; added during implementation, beyond the spec's original table); (fix round 12) `in_trash` (a content save of an item in the trash; nothing queued, the reply is `Error`) — lead, 2026-10-11 (final review); `accepts_closed` (a sign-out closed Finder accepts after its engine stop; nothing queued for a save, a rename or move, a folder create or a delete, and the reply is `WriteRetryLater`) — lane for the lead, 2026-10-19 (1887) |
 | an `init` refused with 409, retried | `upload refused by the server (409 Conflict); will retry` | `op_id`, `file_id`, `attempt`, `max_attempts`, `base_version`, `class` (`stale_base`, `in_progress`, `other`) |
 | a stale-base 409 that parks a File Provider upload at once | `upload refused by the server (409 Conflict); its base is stale, parked with its bytes kept in the queue` | the same, with `class` and `reason` `stale_base`; `attempt` is the attempt that was made (1 for a first try) |
 | a 409 that uses up an op's attempts | `upload refused by the server (409 Conflict); attempts used up, parked with its bytes kept in the queue` | the same; `reason="stale_base"` only for that class |
@@ -807,7 +824,8 @@ path, a file name or an error's text is never logged. ~~`extension_log_pin`
 (`src-tauri/src`) fails on any other log call in the extension and on a public
 value outside that set.~~ — lead, 2026-10-11 (device fix round)
 
-What the pin checks, exactly: `extension_log_pin` (`src-tauri/src`) reads every
+What the pin checks, exactly: `extension_log_pin` (0.8.x; ported to
+`crates/beebeeb-engine/tests/file_provider_source_pins.rs`, module `extension_log`) reads every
 `BeebeebFileProvider/*.swift`, skipping lines that begin with `//`, and fails
 when: any file calls `NSLog`, `NSLogv`, `os_log`, `print` or `debugPrint`, bare
 or qualified by a module (`Foundation.`, `Swift.`, `os.`, `OSLog.`); a file
@@ -851,7 +869,18 @@ error. No error message ever contains raw reply bytes.
 | `template_identifier` | string, optional | the template's `itemIdentifier`, the item the deletion was for; sent only when `deletion_conflicted` is true |
 | `template_content_version` | string, optional | the template's `itemVersion.contentVersion`, decoded as a modify's base is; sent only when `deletion_conflicted` is true |
 
-All three are `#[serde(default)]`: an older daemon ignores them and keeps the
+`QueueFinderModify` also says what the person changed:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name_changed` | bool, optional | `changedFields` has the filename; `false`: the app keeps the name it has, `filename` is only what the system last knew |
+| `parent_changed` | bool, optional | the same for the parent and `parent_id` |
+
+A rename or move without contents gives the item its new place in the app's list in the same transaction that queues
+the change, so the reply names it. When the item cannot go there (the folder is gone, in the Trash, or inside the item
+itself) nothing is queued and the reply names the place the item has; the system puts it back there.
+
+All of these are `#[serde(default)]`: an older daemon ignores them and keeps the
 ordinary create. An older extension never sends them, and the new daemon then
 treats the request as an ordinary create.
 
@@ -988,11 +1017,11 @@ requests serve it; all state lives in the daemon's state.db (tables
 `fp_changes`, `fp_sync_anchor`, `fp_materialized`), so it survives extension
 process death and daemon restarts.
 
-### `ListChanges { since_anchor?, limit? }`
+### `ListChanges { since_anchor?, limit?, working_set? }`
 
 Returns `FileProviderChanges { changes: [...], next_anchor: string|null }`.
 Each change row: `{ file_id, kind, old_parent_id, new_parent_id, item? }` —
-`kind` is `created | modified | deleted | reparented`; `item` is the FULL
+`kind` is `created | modified | deleted | reparented | kept`; `item` is the FULL
 `FileProviderItemPayload` for live rows (the replica can call `didUpdateItems`
 without a second round-trip), absent for deletions and for rows that vanished
 since the change was recorded. Paged: at most `limit` (clamped 1..100,
@@ -1002,12 +1031,42 @@ window. The anchor is the change-log rowid in decimal ASCII — strictly
 ascending, ≤ 500 bytes for any realistic history (Apple caps anchors and page
 tokens at 500 bytes).
 
+`working_set` is true for the changes of the working set only, the question the
+system follows the account by; a folder's own question leaves it out. The daemon
+notes its `since_anchor` as what the system has read and keeps the lines after
+it, at most 100,000. For an anchor from before a line that was dropped it
+answers `sync anchor expired: ... (expired)`, and the system lists again.
+
+After a rebuilt `state.db`, until the account's first list is in, every read
+answers `the engine could not answer; try again` and every write
+`WriteRetryLater`: the system keeps what it has and asks again.
+
+`kept`: whether the item is kept on this Mac changed, on or off (or it is a
+folder the system must know for a kept file in it). The extension reports it in
+the working set whatever folder it is in; every other change of an item that is
+not kept passes the materialized-set filter.
+
+The extension reports one page per `enumerateChanges` call, with that page's
+anchor and `moreComing: true` until the log is at its end.
+
+Parents in a change row (fix-all 2, item 12): `new_parent_id` is the folder the
+item is in when the change was logged (`null`: the top level; for a `deleted`
+row, the folder it was deleted from). `old_parent_id` is the folder a MOVE left
+where the writer knew it: a folder's id, or the File Provider's own name for the
+root container, `NSFileProviderRootContainerItemIdentifier`, for a move out of the
+top level (the window's own move, a Finder save that moves, a move made on another
+device and applied by the pull). A plain `null` means "no parent known" (a new row
+is logged before its parent is written), never "the top level": the extension's
+materialized-set filter reads the root container's name as always held, so a move
+out of the top into a folder the system never listed is reported, and the root
+container's own change enumeration sees the item leave.
+
 An unparseable `since_anchor` (a cursor the log no longer contains) is an
 `Error` reply — the replica answers with `NSFileProviderError.syncAnchorExpired`
 so the SYSTEM drops its caches and does a full re-enumeration; it never
 silently restarts at 0, which would double-deliver.
 
-### `GetSyncAnchor` → `FileProviderSyncAnchor { anchor: string|null }`
+### `GetSyncAnchor {}` → `FileProviderSyncAnchor { anchor: string|null }`
 
 The daemon's persistent cursor, served to `currentSyncAnchor`. The Swift side
 persists it in the App Group (`fileprovider-state.json`) for crash recovery
@@ -1033,22 +1092,76 @@ row it resets). Windows-only reconciliation writes (`reconcile_os_state`,
 `finish_windows_signout`) are deliberately NOT wired — the change log is FPFS
 machinery and Windows refreshes placeholders natively.
 
+## The folder "Shared with me"
+
+Finder has one root: the person's own files and, while something is shared with
+them, the folder "Shared with me" (id `namespace:shared_with_me`). What is in it
+can be looked at, opened and copied out, never changed. The folder has no row;
+the mark `fp_shared` in `sync_state` says whether Finder has it, and every
+answer below reads that mark (`ipc_socket/shared_items.rs`).
+
+| request | with the folder | without it |
+| --- | --- | --- |
+| `ListFileProviderItems`, the root | the folder is one of the items | the person's own items only |
+| `ListFileProviderItems`, `namespace:shared_with_me` | the shared items with no parent | empty |
+| `GetFileStatus`, `namespace:shared_with_me` | the folder | `not found` |
+| `GetFileStatus`, a shared item | the item; one with no parent has the folder as its parent | `not found` |
+| `ListChanges`, a line about the folder | the folder rides along, also on a `deleted` line: what is there now counts | `deleted` |
+| `ListChanges`, a line about a shared item | the item rides along, also on a `deleted` line of one that is back | the line without an item, which the extension skips |
+
+A shared item on its way to its owner's Trash is `not found`, `deleted` in the
+change feed, and never in this Mac's Trash. An own item at the top that is called
+like the folder is shown with the end of its id behind its name; that name is
+never sent.
+
+`from_a_share` on the item payload: the item is somebody else's, or new in a
+folder of theirs. It is `false` for the folder itself and for own items; absent
+reads as `false`. Such an item has the right to be read and nothing else, and
+`protected` with its reasons carries the words for what is refused. The extension
+marks the copy it hands over as a download, and never sends the contents of a
+replayed one. `known_sha256` is there only for a shared file whose current
+version this Mac fetched; the extension compares a replayed copy with it.
+`send_trouble` says why a file is not sent: `no_room`, `account`, `stopped` or
+`only_here` (the account does not have it as it is here; the system must keep the
+copy); it is absent while nothing is wrong, and then the metadata version has no
+word in front.
+
+Switched off: `finder_shows_shared = false` in the app's settings file
+(`desktop.toml`; the default is `true`, and it is not on the Settings page). The
+folder and what is in it leave Finder at the next tick, own items get their names
+back, and no row and nothing on the server changes. `true` brings it back.
+
 ## Trash semantics (task 1698 — ruling: full trash sync)
 
 Ruling: `.claude/tasks/decisions/finder-trash-full-sync.md` (recorded BEFORE
-the code). Trash is a SYSTEM container outside the 1701 single-root ruling;
+the code). Trash is a SYSTEM container, not a part of the one root;
 `supportsSyncingTrash` stays ON (default YES, now also set explicitly when the
 domain is registered).
 
 ### Containers
 
-`ListFileProviderItems` accepts three container families now:
+`ListFileProviderItems` accepts four container families:
 
 | container | listing |
 | --- | --- |
-| root (`NSFileProviderRootContainerItemIdentifier` / `__fp_root__` / empty / `rootContainer`) | ~~the real top-level tree, EXCLUDING `Trashing` rows~~ the rows with no parent (`parent_id` NULL) and a name, in the person's own namespace, EXCLUDING `Trashing` rows. The path does not decide it (spec §7.2, placement) — lead, 2026-10-11 (final review) |
-| the trash container (`NSFileProviderTrashContainerItemIdentifier` / `trashContainer`) | the trash view: `Trashing` rows that are TOP of trash |
+| root (`NSFileProviderRootContainerItemIdentifier` / `__fp_root__` / empty / `rootContainer`) | ~~the real top-level tree, EXCLUDING `Trashing` rows~~ the rows with no parent (`parent_id` NULL) and a name, in the person's own namespace, EXCLUDING `Trashing` rows, and the folder "Shared with me" while Finder has it. The path does not decide it (spec §7.2, placement) — lead, 2026-10-11 (final review) |
+| the trash container (`NSFileProviderTrashContainerItemIdentifier` / `trashContainer`) | the trash view: `Trashing` rows that are TOP of trash, own items only |
+| `namespace:shared_with_me` | the shared items with no parent, while Finder has the folder; else empty |
 | a real folder id | children by contract parent; `Trashing` children only when the folder ITSELF is trashed (trash-view content) |
+
+A listing can be asked in parts:
+
+| field | in | meaning |
+| --- | --- | --- |
+| `after` (optional) | request | the last id of the part before; absent: from the start |
+| `limit` (optional) | request | at most this many rows are read for this answer (0 counts as 1); absent: the whole folder in one answer |
+| `next` (optional) | `FileProviderItems` | given as `after` it brings the next part; absent: this was the last |
+
+The rows go by id. The limit counts the rows that are read, before those that are
+no Finder item are left out: a part can hold fewer items than its limit, or none,
+and still have a `next`. The folder "Shared with me" comes with the root's last
+part. The extension asks for 10,000 rows at a time and gives the system a folder
+only when it has every part.
 
 A `Trashing` row is TOP of trash when its parent row is not itself
 `Trashing`; such rows are parented at the trash container in EVERY payload
@@ -1064,6 +1177,12 @@ new parent is the trash container. The extension maps that reparent to
 parks the row `Trashing` right after queueing the op — so the item leaves
 "Beebeeb" and appears in the trash view immediately, matching what the system
 just did in its own replica. Creating inside the trash container is refused.
+
+`QueueFinderDelete` carries `for_good` (0.9.5; absent means `false`): `true` only for a `deleteItem` whose base version
+says that the system knew the item as in the Trash (the Trash is emptied). A move to the Trash, and a `deleteItem` of a
+live item, put it in the Trash first. A file the account never had keeps its staged copy
+while it is in the Trash and can be put back; only a delete with `for_good` lets it go. Such an item is the only one in the
+Trash with the right to be deleted. A second delete of an item that is in the Trash already is answered `Ignored`.
 
 ### Server-side trash (ruling step 3)
 
@@ -1189,6 +1308,10 @@ so no plaintext ever crosses the socket.
 
 | Extension | Daemon | Behaviour |
 | --- | --- | --- |
+| old (before listings in parts) | new | It sends no `limit`, so it gets the whole folder in one answer without a `next`, as before. |
+| new | old (before listings in parts) | The old daemon ignores `after` and `limit` and answers with the whole folder; without a `next` the extension takes that one answer as the last. |
+| old (before `working_set`) | new | Nothing is noted: lines stay up to 100,000, and each start sends one signal. |
+| new | old (before `working_set`) | The old daemon ignores the field and answers as before. |
 | new | old | The old daemon replies with no delimiter and keeps the connection open, and answers a hydrate with the bare string `"Ok"`. `IPCFrameReader` accepts a buffer that is already one complete JSON value without waiting for a newline, and `IPCFraming.decodeReply` maps a bare `"Ok"` to `{"Ok":{}}`. The old daemon ignores the unknown `progress` field, so no progress is shown. |
 | new | old (before 1684) | The old daemon's `serde` ignores the unknown `request_id` field, so the request works and is simply not deduplicated (the pre-1684 behaviour). |
 | new | old (before 1697) | The old daemon answers `ListChanges` with `unknown variant` — an `Error` reply the replica surfaces as `finishEnumeratingWithError`, and `currentSyncAnchor` falls back to the persisted App Group copy. The old daemon ignores the new payload fields (`created_at`, `modified_at`, `child_item_count`, `content_version`, `metadata_version`), so listings work with no dates/counts. |
