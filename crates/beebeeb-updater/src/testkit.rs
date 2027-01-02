@@ -56,9 +56,9 @@ impl TestKey {
     }
 }
 
-pub const DARWIN_TARGET: &str = "darwin-aarch64";
+pub use crate::host::DARWIN_TARGET;
 
-/// A Mac's trust: the same, with the `darwin-aarch64` target alone.
+/// A Mac's trust: the same, with the target of this kind of Mac alone.
 pub fn darwin_trust(key: &TestKey) -> Trust {
     Trust {
         targets: vec![DARWIN_TARGET.to_string()],
@@ -67,7 +67,7 @@ pub fn darwin_trust(key: &TestKey) -> Trust {
 }
 
 pub fn darwin_artifact_name(version: &str) -> String {
-    format!("Beebeeb_{version}_aarch64.app.tar.gz")
+    format!("Beebeeb_{version}_universal.app.tar.gz")
 }
 
 pub fn darwin_artifact_url(version: &str) -> String {
@@ -150,7 +150,7 @@ impl Publish {
         }
     }
 
-    /// The release a Mac reads: `darwin-aarch64`, a `.app.tar.gz` under its own name.
+    /// The release a Mac reads: the entry of its own kind, a `.app.tar.gz` under its own name.
     pub fn for_darwin(channel: Channel, version: &str, artifact: Vec<u8>) -> Self {
         Self {
             url: darwin_artifact_url(version),
@@ -408,7 +408,7 @@ pub fn updater(key: &TestKey, installed: &str, staging: &Path, http: FakeHttp, s
     Updater::new(config, http, FakeClock(Cell::new(NOW)), store, FakeApply::default())
 }
 
-/// A Mac's install of `installed`: the `darwin-aarch64` trust, the same fakes.
+/// A Mac's install of `installed`: the Mac's trust, the same fakes.
 pub fn darwin_updater(key: &TestKey, installed: &str, staging: &Path, http: FakeHttp, store: MemStore) -> TestUpdater {
     let config = Config {
         trust: darwin_trust(key),

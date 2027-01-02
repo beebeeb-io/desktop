@@ -497,7 +497,8 @@ merge, so that every 0.8.x install passes through it, is the maintainers' decisi
   On stable the version to go back to must carry `starts-on.txt` with `stable`; 0.9.1 and 0.9.2 do not. So release one
   build with `starts_on=stable` to alpha or beta before the first version that goes to stable: that one is the way back.
   Without it, only a new, higher version replaces a bad stable one.
-- **The Mac entry.** A Windows publish keeps the channel's `darwin-aarch64` entry when it is of the same version. A
+- **The Mac entries.** From 0.9.13 on there is one app for both kinds of Mac: `darwin-aarch64` and `darwin-x86_64` name the
+  same file, `Beebeeb_<version>_universal.app.tar.gz`. A Windows publish keeps both when they are of the same version. A
   publish of **another** version, a withdrawal too, cannot: the updater refuses an entry whose file is of another
   version. Macs on that channel then have no build until `release-native-macos.yml` is run for the version that is now
   published. Run it straight after, and also for a withdrawal.

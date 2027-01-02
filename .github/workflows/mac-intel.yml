@@ -1,0 +1,179 @@
+name: Mac with an Intel processor
+
+# The Mac app is one app for both kinds of Mac (scripts/macos/build-universal.sh). "Desktop CI" tests it on Apple
+# silicon; this runs the same tests on a real Intel Mac, and starts the signed app of a release there.
+#
+#   push to release/desktop-<version>        the tests
+#   by hand, with a version                  the signed app of that version's GitHub release: before it is published to
+#                                            a channel. It is downloaded as people get it, and nothing is signed here.
+
+on:
+  push:
+    branches: ['release/desktop-*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Start the signed app of this release (for example 0.9.13)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-intel-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  tests:
+    name: Intel Mac, ${{ matrix.part }}
+    if: github.event_name == 'push'
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [engine, app, helpers]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+
+      - name: This is an Intel Mac
+        run: |
+          uname -m; sw_vers; sysctl -n machdep.cpu.brand_string hw.pagesize; df -h /
+          [[ "$(uname -m)" == x86_64 ]]
+
+      # Rune needs 1.99.1 (native/beebeeb-drive-rune/Cargo.toml).
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: 1.99.1
+          targets: aarch64-apple-darwin
+
+      - name: The engine's tests
+        if: matrix.part == 'engine'
+        working-directory: crates/beebeeb-engine
+        env:
+          TMPDIR: ${{ runner.temp }}/beebeeb-tmp
+          # The machine has 14 GB of disk: no debug information.
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          mkdir -p "$TMPDIR"
+          cargo test --locked --no-fail-fast
+
+      - name: The app's tests
+        if: matrix.part == 'app'
+        working-directory: native/beebeeb-drive-rune
+        env:
+          TMPDIR: ${{ runner.temp }}/beebeeb-tmp
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          mkdir -p "$TMPDIR"
+          bash ../../scripts/native-rune-test.sh "$RUNNER_TEMP/native-test.log" || status=$?
+          cat "$RUNNER_TEMP/native-test.log"
+          exit "${status:-0}"
+
+      # The Office helper's sandbox was measured on Apple silicon: these tests hold what it may and may not do, and
+      # open real documents in the confined helper.
+      - name: The Office helper, its sandbox, the updater and the install service
+        if: matrix.part == 'helpers'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          status=0
+          for crate in crates/beebeeb-office-sandbox native/beebeeb-office-render native/beebeeb-update-install; do
+            echo "== $crate"
+            (cd "$crate" && cargo test --locked --no-fail-fast) || status=1
+          done
+          (cd crates/beebeeb-updater && cargo test --locked --no-fail-fast --features net) || status=1
+          exit $status
+
+      - name: The Finder extension's socket, and the bundle
+        if: ${{ !cancelled() && matrix.part == 'helpers' }}
+        env:
+          IPC_FRAMING_TEST_OUT: ${{ runner.temp }}/ipc-framing-tests
+        run: |
+          bash scripts/test-ipc-framing.sh
+          bash scripts/tests/test-macos-bundle.sh
+
+  signed-app:
+    name: The signed app on ${{ matrix.os }}
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-26-intel]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download it, and let macOS judge it
+        env:
+          VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version"; exit 1; }
+          [[ "$(uname -m)" == x86_64 ]]
+          sw_vers
+          dmg="$RUNNER_TEMP/Beebeeb.dmg"
+          curl -fsSL --retry 5 -o "$dmg" "https://github.com/$REPO/releases/download/desktop-v$VERSION/Beebeeb_${VERSION}_universal.dmg"
+          xattr -w com.apple.quarantine "0083;00000000;Safari;" "$dmg"
+          spctl -a -vv -t install "$dmg"
+          mnt="$RUNNER_TEMP/dmg"; mkdir "$mnt"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt"
+          ditto "$mnt/Beebeeb.app" /Applications/Beebeeb.app
+          hdiutil detach "$mnt"
+          codesign --verify --deep --strict --verbose=2 /Applications/Beebeeb.app
+          spctl -a -vv /Applications/Beebeeb.app
+          scripts/macos/check-universal.sh /Applications/Beebeeb.app
+          [[ "$(plutil -extract CFBundleShortVersionString raw /Applications/Beebeeb.app/Contents/Info.plist)" == "$VERSION" ]]
+
+      - name: Start it, and see that it stays up
+        run: |
+          set -euo pipefail
+          # A person answers "downloaded from the internet" once; there is nobody here to do that.
+          xattr -dr com.apple.quarantine /Applications/Beebeeb.app
+          open -a /Applications/Beebeeb.app
+          for _ in $(seq 1 30); do pgrep -x beebeeb-drive >/dev/null && break; sleep 1; done
+          pid="$(pgrep -x beebeeb-drive)"
+          sleep 45
+          [[ "$(pgrep -x beebeeb-drive)" == "$pid" ]] || { echo "::error::the app did not stay up"; exit 1; }
+          ps -o pid,%cpu,rss,etime -p "$pid"
+          screencapture -x "$RUNNER_TEMP/app.png" || true
+
+      - name: macOS takes the Finder extension
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 30); do
+            found="$(pluginkit -m -v -i io.beebeeb.app.FileProvider || true)"
+            [[ "$found" == *BeebeebFileProvider* || "$found" == *io.beebeeb.app.FileProvider* ]] && break
+            sleep 2
+          done
+          echo "$found"
+          [[ "$found" == *io.beebeeb.app.FileProvider* ]]
+
+      - name: No crash
+        if: always()
+        run: |
+          shopt -s nullglob
+          reports=(~/Library/Logs/DiagnosticReports/*eebeeb* /Library/Logs/DiagnosticReports/*eebeeb*)
+          for report in "${reports[@]}"; do echo "== $report"; head -c 20000 "$report"; done
+          ((${#reports[@]} == 0))
+
+      - name: Keep the picture
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-app-${{ matrix.os }}
+          path: ${{ runner.temp }}/app.png
+          if-no-files-found: ignore

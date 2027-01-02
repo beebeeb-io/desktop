@@ -1190,7 +1190,7 @@ mod mac {
     }
 
     #[test]
-    fn a_manifest_with_darwin_aarch64_is_picked_on_a_mac() {
+    fn a_manifest_with_this_kind_of_mac_is_picked() {
         let publish = Publish::for_darwin(Channel::Stable, "0.9.1", artifact_bytes(SIZE));
         let (_world, mut updater, _) = mac_world(publish);
         let State::Available { offer } = settle(&mut updater, CHECK) else {
@@ -1198,7 +1198,7 @@ mod mac {
         };
         assert_eq!(offer.version, version("0.9.1"));
         assert_eq!(offer.url, darwin_artifact_url("0.9.1"));
-        assert_eq!(offer.file_name, "Beebeeb_0.9.1_aarch64.app.tar.gz");
+        assert_eq!(offer.file_name, "Beebeeb_0.9.1_universal.app.tar.gz");
     }
 
     #[test]

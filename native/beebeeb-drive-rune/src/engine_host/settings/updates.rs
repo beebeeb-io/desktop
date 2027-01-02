@@ -1389,7 +1389,7 @@ pub(crate) fn release_config(
     })
 }
 
-/// A Mac's release config: the same key, host and floor, the `darwin-aarch64` target.
+/// A Mac's release config: the same key, host and floor, the target of this kind of Mac.
 #[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)] // no caller yet in every build; kept with its tests
 pub(crate) fn mac_release_config(

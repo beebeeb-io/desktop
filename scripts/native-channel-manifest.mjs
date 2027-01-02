@@ -10,8 +10,9 @@
 //   node scripts/native-channel-manifest.mjs --version 0.9.0 --channel stable --installer <setup.exe> \
 //     --sig <setup.exe.sig> --notes <RELEASE_NOTES.md> --pubkey crates/beebeeb-updater/keys/updater-v2.pub \
 //     [--date 2026-11-20T10:00:00Z] [--existing <manifest.json>] --out <stable.json>
-//   A Mac publish gives --mac-artifact <Beebeeb_0.9.0_aarch64.app.tar.gz> --mac-sig <file.sig> instead of
-//   --installer/--sig and writes a `darwin-aarch64` entry. --existing is the manifest already published for the same
+//   A Mac publish gives --mac-artifact <Beebeeb_0.9.13_universal.app.tar.gz> --mac-sig <file.sig> instead of
+//   --installer/--sig and writes the same entry twice, as `darwin-aarch64` and `darwin-x86_64`: one file for both
+//   kinds of Mac. --existing is the manifest already published for the same
 //   product, channel and version: the other platform's entries are kept, so neither publish drops the other's.
 //   node scripts/native-channel-manifest.mjs --verify <file> --sig <file.sig> --signed-name <name> --pubkey <.pub>
 //
@@ -131,10 +132,11 @@ export function verifyMinisign(bytes, sigBase64, pubkeyBase64) {
 }
 
 const WINDOWS_TARGETS = ['windows-x86_64', 'windows-x86_64-nsis']
-export const DARWIN_TARGET = 'darwin-aarch64'
+/** One app for both kinds of Mac: both keys name the same file. A Mac up to 0.9.12 asks for the first one only. */
+export const DARWIN_TARGETS = ['darwin-aarch64', 'darwin-x86_64']
 
 /** The artefact each platform publishes, by its name for a version. */
-export const artifactName = (kind, version) => (kind === 'darwin' ? `Beebeeb_${version}_aarch64.app.tar.gz` : `Beebeeb_${version}_x64-setup.exe`)
+export const artifactName = (kind, version) => (kind === 'darwin' ? `Beebeeb_${version}_universal.app.tar.gz` : `Beebeeb_${version}_x64-setup.exe`)
 
 /**
  * Checks one platform's artefact and returns its manifest entry; throws an Error whose message names the bad input.
@@ -199,10 +201,11 @@ export function buildManifest(args) {
   return manifestOf(args, Object.fromEntries(WINDOWS_TARGETS.map((target) => [target, platform])), {}, args.allowLower)
 }
 
-/** Builds the manifest object of a Mac publish: a `darwin-aarch64` entry (url, signature, size), keeping an `existing` manifest's Windows entries. */
+/** Builds the manifest object of a Mac publish: the entries of both kinds of Mac (url, signature, size), keeping an `existing` manifest's Windows entries. */
 export function buildDarwinManifest(args) {
   // A Mac publish always takes the files of a release that is already out.
-  return manifestOf(args, { [DARWIN_TARGET]: platformEntry('darwin', args) }, { sameVersionOnly: true }, true)
+  const platform = platformEntry('darwin', args)
+  return manifestOf(args, Object.fromEntries(DARWIN_TARGETS.map((target) => [target, platform])), { sameVersionOnly: true }, true)
 }
 
 function main(argv) {

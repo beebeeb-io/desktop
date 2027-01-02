@@ -64,11 +64,16 @@ pub fn windows_trust_built_at(not_before: u64) -> Result<crate::policy::Trust, N
     trust_for(&["windows-x86_64-nsis", "windows-x86_64"], not_before)
 }
 
-/// The manifest platform key of a Mac on Apple Silicon: the only Mac target (macOS 14 and later, Apple Silicon).
-pub const DARWIN_TARGET: &str = "darwin-aarch64";
+/// The manifest platform key of this kind of Mac (macOS 14 and later). The app is one file for both kinds and a
+/// manifest names it under both keys; each half asks for its own, so an app for one kind is never offered to the other.
+pub const DARWIN_TARGET: &str = if cfg!(target_arch = "x86_64") {
+    "darwin-x86_64"
+} else {
+    "darwin-aarch64"
+};
 
-/// The trust a released native Mac build ships with: the same key, host and floor as Windows, the `darwin-aarch64`
-/// target. The trust is what makes a Mac's check pick the Mac entry of a manifest and no other platform's. What may be
+/// The trust a released native Mac build ships with: the same key, host and floor as Windows, and
+/// [`DARWIN_TARGET`]. The trust is what makes a Mac's check pick the Mac entry of a manifest and no other platform's. What may be
 /// installed from it is decided by [`crate::mac_bundle`].
 pub fn darwin_release_trust() -> Result<crate::policy::Trust, NotAReleaseBuild> {
     std::hint::black_box(BUILD_MARK);
@@ -222,7 +227,11 @@ mod tests {
     #[test]
     fn a_mac_build_trusts_the_same_key_and_host_and_only_the_darwin_target() {
         let trust = darwin_trust_built_at(1_800_000_000).expect("the v2 key is committed");
-        assert_eq!(trust.targets, ["darwin-aarch64"]);
+        assert_eq!(trust.targets, [DARWIN_TARGET]);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(DARWIN_TARGET, "darwin-aarch64");
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(DARWIN_TARGET, "darwin-x86_64");
         assert_eq!(trust.allowed_hosts, ["releases.beebeeb.io"]);
         assert_eq!(trust.keys.len(), 1);
         assert_eq!(trust.floor.to_string(), "0.9.0");

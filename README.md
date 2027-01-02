@@ -15,7 +15,7 @@
 <p align="center">
   <a href="https://github.com/beebeeb-io/desktop/releases/latest"><img src="https://img.shields.io/github/v/release/beebeeb-io/desktop?label=release" alt="Release" /></a> &nbsp;
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-555.svg" alt="License: AGPL-3.0" /></a> &nbsp;
-  <img src="https://img.shields.io/badge/Windows%20%C2%B7%20Linux%20%C2%B7%20macOS%20(Apple%20Silicon)-555.svg" alt="Windows · Linux · macOS (Apple Silicon)" /> &nbsp;
+  <img src="https://img.shields.io/badge/Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-555.svg" alt="Windows · Linux · macOS" /> &nbsp;
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/security-policy-555.svg" alt="Security policy" /></a>
 </p>
 <p align="center"><a href="https://beebeeb.io">Website</a> &nbsp;·&nbsp; <a href="https://beebeeb.io/security">How it works</a> &nbsp;·&nbsp; <a href="SECURITY.md">Report a vulnerability</a></p>
@@ -23,11 +23,11 @@
 
 ---
 
-## Status — Windows, Linux and macOS (Apple Silicon) released
+## Status — Windows, Linux and macOS released
 
 > The **[latest release](https://github.com/beebeeb-io/desktop/releases/latest)** has
 > `.msi`/`.exe` (NSIS) for Windows, `.AppImage`/`.deb`/`.rpm` for Linux, and a notarized `.dmg`
-> for macOS (Apple Silicon only — Intel is not built yet). Every Windows and Linux installer, and
+> for macOS, one file for Macs with Apple silicon and with an Intel processor. Every Windows and Linux installer, and
 > the macOS updater bundle `Beebeeb.app.tar.gz`, has a minisign `.sig` signed with key ID
 > `C6FADFD59D732197` (see `docs/RELEASING.md` for the key-rotation history); the `.dmg` has none.
 > **The Windows installers are Authenticode-signed by Initlabs B.V.** and timestamped; the release
@@ -35,9 +35,7 @@
 > no OS-level signature: check them with their `.sig`. **macOS IS Developer ID signed and notarized by Apple** —
 > Gatekeeper accepts it with no warning. macOS builds locally on a Mac holding the Developer ID
 > keychain identity rather than in CI (see the matrix comment in
-> `.github/workflows/release.yml`) — CI has no Developer ID credentials wired in, and the File
-> Provider extension doesn't yet support a universal arm64+x86_64 build, so only Apple Silicon
-> ships today. The site's [/download](https://beebeeb.io/download) page always links to
+> `.github/workflows/release.yml`) — CI has no Developer ID credentials wired in. The site's [/download](https://beebeeb.io/download) page always links to
 > whatever is current.
 
 
@@ -82,7 +80,7 @@ To check the signature yourself, open the file's **Properties → Digital Signat
 
 ### macOS
 
-Download **`Beebeeb_<version>_aarch64.dmg`** (Apple Silicon only; Intel Macs are not supported yet), open it and drag **Beebeeb** into **Applications**. The app is Developer ID signed and notarized by Apple, so macOS checks it when you first open it (see [Status](#status--windows-linux-and-macos-apple-silicon-released)). The `.dmg` has no minisign `.sig`. The app's own updates come as `Beebeeb.app.tar.gz`, which has one, and the app checks it before installing.
+Download **`Beebeeb_<version>_universal.dmg`** (one file for Macs with Apple silicon and with an Intel processor), open it and drag **Beebeeb** into **Applications**. The app is Developer ID signed and notarized by Apple, so macOS checks it when you first open it (see [Status](#status--windows-linux-and-macos-released)). The `.dmg` has no minisign `.sig`. The app's own updates come as `Beebeeb.app.tar.gz`, which has one, and the app checks it before installing.
 
 ## Verify your download
 
@@ -155,7 +153,7 @@ graph TD
 
 | Platform | Shell | Integration | Status |
 |---|---|---|---|
-| **macOS** | Tauri + Swift File Provider | Menu bar, Finder File Provider location | [Released](https://github.com/beebeeb-io/desktop/releases/latest) — Apple Silicon only, Developer ID signed + notarized (built locally, not in CI — see Status above) |
+| **macOS** | Tauri + Swift File Provider | Menu bar, Finder File Provider location | [Released](https://github.com/beebeeb-io/desktop/releases/latest) — Apple silicon and Intel, Developer ID signed + notarized (built locally, not in CI — see Status above) |
 | **Windows** | Tauri (WinUI WebView) | System tray, Explorer overlay icons | [Released](https://github.com/beebeeb-io/desktop/releases/latest), Authenticode-signed by Initlabs B.V. |
 | **Linux** | Tauri (WebKitGTK) | Tray indicator; no online-only files (the FUSE prototype is not mounted) | [Published](https://github.com/beebeeb-io/desktop/releases/latest) (AppImage/.deb/.rpm), but sign-in needs an OS credential backend that is not built yet ([CAPABILITIES](docs/CAPABILITIES.md)) |
 

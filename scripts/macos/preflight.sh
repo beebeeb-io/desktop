@@ -52,11 +52,18 @@ fi
 if grep -rq NSExtensionMain BeebeebFileProvider --include=*.swift; then bad "a Swift file names NSExtensionMain"; else ok "no Swift file names NSExtensionMain"; fi
 EXTBIN="$APPEX/Contents/MacOS/BeebeebFileProvider"
 if [[ -f "$EXTBIN" ]]; then
-  SYMS="$(nm -m "$EXTBIN" 2>/dev/null)"; LOADS="$(otool -l "$EXTBIN" 2>/dev/null)"
-  grep -Eq ' _main$' <<<"$SYMS" && bad "extension defines its own _main" || ok "extension defines no _main"
-  grep -Eq '\(undefined\) external _NSExtensionMain ' <<<"$SYMS" && ok "extension imports _NSExtensionMain" || bad "extension does not import _NSExtensionMain"
-  grep -q 'LC_MAIN' <<<"$LOADS" && ok "extension has LC_MAIN" || bad "extension has no LC_MAIN"
+  for arch in $(lipo -archs "$EXTBIN" 2>/dev/null); do
+    SYMS="$(nm -arch "$arch" -m "$EXTBIN" 2>/dev/null)"; LOADS="$(otool -arch "$arch" -l "$EXTBIN" 2>/dev/null)"
+    grep -Eq ' _main$' <<<"$SYMS" && bad "extension defines its own _main ($arch)" || ok "extension defines no _main ($arch)"
+    grep -Eq '\(undefined\) external _NSExtensionMain ' <<<"$SYMS" && ok "extension imports _NSExtensionMain ($arch)" || bad "extension does not import _NSExtensionMain ($arch)"
+    grep -q 'LC_MAIN' <<<"$LOADS" && ok "extension has LC_MAIN ($arch)" || bad "extension has no LC_MAIN ($arch)"
+  done
 else bad "extension binary missing"; fi
+
+# 2b. Both kinds of Mac. A quick test build (bundle-app.sh --one-arch) says so itself: BEEBEEB_MACOS_ONE_ARCH=1, --local only.
+if [[ $LOCAL == 0 || -z "${BEEBEEB_MACOS_ONE_ARCH:-}" ]]; then
+  chk "every program runs on Apple silicon and Intel" scripts/macos/check-universal.sh "$APP"
+fi
 
 # 3. Files lint
 chk "plutil -lint entitlements" plutil -lint packaging/macos/entitlements.plist

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Assemble the native macOS app: <out>/<Product>.app from a built beebeeb-drive binary.
 # Spec: native/beebeeb-drive-rune/docs/macos/packaging-signing-update.md §1, §2, §6.
-#   scripts/macos/bundle-app.sh --identity real|test --binary <path> --out <dir> [--office-helper <path>] [--install-service <path>] [--sign]
+#   scripts/macos/bundle-app.sh --identity real|test --binary <path> --out <dir> [--office-helper <path>] [--install-service <path>] [--one-arch] [--sign]
+# Every program in it runs on Apple silicon and on Intel (build-universal.sh), and the bundling stops when one does not.
+# --one-arch is for a quick test build on your own Mac: only this Mac's kind, and never with the real identity.
 # The Office helper is built here, from its own workspace, unless --office-helper names one already built (the bundle
 # test hands a stub). It ships as the app's XPC service, Contents/XPCServices/<bundle id>.office-render.xpc, never
 # beside the app's executable: the system starts a service in a sandbox of its own (crates/beebeeb-office-sandbox).
@@ -15,7 +17,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-IDENTITY="" BINARY="" OUT="" OFFICE_HELPER="" INSTALL_SERVICE="" SIGN=0
+IDENTITY="" BINARY="" OUT="" OFFICE_HELPER="" INSTALL_SERVICE="" SIGN=0 ONE_ARCH=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --identity) IDENTITY="${2:-}"; shift 2 ;;
@@ -24,6 +26,7 @@ while [[ $# -gt 0 ]]; do
     --office-helper) OFFICE_HELPER="${2:-}"; shift 2 ;;
     --install-service) INSTALL_SERVICE="${2:-}"; shift 2 ;;
     --sign) SIGN=1; shift ;;
+    --one-arch) ONE_ARCH=1; shift ;;
     *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
   esac
 done
@@ -32,10 +35,21 @@ done
 case "$IDENTITY" in
   real) BUNDLE_ID="io.beebeeb.app"; PRODUCT="Beebeeb"; SCHEME="beebeeb" ;;
   test) BUNDLE_ID="io.beebeeb.app.test"; PRODUCT="Beebeeb Test"; SCHEME="beebeeb-test" ;;
-  *) printf 'usage: bundle-app.sh --identity real|test --binary <path> --out <dir> [--office-helper <path>] [--install-service <path>] [--sign]\n' >&2; exit 2 ;;
+  *) printf 'usage: bundle-app.sh --identity real|test --binary <path> --out <dir> [--office-helper <path>] [--install-service <path>] [--one-arch] [--sign]\n' >&2; exit 2 ;;
 esac
 [[ -f "$BINARY" ]] || { printf 'binary not found: %s\n' "${BINARY:-<unset>}" >&2; exit 1; }
 [[ -n "$OUT" ]] || { printf '--out is required\n' >&2; exit 2; }
+[[ "$ONE_ARCH" == 0 || "$IDENTITY" == test ]] || { printf -- '--one-arch is for the test app only: the real app runs on both kinds of Mac\n' >&2; exit 2; }
+
+# <crate dir> <executable>: builds it and prints the path.
+build_program() {
+  if [[ "$ONE_ARCH" == 1 ]]; then
+    (cd "$1" && cargo build --release --locked) >&2
+    printf '%s\n' "$(cd "$1" && cd "${CARGO_TARGET_DIR:-target}" && pwd)/release/$2"
+  else
+    scripts/macos/build-universal.sh "$1" "$2" | tail -1
+  fi
+}
 
 if [[ -n "${BEEBEEB_RELEASE_VERSION:-}" ]]; then
   VERSION="$BEEBEEB_RELEASE_VERSION"
@@ -58,9 +72,7 @@ chmod 755 "$CONTENTS/MacOS/$EXE"
 OFFICE_EXE="beebeeb-office-render"
 OFFICE_ID="$BUNDLE_ID.office-render"
 if [[ -z "$OFFICE_HELPER" ]]; then
-  OFFICE_TARGET="aarch64-apple-darwin"
-  (cd native/beebeeb-office-render && cargo build --release --locked --target "$OFFICE_TARGET")
-  OFFICE_HELPER="$(cd native/beebeeb-office-render && cd "${CARGO_TARGET_DIR:-target}" && pwd)/$OFFICE_TARGET/release/$OFFICE_EXE"
+  OFFICE_HELPER="$(build_program native/beebeeb-office-render "$OFFICE_EXE")"
 fi
 [[ -f "$OFFICE_HELPER" ]] || { printf 'office helper not found: %s\n' "$OFFICE_HELPER" >&2; exit 1; }
 OFFICE_XPC="$CONTENTS/XPCServices/$OFFICE_ID.xpc"
@@ -75,9 +87,7 @@ plutil -lint "$OFFICE_XPC/Contents/Info.plist" >/dev/null
 INSTALL_EXE="beebeeb-update-install"
 INSTALL_ID="$BUNDLE_ID.update-install"
 if [[ -z "$INSTALL_SERVICE" ]]; then
-  INSTALL_TARGET="aarch64-apple-darwin"
-  (cd native/beebeeb-update-install && cargo build --release --locked --target "$INSTALL_TARGET")
-  INSTALL_SERVICE="$(cd native/beebeeb-update-install && cd "${CARGO_TARGET_DIR:-target}" && pwd)/$INSTALL_TARGET/release/$INSTALL_EXE"
+  INSTALL_SERVICE="$(build_program native/beebeeb-update-install "$INSTALL_EXE")"
 fi
 [[ -f "$INSTALL_SERVICE" ]] || { printf 'install service not found: %s\n' "$INSTALL_SERVICE" >&2; exit 1; }
 INSTALL_XPC="$CONTENTS/XPCServices/$INSTALL_ID.xpc"
@@ -131,5 +141,6 @@ embed_profile MACOS_APP_PROVISION_PROFILE MACOS_APP_PROVISION_PROFILE_BASE64 "$C
 embed_profile MACOS_FILE_PROVIDER_PROVISION_PROFILE MACOS_FILE_PROVIDER_PROVISION_PROFILE_BASE64 \
   "$CONTENTS/PlugIns/BeebeebFileProvider.appex/Contents/embedded.provisionprofile"
 
+if [[ "$ONE_ARCH" == 0 ]]; then scripts/macos/check-universal.sh "$APP"; fi
 if [[ "$SIGN" == 1 ]]; then scripts/macos/sign-app.sh "$APP"; fi
 printf 'Bundled %s (%s, %s)\n' "$APP" "$BUNDLE_ID" "$VERSION"

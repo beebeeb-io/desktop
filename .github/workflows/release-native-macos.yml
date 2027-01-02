@@ -3,7 +3,7 @@ name: Desktop release (native macOS)
 # Publishes the native macOS build to the v2 channel manifest (desktop/v2/<channel>.json). macOS is NEVER built here:
 # scripts/macos/release-macos-local.sh builds, signs and notarises on a Mac and uploads the dmg and the updater
 # tarball to the GitHub release desktop-v<version>. This workflow takes those uploaded artefacts, signs the tarball
-# with the native line's updater key, verifies it against the baked public key, writes the darwin-aarch64 entry into
+# with the native line's updater key, verifies it against the baked public key, writes the darwin-aarch64 and darwin-x86_64 entries into
 # the channel manifest (keeping the Windows entries, native-channel-manifest.mjs --existing), signs and verifies the
 # manifest, and publishes.
 #
@@ -186,7 +186,7 @@ jobs:
         run: bun install --frozen-lockfile --ignore-scripts
 
       # The notarised tarball dm-15's local script uploaded. It is stored as Beebeeb.app.tar.gz; the manifest names
-      # it Beebeeb_<version>_aarch64.app.tar.gz, which is also the name the signature binds.
+      # it Beebeeb_<version>_universal.app.tar.gz, which is also the name the signature binds.
       - name: Fetch the uploaded tarball and the release notes
         shell: bash
         env:
@@ -195,7 +195,7 @@ jobs:
         run: |
           set -euo pipefail
           jq -r '.body // ""' work/release.json > work/notes.md
-          want="Beebeeb_${VER}_aarch64.app.tar.gz"
+          want="Beebeeb_${VER}_universal.app.tar.gz"
           src=""
           for name in "$want" "Beebeeb.app.tar.gz"; do
             id=$(jq -r --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded" and .size > 0) | .id' work/release.json | head -n1)
@@ -221,12 +221,12 @@ jobs:
           fi
           echo "tarball sha256 matches the dispatched hash: $actual"
 
-      - name: Refuse a test build
+      - name: Refuse a test build, or an app for one kind of Mac
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p work/scan
-          tar -xzf "work/mac/Beebeeb_${VER}_aarch64.app.tar.gz" -C work/scan
+          tar -xzf "work/mac/Beebeeb_${VER}_universal.app.tar.gz" -C work/scan
           app=work/scan/Beebeeb.app
           test -f "$app/Contents/MacOS/beebeeb-drive"
           test -f "$app/Contents/XPCServices/io.beebeeb.app.update-install.xpc/Contents/MacOS/beebeeb-update-install"
@@ -238,6 +238,20 @@ jobs:
           fi
           if [[ $rc -ne 1 ]]; then
             echo "::error::grep exited $rc while reading the tarball's app. Refusing to sign."
+            exit 1
+          fi
+          # The file is offered to both kinds of Mac, so every program in it has to run on both.
+          programs=0
+          while IFS= read -r -d '' program; do
+            programs=$((programs + 1))
+            kinds="$(file -b "$program")"
+            if [[ "$kinds" != *"Mach-O universal binary"* || "$kinds" != *"x86_64"* || "$kinds" != *"arm64"* ]]; then
+              echo "::error::${program#work/scan/} does not run on both Apple silicon and Intel. Refusing to sign."
+              exit 1
+            fi
+          done < <(find "$app" -type f -path '*/Contents/MacOS/*' -print0)
+          if (( programs < 5 )); then
+            echo "::error::only $programs programs in the tarball's app, expected 5. Refusing to sign."
             exit 1
           fi
           rm -rf work/scan
@@ -255,20 +269,20 @@ jobs:
             echo "::error::UPDATER_V2_PRIVATE_KEY and UPDATER_V2_PRIVATE_KEY_PASSWORD must be secrets of the desktop-release environment."
             exit 1
           fi
-          ./scripts/updater-signer/node_modules/.bin/tauri signer sign "../work/mac/Beebeeb_${VER}_aarch64.app.tar.gz" > /dev/null
+          ./scripts/updater-signer/node_modules/.bin/tauri signer sign "../work/mac/Beebeeb_${VER}_universal.app.tar.gz" > /dev/null
 
       - name: Verify the tarball signature against the baked public key
         working-directory: desktop-src
         shell: bash
         run: |
           set -euo pipefail
-          name="Beebeeb_${VER}_aarch64.app.tar.gz"
+          name="Beebeeb_${VER}_universal.app.tar.gz"
           pub=crates/beebeeb-updater/keys/updater-v2.pub
           test -s "../work/mac/$name.sig"
           node scripts/native-channel-manifest.mjs --verify "../work/mac/$name" --sig "../work/mac/$name.sig" --signed-name "$name" --pubkey "$pub"
 
       # Keeps the Windows entries of the manifest already published for this version (--existing).
-      - name: Write the darwin-aarch64 entry
+      - name: Write the entries of both kinds of Mac
         shell: bash
         run: |
           set -euo pipefail
@@ -278,7 +292,7 @@ jobs:
             alpha) file=alpha.json ;;
             *) echo "::error::bad channel '$CHANNEL'"; exit 1 ;;
           esac
-          name="Beebeeb_${VER}_aarch64.app.tar.gz"
+          name="Beebeeb_${VER}_universal.app.tar.gz"
           mkdir -p "stage/desktop/v2" "stage/desktop/artifacts/$VER"
           existing=()
           if [[ -s "releases-repo/desktop/v2/$file" ]]; then
@@ -339,7 +353,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_V2_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          name="Beebeeb_${VER}_aarch64.app.tar.gz"
+          name="Beebeeb_${VER}_universal.app.tar.gz"
           pub=desktop-src/crates/beebeeb-updater/keys/updater-v2.pub
           cd releases-repo
           git config user.email "github-actions[bot]@users.noreply.github.com"

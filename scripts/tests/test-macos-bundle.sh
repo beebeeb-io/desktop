@@ -10,15 +10,20 @@ PASS=0 FAILN=0
 check() { local m="$1"; shift; if "$@" >/dev/null 2>&1; then PASS=$((PASS+1)); echo "ok   $m"; else FAILN=$((FAILN+1)); echo "FAIL $m"; fi; }
 eq() { [[ "$1" == "$2" ]]; }
 
-cp /usr/bin/true "$T/beebeeb-drive"
-cp /usr/bin/true "$T/beebeeb-office-render"
-cp /usr/bin/true "$T/beebeeb-update-install"
+# A program for both kinds of Mac: every program of the app has to be one.
+printf 'int main(void) { return 0; }\n' >"$T/stub.c"
+xcrun clang -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 -o "$T/beebeeb-drive" "$T/stub.c" || { echo "cannot build the stand-in program"; exit 1; }
+cp "$T/beebeeb-drive" "$T/beebeeb-office-render"
+cp "$T/beebeeb-drive" "$T/beebeeb-update-install"
 unset APPLE_SIGNING_IDENTITY MACOS_APP_PROVISION_PROFILE MACOS_FILE_PROVIDER_PROVISION_PROFILE \
   MACOS_APP_PROVISION_PROFILE_BASE64 MACOS_FILE_PROVIDER_PROVISION_PROFILE_BASE64
 export BEEBEEB_RELEASE_VERSION=9.8.7
 check "bundle-app.sh --identity test" scripts/macos/bundle-app.sh --identity test --binary "$T/beebeeb-drive" --office-helper "$T/beebeeb-office-render" --install-service "$T/beebeeb-update-install" --out "$T/out" --sign
 APP="$T/out/Beebeeb Test.app"; P="$APP/Contents/Info.plist"
 check "app dir named from identity" test -d "$APP"
+check "every program runs on Apple silicon and Intel" scripts/macos/check-universal.sh "$APP"
+check "a program for one kind of Mac is refused" bash -c 'cp -R "$0" "$1/one.app" && lipo "$2" -thin arm64 -output "$1/one.app/Contents/MacOS/beebeeb-drive" && ! scripts/macos/check-universal.sh "$1/one.app"' "$APP" "$T" "$T/beebeeb-drive"
+check "--one-arch is refused for the real app" bash -c '! scripts/macos/bundle-app.sh --identity real --one-arch --binary "$0" --office-helper "$0" --install-service "$0" --out "$1/o3"' "$T/beebeeb-drive" "$T"
 ex() { plutil -extract "$1" raw "$P" 2>/dev/null; }
 check "CFBundleIdentifier" eq "$(ex CFBundleIdentifier)" io.beebeeb.app.test
 check "CFBundleName" eq "$(ex CFBundleName)" "Beebeeb Test"

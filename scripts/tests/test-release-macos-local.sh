@@ -52,7 +52,17 @@ cat >"$FB/security" <<'F'
 #!/usr/bin/env bash
 [[ "${FAKE_NO_IDENTITY:-0}" == 0 ]] && echo '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Developer ID Application: Test (T)"'
 F
-printf '#!/usr/bin/env bash\necho "cargo $*" >>"$FAKE_LOG"; mkdir -p "$CARGO_TARGET_DIR/release"; printf "beebeeb-updater-not-before=%%s;" "${BEEBEEB_BUILD_NOT_BEFORE:-unset}" >"$CARGO_TARGET_DIR/release/beebeeb-drive"\n' >"$FB/cargo"
+cat >"$FB/cargo" <<'F'
+#!/usr/bin/env bash
+echo "cargo $*" >>"$FAKE_LOG"
+out="$CARGO_TARGET_DIR/${@: -1}/release"; mkdir -p "$out"
+printf "beebeeb-updater-not-before=%s;" "${BEEBEEB_BUILD_NOT_BEFORE:-unset}" >"$out/beebeeb-drive"
+F
+cat >"$FB/lipo" <<'F'
+#!/usr/bin/env bash
+echo "lipo $*" >>"$FAKE_LOG"
+[[ "$1" == -create && "$4" == -output ]] && cat "$2" "$3" >"$5"
+F
 printf '#!/usr/bin/env bash\n[[ "$1" == -s ]] && echo Darwin || echo arm64\n' >"$FB/uname"
 chmod +x "$FB"/*
 
@@ -61,15 +71,16 @@ new_repo() { # <dir>
   local d="$1"
   rm -rf "$d" "$d.git"; git init -q --bare "$d.git"
   git init -q "$d"; mkdir -p "$d/scripts/macos"
-  cp "$SRC/scripts/macos/release-macos-local.sh" "$SRC/scripts/macos/notarise.sh" "$d/scripts/macos/"
+  cp "$SRC/scripts/macos/release-macos-local.sh" "$SRC/scripts/macos/notarise.sh" "$SRC/scripts/macos/build-universal.sh" "$d/scripts/macos/"
+  mkdir -p "$d/native/beebeeb-drive-rune"; : >"$d/native/beebeeb-drive-rune/Cargo.toml"
   cp "$SRC/scripts/release-blockers-check.sh" "$SRC/scripts/release-channel-checks.mjs" "$SRC/scripts/native-channel-manifest.mjs" "$d/scripts/"
   cat >"$d/scripts/macos/bundle-app.sh" <<'B'
 #!/usr/bin/env bash
 echo "bundle-app $* HR=${BEEBEEB_MACOS_HARDENED_RUNTIME:-} V=${BEEBEEB_RELEASE_VERSION:-} UPK=${TAURI_SIGNING_PRIVATE_KEY:-unset}" >>"$FAKE_LOG"
 while [[ $# -gt 0 ]]; do [[ "$1" == --out ]] && OUT="$2"; shift; done
 mkdir -p "$OUT/Beebeeb.app/Contents/MacOS" "$OUT/Beebeeb.app/Contents/XPCServices/io.beebeeb.app.update-install.xpc/Contents/MacOS"
-cp "$CARGO_TARGET_DIR/release/beebeeb-drive" "$OUT/Beebeeb.app/Contents/MacOS/beebeeb-drive"
-cp "$CARGO_TARGET_DIR/release/beebeeb-drive" "$OUT/Beebeeb.app/Contents/XPCServices/io.beebeeb.app.update-install.xpc/Contents/MacOS/beebeeb-update-install"
+cp "$CARGO_TARGET_DIR/universal-apple-darwin/release/beebeeb-drive" "$OUT/Beebeeb.app/Contents/MacOS/beebeeb-drive"
+cp "$CARGO_TARGET_DIR/universal-apple-darwin/release/beebeeb-drive" "$OUT/Beebeeb.app/Contents/XPCServices/io.beebeeb.app.update-install.xpc/Contents/MacOS/beebeeb-update-install"
 cat >"$OUT/Beebeeb.app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>${FAKE_BUNDLE_VERSION:-$BEEBEEB_RELEASE_VERSION}</string></dict></plist>
 P
@@ -116,6 +127,7 @@ no_upload() { ! grep -qE 'gh (release upload|workflow run)' "$LOG"; }
 # 1. happy path
 rel happy --; [[ $RC -eq 0 ]] && ok "happy path exits 0" || bad "happy path rc=$RC: ${OUT: -400}"
 grep -q 'bundle-app .*HR=1 V=0.9.0 UPK=unset' "$LOG" && ok "hardened runtime, version, updater key not in build env" || bad "build env"
+grep -q 'cargo build .*aarch64-apple-darwin' "$LOG" && grep -q 'cargo build .*x86_64-apple-darwin' "$LOG" && grep -q 'lipo -create' "$LOG" && ok "built for both kinds of Mac and joined" || bad "both kinds of Mac"
 grep -q 'notarytool submit .*\.zip' "$LOG" && grep -q 'notarytool submit .*\.dmg' "$LOG" && ok "app and dmg both notarised" || bad "notarise both"
 [[ "$(grep -c 'stapler staple' "$LOG")" == 2 ]] && ok "app and dmg stapled" || bad "staple count"
 grep -q 'spctl -a -vv -t install' "$LOG" && ok "dmg assessed with -t install" || bad "spctl install"

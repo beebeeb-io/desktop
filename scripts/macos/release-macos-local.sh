@@ -53,10 +53,10 @@ WORK="${BB_RELEASE_WORK:-$ROOT_DIR/target/release-macos-local/$VERSION}"
 STAMP="$WORK/build-commit"
 OUT="$WORK/out"
 APP="$OUT/Beebeeb.app"
-DMG="$WORK/Beebeeb_${VERSION}_aarch64.dmg"
+DMG="$WORK/Beebeeb_${VERSION}_universal.dmg"
 TARBALL="$WORK/Beebeeb.app.tar.gz"
 APPZIP="$WORK/Beebeeb.app.zip"
-BIN="${CARGO_TARGET_DIR:-$ROOT_DIR/native/beebeeb-drive-rune/target}/release/beebeeb-drive"
+BIN="${CARGO_TARGET_DIR:-$ROOT_DIR/native/beebeeb-drive-rune/target}/universal-apple-darwin/release/beebeeb-drive"
 APP_BINS=("$APP/Contents/MacOS/beebeeb-drive"
   "$APP/Contents/XPCServices/io.beebeeb.app.update-install.xpc/Contents/MacOS/beebeeb-update-install")
 TEST_KEY_MARK="beebeeb-updater-test-key"
@@ -93,8 +93,8 @@ refuse_test_build() { # <binary>...
 step_1() {
   local t head refs tag_sha blockers rc=0 notes_bad
   [[ -z "${BEEBEEB_UPDATER_TEST_PUBKEY+set}" ]] || fail "refused: BEEBEEB_UPDATER_TEST_PUBKEY is set; unset it, no release is built with a test key"
-  for t in git gh jq node xcrun codesign spctl hdiutil ditto plutil security tar cargo; do need_cmd "$t"; done
-  if ((DRY)); then say "would require Darwin arm64 (Apple Silicon only)"
+  for t in git gh jq node xcrun lipo codesign spctl hdiutil ditto plutil security tar cargo; do need_cmd "$t"; done
+  if ((DRY)); then say "would require Darwin arm64 (the app itself is built for both kinds of Mac)"
   else [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || fail "this must run on an Apple Silicon Mac ($(uname -s) $(uname -m))"; fi
   [[ -n "$IDENTITY" ]] || ((DRY)) || fail "APPLE_SIGNING_IDENTITY is not set (the Developer ID Application identity, 40-hex SHA-1)"
   [[ -z "$IDENTITY" || "$IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]] || fail "APPLE_SIGNING_IDENTITY must be the 40-hex SHA-1 of the identity (a name can match several certificates)"
@@ -159,13 +159,14 @@ step_2() {
   [[ "$mark" =~ ^[0-9]+$ ]] || fail "cannot read the commit time of HEAD"
   show env -u BEEBEEB_UPDATER_TEST_PUBKEY -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD -u UPDATER_V2_PRIVATE_KEY -u UPDATER_V2_PRIVATE_KEY_PASSWORD \
     "BEEBEEB_APP_IDENTIFIER=io.beebeeb.app" "BEEBEEB_RELEASE_VERSION=$VERSION" "BEEBEEB_RELEASE_CHANNEL=$CHANNEL" "BEEBEEB_BUILD_NOT_BEFORE=$mark" \
-    cargo build --release --locked --manifest-path native/beebeeb-drive-rune/Cargo.toml
+    scripts/macos/build-universal.sh native/beebeeb-drive-rune beebeeb-drive
   if ! ((DRY)); then
     env -u BEEBEEB_UPDATER_TEST_PUBKEY -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD -u UPDATER_V2_PRIVATE_KEY -u UPDATER_V2_PRIVATE_KEY_PASSWORD \
       -u BB_NOTARY_KEY_PATH BEEBEEB_APP_IDENTIFIER=io.beebeeb.app BEEBEEB_RELEASE_VERSION="$VERSION" \
       BEEBEEB_RELEASE_CHANNEL="$CHANNEL" BEEBEEB_BUILD_NOT_BEFORE="$mark" \
-      cargo build --release --locked --manifest-path native/beebeeb-drive-rune/Cargo.toml || fail "release build failed"
+      scripts/macos/build-universal.sh native/beebeeb-drive-rune beebeeb-drive || fail "release build failed"
     refuse_test_build "$BIN"
+    # Both halves are in this one file, so one that was built at another time shows up as a second mark.
     local marks; marks="$(grep -a -o 'beebeeb-updater-not-before=[0-9a-z]*;' "$BIN" | sort -u || true)"
     [[ "$marks" == "beebeeb-updater-not-before=${mark};" ]] || fail "the binary must carry exactly 'beebeeb-updater-not-before=${mark};', found: ${marks:-nothing}"
   else say "would check that $BIN carries beebeeb-updater-not-before=$mark;"; fi

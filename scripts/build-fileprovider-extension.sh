@@ -52,17 +52,26 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$TARGET_TRIPLE" ]]; then
-  arch="$(uname -m)"
-  case "$arch" in
-    arm64|aarch64) TARGET_TRIPLE="aarch64-apple-macos14.0" ;;
-    x86_64) TARGET_TRIPLE="x86_64-apple-macos14.0" ;;
-    *)
-      printf 'unsupported macOS File Provider arch: %s\n' "$arch" >&2
-      exit 1
-      ;;
-  esac
+# Both kinds of Mac, joined into one file; --target (or BEEBEEB_FILE_PROVIDER_TARGET) builds one alone.
+if [[ -n "$TARGET_TRIPLE" ]]; then
+  TRIPLES=("$TARGET_TRIPLE")
+else
+  TRIPLES=("arm64-apple-macos14.0" "x86_64-apple-macos14.0")
 fi
+SLICES="$(mktemp -d)"
+trap 'rm -rf "$SLICES"' EXIT
+
+# compile <output> <swiftc arguments...>: once for each of TRIPLES, joined into <output>.
+compile() {
+  local out="$1" triple slices=()
+  shift
+  for triple in "${TRIPLES[@]}"; do
+    xcrun swiftc -target "$triple" "$@" -o "$SLICES/$triple"
+    slices+=("$SLICES/$triple")
+  done
+  xcrun lipo -create "${slices[@]}" -output "$out"
+  rm -f "${slices[@]}"
+}
 
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -122,16 +131,14 @@ mkdir -p "$MACOS_DIR"
 # `-Xlinker -e -Xlinker _NSExtensionMain`: sets the Mach-O entry point
 # directly to Foundation's exported `_NSExtensionMain`, exactly as Xcode does
 # for every extension target and as the ITMS-90898 message above documents.
-xcrun swiftc \
-  -target "$TARGET_TRIPLE" \
+compile "$MACOS_DIR/$APP_EXE" \
   -module-name "$MODULE_NAME" \
   -parse-as-library \
   -framework FileProvider \
   -framework Foundation \
   -framework UniformTypeIdentifiers \
   BeebeebFileProvider/*.swift \
-  -Xlinker -e -Xlinker _NSExtensionMain \
-  -o "$MACOS_DIR/$APP_EXE"
+  -Xlinker -e -Xlinker _NSExtensionMain
 
 python3 - <<PY
 from pathlib import Path
@@ -181,13 +188,11 @@ fi
 
 codesign --verify --strict --verbose=2 "$OUT_DIR"
 
-xcrun swiftc \
-  -target "$TARGET_TRIPLE" \
+compile "$HELPER_OUT" \
   -parse-as-library \
   -framework FileProvider \
   -framework Foundation \
-  BeebeebFileProviderTools/DomainControlTool.swift \
-  -o "$HELPER_OUT"
+  BeebeebFileProviderTools/DomainControlTool.swift
 
 if [[ -n "$SIGNING_IDENTITY" ]]; then
   if [[ -n "$MACOS_HARDENED_RUNTIME" ]]; then

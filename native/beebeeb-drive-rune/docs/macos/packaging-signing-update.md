@@ -64,7 +64,7 @@ From `src-tauri/tauri.macos.conf.json` (the census row) and `src-tauri/tauri.con
 | product name | Beebeeb |
 | category | Productivity |
 | minimum macOS | 14.0 |
-| architecture | Apple Silicon only (`aarch64-apple-darwin`); the manifest key is `darwin-aarch64` |
+| architecture | one app for Apple silicon and Intel (`scripts/macos/build-universal.sh`; `check-universal.sh` refuses a program that misses one); the manifest keys `darwin-aarch64` and `darwin-x86_64` name the same file |
 | embedded files | `embedded.provisionprofile` ← the app's profile; `PlugIns/BeebeebFileProvider.appex` and `MacOS/BeebeebFileProviderCtl` ← the extension build's output |
 | signing identity in the repo | none (`null`): supplied at sign time by `APPLE_SIGNING_IDENTITY` |
 | frameworks / ATS exception | none / none |
@@ -89,7 +89,7 @@ From `src-tauri/tauri.macos.conf.json` (the census row) and `src-tauri/tauri.con
    channel choice, downgrade hold, signature check and stop-the-engine-before-install are there too (T0, `update_window.rs` row).
 3. **The relaunch flag** the updater leaves before a restart is C5 §7.
 4. **The macOS updater artefact** (0.8.x): `Beebeeb.app.tar.gz`, a single top-level `Beebeeb.app`, recreated from the STAPLED app with
-   `COPYFILE_DISABLE=1` (no AppleDouble files), signed with the updater key in CI (section 5); its signature is the `darwin-aarch64`
+   `COPYFILE_DISABLE=1` (no AppleDouble files), signed with the updater key in CI (section 5); its signature is the `darwin-aarch64` and `darwin-x86_64`
    entry of the channel manifest (`alpha.json`, `beta.json`, `latest.json` for stable). The native updater takes this artefact (rule 1).
 
 ## 4. The release procedure (from `scripts/release-macos-local.sh`, 13 steps)
