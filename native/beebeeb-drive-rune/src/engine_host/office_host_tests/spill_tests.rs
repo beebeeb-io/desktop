@@ -74,7 +74,9 @@ fn a_large_edit_spills_sealed_restarts_from_it_and_leaves_no_file() {
         Some(scratch),
     );
     let mut events = Vec::new();
-    assert!(until_open(&mut host, &mut events), "{:?}", host.state());
+    // Longer than until_open waits: a debug build on an older Intel Mac seals 64 MiB for more than 20 seconds.
+    let open = pump_for(&mut host, &mut events, LONG, |host, _| !matches!(host.state(), OfficeState::Opening));
+    assert!(open, "{:?}", host.state());
 
     // The working copy is on disk, sealed.
     let on_disk = files(tmp.path());

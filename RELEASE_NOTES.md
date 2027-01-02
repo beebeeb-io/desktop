@@ -21,11 +21,14 @@
 
 ### Bug Fixes / Hardening
 
-- The Mac app is not packed when one of its programs misses a kind of Mac.
+- The Mac app is not packed when one of its programs misses a kind of Mac, or cannot find a library there.
 
 ### Verification
 
-<!-- lead: the counts and the one test -->
+- Tests on a real Mac with an Intel processor (macOS 26), on the code of the app as it ships: the sync engine with its other tests 4699 pass / 1 fail, app 4737 pass / 1 fail, Office helper's sandbox 89 pass / 2 fail, updater 106 pass / 0 fail, install service 23 pass / 0 fail. The four that failed counted on a Mac with Apple silicon or on a faster machine; the tests are repaired, and no code of the app changed for it. On Apple silicon: Office sandbox 91 pass / 0 fail, updater 106 pass / 0 fail. The code of the app is that of 0.9.12, but for how it is packed and which update file a Mac takes; the counts of 0.9.12 are below.
+- By hand on a Mac with Apple silicon, with test accounts: a signed test build over the published 0.9.12. It started signed in with its files; a file read in Finder was the same as on the server; a file written in Finder went up; a document was opened, changed and saved, and the change was in Finder and on the server; signing out and in. Every step was right.
+- Not seen on a real Mac with an Intel processor: signing in, Finder with files in it, a document in the signed app, Touch ID, and how fast it is.
+- Windows: built from the same code as 0.9.12, not tried again by hand.
 
 ### Install / Update
 
