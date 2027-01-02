@@ -12,7 +12,7 @@
 <p align="center"><a href="https://beebeeb.io">Website</a> &nbsp;·&nbsp; <a href="https://beebeeb.io/security">How it works</a> &nbsp;·&nbsp; <a href="SECURITY.md">Report a vulnerability</a></p>
 <p align="center"><sub>End-to-end encrypted cloud storage, built in Europe. Operated by Initlabs B.V., Wijchen, Netherlands.</sub></p>
 
-<!-- Picture of the app goes here: docs/images/drive.png, width 880. -->
+<p align="center"><img src="docs/images/drive.png" alt="Beebeeb Drive on a Mac with the photos grid, in front of the Windows app with a document open. Demo data." width="880" /></p>
 
 ---
 
