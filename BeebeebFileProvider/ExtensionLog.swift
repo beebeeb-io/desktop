@@ -11,9 +11,9 @@ import os
 /// code. A value that can carry a path, a file name or an error's text is never
 /// logged; an error is logged by its domain and code, never by its message or description.
 /// Informational lines are `.notice` and failures `.error`, so a plain `log show` lists both.
-/// `extension_log_pin` in `src-tauri/src` checks the source by matching text: the log calls and
-/// logger constructions it forbids outside this file, and that every public value here is a listed
-/// name. Its module doc says exactly what it checks and what it cannot see.
+/// crates/beebeeb-engine/tests/file_provider_source_pins.rs checks the source by matching text: the
+/// log calls and logger constructions it forbids outside this file, and that every public value here
+/// is a listed name.
 enum ExtensionLog {
     /// The extension's bundle id: `BUNDLE_ID` in `scripts/build-fileprovider-extension.sh`, which
     /// the build writes into the Info.plist's `CFBundleIdentifier`.
@@ -51,6 +51,42 @@ enum ExtensionLog {
     static func requestIDPrefix(_ id: String) -> String? {
         let prefix = String(id.prefix(12))
         return prefix.count == 12 && prefix.allSatisfy({ $0.isHexDigit }) ? prefix : nil
+    }
+
+    /// mac-258: how a create was answered. `error` whenever the completion carried an error, except for
+    /// an ignored create, whose error (`excludedFromSync`) is its answer.
+    enum CreateOutcome: String {
+        case queued
+        case existing
+        case newVersion = "new_version"
+        /// A name the app never sends: nothing queued, and the system keeps the item on disk, not synced.
+        case ignored
+        case error
+    }
+
+    /// mac-258: the fields of the `create begin` line: the options bitmask and the kind.
+    struct CreateBeginLine: Equatable {
+        let options: UInt
+        let kind: String
+    }
+
+    /// mac-258: the fields of the `create answered` line. `code`/`domain` only for an error.
+    struct CreateAnsweredLine: Equatable {
+        let ms: Int
+        let outcome: String
+        let error: ErrorFields?
+    }
+
+    static func createBeginLine(options: UInt, kind: BeebeebItemKind) -> CreateBeginLine {
+        CreateBeginLine(options: options, kind: kind == .folder ? "folder" : "file")
+    }
+
+    static func createAnsweredLine(ms: Int, outcome: CreateOutcome, error: Error?) -> CreateAnsweredLine {
+        CreateAnsweredLine(
+            ms: max(0, ms),
+            outcome: (error == nil || outcome == .ignored ? outcome : .error).rawValue,
+            error: error.map(errorFields)
+        )
     }
 
     static func errorFields(_ error: Error) -> ErrorFields {
@@ -106,6 +142,30 @@ enum ExtensionLog {
             )
         } else {
             logger.notice("BeebeebFileProvider: \(call.rawValue, privacy: .public) request_id_kind=non_hex")
+        }
+    }
+
+    /// mac-258: every create, whatever its options (0 too), the moment the system asks. With
+    /// `create answered` this shows whether a Finder create reached the extension and how long it
+    /// waited. No name and no id.
+    static func createBegin(options: UInt, kind: BeebeebItemKind) {
+        let line = createBeginLine(options: options, kind: kind)
+        logger.notice(
+            "BeebeebFileProvider: create begin options=\(line.options, privacy: .public) kind=\(line.kind, privacy: .public)"
+        )
+    }
+
+    /// mac-258: how and how fast a create was answered (`ms` from `create begin`).
+    static func createAnswered(ms: Int, outcome: CreateOutcome, error: Error?) {
+        let line = createAnsweredLine(ms: ms, outcome: outcome, error: error)
+        if let fields = line.error {
+            logger.notice(
+                "BeebeebFileProvider: create answered ms=\(line.ms, privacy: .public) outcome=\(line.outcome, privacy: .public) code=\(fields.code, privacy: .public) domain=\(fields.domain, privacy: .public)"
+            )
+        } else {
+            logger.notice(
+                "BeebeebFileProvider: create answered ms=\(line.ms, privacy: .public) outcome=\(line.outcome, privacy: .public)"
+            )
         }
     }
 

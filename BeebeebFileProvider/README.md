@@ -7,9 +7,10 @@ Modern macOS File Provider foundation for the Finder drive surface.
 This target is intentionally thin:
 
 - registers a `Beebeeb` File Provider domain from the containing app;
-- presents ONE root folder — `Beebeeb`, the user's own files (task 1701 ruling:
-  no synthetic `My files` / `Shared with me` / `Offline` / `Conflicts` split;
-  shared files stay in the webapp for now);
+- presents ONE root folder — `Beebeeb`: the user's own files and, while something
+  is shared with them, the folder `Shared with me`, look only (no synthetic
+  `My files` / `Offline` / `Conflicts` split). `finder_shows_shared = false` in
+  the app's settings file takes that folder out of Finder;
 - forwards file enumeration and hydration to the Rust daemon over the local Unix socket;
 - maps daemon permission bits to Finder read/write/rename/delete capabilities.
 
@@ -45,20 +46,15 @@ scripts/build-fileprovider-extension.sh
 It creates:
 
 ```text
-src-tauri/target/fileprovider/BeebeebFileProvider.appex
-src-tauri/target/fileprovider/BeebeebFileProviderCtl
+target/fileprovider/BeebeebFileProvider.appex
+target/fileprovider/BeebeebFileProviderCtl
 ```
 
-Tauri embeds that generated bundle into
-`Beebeeb.app/Contents/PlugIns/BeebeebFileProvider.appex` during macOS bundle
-creation.
-
-After a local app build, sign the nested extension before the parent app:
-
-```sh
-scripts/sign-local-macos-app.sh \
-  src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Beebeeb.app
-```
+The macOS app embeds that generated bundle at
+`Beebeeb.app/Contents/PlugIns/BeebeebFileProvider.appex`. The 0.8.x Tauri app
+did that during its bundle build and signed the nested extension before the
+parent app; that app is gone in 0.9.0, and the packaging and signing order are
+carried in `native/beebeeb-drive-rune/docs/macos/packaging-signing-update.md`.
 
 The source-level check is still useful while editing Swift files:
 
@@ -77,6 +73,8 @@ xcrun swiftc -typecheck \
 | `XPCBridge.swift` | Typed daemon IPC client (enumerate, item, hydrate, write queue, changes, anchor, thumbnails), error mapping to `NSFileProviderErrorDomain`. |
 | `IPCFraming.swift` | Line-delimited JSON framing, timeouts, cancellation, write-request builder (checked by `scripts/check-ipc-timeouts.py`). |
 | `WorkingSetStore.swift` | App-Group persistence for sync anchors, materialized containers, change filtering. |
+| `SharedItems.swift` | The mark on a downloaded copy of a file somebody else shared. What may be done with it is the daemon's answer. |
+| `ExcludedNames.swift` | Asks the system once per version of the app's list of names to offer the excluded files again. |
 | `Info.plist` | Extension declaration, pipeline depths, `NSFileProviderDecorations` + badge UTI declarations, domain usage string. |
 | `Resources/badge-*.png` | Badge icons referenced by `UTImportedTypeDeclarations`; generated deterministically by `scripts/gen-badge-pngs.py` and copied into `Contents/Resources` by the build script. |
 
@@ -102,7 +100,7 @@ the pass count is enforced by `EXPECTED_TESTS` in that script).
 
 `BeebeebFileProviderCtl` is our own manual diagnostic tool (source:
 `BeebeebFileProviderTools/DomainControlTool.swift`, built to
-`src-tauri/target/fileprovider/BeebeebFileProviderCtl`). It is NOT used by the
+`target/fileprovider/BeebeebFileProviderCtl`). It is NOT used by the
 app or the extension; it exists for humans debugging domain state. It is
 unrelated to Apple's system `/usr/bin/fileproviderctl`.
 
@@ -115,8 +113,10 @@ Verbs (default `status`):
 | `remove` | `NSFileProviderManager.remove(_:mode: .preserveDirtyUserData)` for the domain: files that never reached the server are kept (task 1882). Prints `removed`, then `preserved: <folder>` only when that folder holds something (round 2: macOS reports a folder even when it kept nothing); otherwise `nothing kept: macOS reported <folder>, which is missing` (or `… empty`). | 0 removed; 1 error |
 | `signal-root` | `signalEnumerator(.rootContainer)` for the installed domain. | 0 signaled; 1 not installed or error |
 
-Unknown verbs exit 2. `scripts/qa-fileprovider.sh` wraps the SYSTEM
-`fileproviderctl` (dump/diagnose/evaluate) plus `pluginkit` for a health
+Unknown verbs exit 2. The 0.8.x QA harness (`scripts/qa-fileprovider.sh`, gone
+with the Tauri app; carried in
+`native/beebeeb-drive-rune/docs/macos/packaging-signing-update.md`) wrapped the
+SYSTEM `fileproviderctl` (dump/diagnose/evaluate) plus `pluginkit` for a health
 report; this ctl is the domain-level counterpart.
 
 If this later moves to a full Xcode target, keep the same contract:
@@ -190,7 +190,8 @@ Release verification for domain survival:
 1. Install the signed and notarized DMG into a clean macOS user.
 2. Launch Beebeeb, sign in, unlock, and call `BeebeebFileProviderDomain.install`.
 3. Confirm Finder shows the `Beebeeb` location with the user's real top-level
-   files at its root (single root, no synthetic subfolders — task 1701).
+   files at its root, and the folder `Shared with me` only when something is
+   shared with them (single root, no other synthetic subfolders).
 4. Reboot the Mac and confirm the same domain remains visible.
 5. Install a newer signed build over the old build and confirm the domain does
    not duplicate.
@@ -227,7 +228,7 @@ entry; spec §5). Only then does the app show the person that folder: an alert
 after a sign-out, the add rollback or the app-start sweep, and a row in Settings →
 Sync that stays until the person dismisses it (the latest kept folder is saved in
 `desktop.toml` as `kept_unsynced_folder`). Logs say only that files were kept,
-never the path. `src-tauri/src/finder_removal.rs` pins every removal in the repo to this
+never the path. `crates/beebeeb-engine/tests/file_provider_source_pins.rs` pins every removal in the repo to this
 mode. Limit: macOS counts a create or modify as synced once the extension has
 handed it to the app's upload queue, and sign-out purges that queue, so a file
 still queued at sign-out is not kept. Spec:

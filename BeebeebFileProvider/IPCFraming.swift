@@ -3,7 +3,7 @@ import Foundation
 
 // Wire framing + exchange for the desktop daemon's Unix socket (task 1670
 // issue 3). The contract is docs/IPC_PROTOCOL.md; the Rust half is
-// src-tauri/src/ipc_frame.rs -- keep the two in step.
+// crates/beebeeb-engine/src/ipc_frame.rs -- keep the two in step.
 //
 // Frame = ONE compact JSON value followed by a single "\n" (0x0A). Compact
 // JSON escapes every control character inside a string, so a raw 0x0A can
@@ -29,10 +29,10 @@ import Foundation
 enum IPCFraming {
     static let delimiter: UInt8 = 0x0A
 
-    /// Largest single reply the extension will buffer. A ListFileProviderItems
-    /// reply is ~350 bytes per item, so 32 MiB is ~90k items in one folder --
-    /// far beyond a usable Finder folder -- while still bounding the memory of
-    /// an extension process that has a tight limit.
+    /// Largest single reply the extension will buffer. A listing comes in
+    /// parts (`XPCBridge.enumerate`), and this limit is for one part, not for
+    /// the folder: it bounds the memory of an extension process that has a
+    /// tight limit.
     static let maxReplyBytes = 32 * 1024 * 1024
 
     /// Metadata calls (list / item / queue*) are database work in the daemon
@@ -571,6 +571,10 @@ enum IPCWriteKey {
 /// dropped by a refactor, and BeebeebFileProviderTests pins that both shapes
 /// carry it.
 enum IPCWriteRequest {
+    /// `NSFileProviderItemFields.filename` and `.parentItemIdentifier`, as plain bits: this file is Foundation only.
+    private static let filenameField: UInt64 = 1 << 1
+    private static let parentField: UInt64 = 1 << 2
+
     /// `deletionConflicted`: the system recreates an item it could not delete because the
     /// person edited it (`NSFileProviderCreateItemDeletionConflicted`). The template's
     /// identifier and content version then let the app modify the item the delete was for
@@ -634,6 +638,10 @@ enum IPCWriteRequest {
             "parent_id": parentIdentifier,
             "filename": filename,
             "kind": kind,
+            // The template names the name and parent the system last knew, changed or not. What the person did not
+            // change is the app's to say: another device can have renamed or moved the item since.
+            "name_changed": changedFields & filenameField != 0,
+            "parent_changed": changedFields & parentField != 0,
         ]
         if let contentsPath = contentsPath {
             payload["contents_path"] = contentsPath

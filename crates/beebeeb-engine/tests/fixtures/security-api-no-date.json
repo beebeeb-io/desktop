@@ -1,0 +1,5 @@
+{
+  "password_changed_at": null,
+  "two_factor": { "totp": true, "passkeys": 2 },
+  "sessions_count": 1
+}

@@ -1,5 +1,10 @@
 # Desktop capability contract — 2026-09-29 (task 1611)
 
+> **Status 2026-11-16:** this contract describes the 0.8.x app (a React UI in a Tauri shell). Both are gone in 0.9.0
+> on every OS; the native app is `native/beebeeb-drive-rune` over the engine `crates/beebeeb-engine`. The rules
+> below that live in the engine name their file there; the React and Tauri surfaces are the 0.8.x record (tag
+> `desktop-v0.8.25`).
+
 The shipping UI is desktop-owned React (`src/main.tsx`, compact `App.tsx`, main
 `WindowsApp.tsx`). `?platform=windows` selects a layout even on a Mac; it cannot
 authorize host actions. Rust `desktop_capabilities` supplies the actual host.
@@ -12,11 +17,14 @@ core supplies shared crypto/protocol primitives.
 | History | Global dialog, Versions & conflicts | Global dialog, Files action | list_file_versions / restore_file_version / list_version_conflict_center |
 | Activity | No timeline; native compact menu falls back to Status | Home summary, Activity; Windows tray recent list | account_activity / account_activity_feed / desktop_file_overview; the tray: desktop_recent_files |
 | Notifications | Local preferences | Activity inbox, Settings preferences | account_notifications (read-only inbox; no mark-read handler registered) |
-| Recipient shares | Mac File Provider namespace; Shared.tsx unmounted | Filesystem read access, no administration page | list_shared_roots; EngineBridge shared metadata/decryption |
+| Recipient shares | Mac: the folder "Shared with me" in Finder, look only; Shared.tsx unmounted | Filesystem read access, no administration page | list_shared_roots; EngineBridge shared metadata/decryption |
 
 Preserve supported routes and File Provider behavior. Unsupported actions are
 absent, including deep-link entry points, with a web alternative. Do not expose
 the unfinished Shared.tsx. Share creation/invites stay in the web app (1243/1245).
+On a Mac, Finder has one root: the person's own files and, while something is
+shared with them, the folder "Shared with me", look only. `finder_shows_shared = false`
+in the settings file takes that folder out of Finder.
 
 Backend capabilities describe implemented support, not authenticated state or
 successful installation. File Provider and CFAPI availability do not mean the
@@ -60,7 +68,7 @@ schema, dependency, installer identity, or File Provider changes.
 
 ## Capability presentation ruling — 2026-09-29 polish
 
-Guus: “style it with the existing design tokens/components used on the same
+the owner: “style it with the existing design tokens/components used on the same
 page (an info/notice row inside the card system, muted body text size, consistent
 spacing), and reuse that component for every alternative-text instance across
 shells”. Sync, cache-limit and unsupported-route explanations share a neutral
@@ -94,7 +102,7 @@ and Explorer against a non-default configured root, including after a root chang
 ## Backups protection — 2026-11-06 (LD-0113 D1, D2, Amendments 6, 7, 8a)
 
 The Backups root is the folder the server flags `system_role = "backups_root"` (state.db
-`files.system_role`), never a folder found by its name. Guus, 2026-11-06: "Protect the whole
+`files.system_role`), never a folder found by its name. the owner, 2026-11-06: "Protect the whole
 tree", and (19:30) Backups are read-only, contents included. In the drive (Explorer, Finder)
 nothing at or under the root is deleted, trashed, renamed, moved or written, and nothing is moved
 into it; backups are managed in the app, and opening and downloading them stay. The rule and its
@@ -110,7 +118,7 @@ a new item, a move into the tree (core's `Create` on the folder it goes into), a
 device's manifest. A device folder's manifest (`.device.json`) is never listed: not minted in
 Explorer, not listed in Finder, quick search or the app's recent lists (core's
 `is_hidden_backup_item`). The root carries core's `MSG_BADGE`, "Read-only". The rule is
-`src-tauri/src/backup_protect.rs`.
+`crates/beebeeb-engine/src/backup_protect.rs`.
 
 | Surface | How it refuses |
 |---|---|
@@ -139,11 +147,9 @@ Repeat data-dependent rows with empty, populated, locked and failed-load fixture
 Repeated per-file/per-folder/per-session controls are one action family; exercise
 at least two distinct fixture IDs so incorrect closure binding is detectable.
 
-The standalone `windows/` directory has **0 UI files**: its three Rust sources
-are the obsolete CLI daemon/config/API, not the shipping shell. Its `--start-minimized`,
-`--sync-path`, `--server-url`, `--log-level` flags and log-only remote polling are
-**dead to the release**. Do not run that daemon for U2. Active sources are
-`src/Windows*.tsx`, `src/windows/`, shared `src/`, and `src-tauri/src/lib.rs`.
+The standalone `windows/` directory (an obsolete CLI daemon prototype, never the shipping shell) was deleted for
+0.9.0. In 0.8.x the active sources were the React `src/Windows*.tsx`, `src/windows/`, shared `src/`, and the Tauri
+shell's `lib.rs` (tag `desktop-v0.8.25`).
 
 | ID | Surface / every action family | Handler / destination | Classification and U2 assertion |
 | --- | --- | --- | --- |
@@ -209,7 +215,7 @@ are the obsolete CLI daemon/config/API, not the shipping shell. Its `--start-min
 | U59 | Tray context Open Beebeeb, Hide, Start at login, Quit | `show_main_app_window_impl`, window.hide, autostart manager, Tauri quit | Wired; process count/window visibility/autostart state |
 | U60 | Auth-expired banner Sign in again | `forceReauth`: on Windows/Linux `clear_session` then `open_onboarding_window`; on macOS `open_reauth_window` (R8) | Wired; Windows/Linux stop if clearing fails and the old account is never retained; macOS clears nothing, the same account keeps its keys, queue and Finder, and another account gets the switch warning |
 | U61 | Conflict window Keep mine/Keep theirs/Keep both | `conflict_content_preview`, `resolve_conflict(local/remote/both)` | Wired; exact queued operation and version bytes, W-lane durability |
-| U62 | Shared-with-me / share administration | `list_shared_roots` exists but Shared.tsx unmounted | Dead page/unoffered; recipient read/decrypt in engine/filesystem only; creation/invites in web app |
+| U62 | Shared-with-me / share administration | `list_shared_roots` exists but Shared.tsx unmounted | Dead page/unoffered; recipient read/decrypt in engine/filesystem, on a Mac also the folder "Shared with me" in Finder (look only); creation/invites in web app |
 | U63 | Error toasts close; modals Escape/backdrop/Cancel; disabled busy controls | ToastProvider/Modal/local state | Wired/local; focus returns correctly, duplicate submissions prevented |
 
 ### Native menu and keyboard checklist
@@ -238,7 +244,7 @@ them (`no_windows_or_linux_menu_shortcut_is_a_web_view_browser_key_or_an_altgr_c
 | Files (Ctrl+1); Activity (Ctrl+2); Trash (Ctrl+4) | `open_menu_view` | Correct page, including already-open window |
 | Zoom in (Ctrl+=); out (Ctrl+-); Actual size (Ctrl+0) | WebView zoom | Visible zoom and reset |
 | Documentation; Keyboard shortcuts (Ctrl+/); Service status | external constants in lib.rs | Correct reachable page |
-| Report a problem | diagnostics export + support URL | Bundle holds queue counts, an error code and an allow-list-filtered last error (paths and every file or folder name the state DB knows are removed; a name the DB does not know survives only if it is a standard error word or digits, and UUIDs and the server address are kept; task 1685); email draft opens without the local bundle path |
+| Report a problem | diagnostics export + support URL | Bundle (`format` 2) holds the build (version, channel, commit), the system (name, version, processor), what the app was doing in words (signed in or not, never the email; sync; Finder setup; lock setting; free disk space in round numbers), queue counts, an error code, an allow-list-filtered last error (paths and every file or folder name the state DB knows are removed; a name the DB does not know survives only if it is a standard error word or digits, and UUIDs and the server address are kept; task 1685) and the newest lines of the app's own log (at most 1000 lines and 256 KB, through the log's allow-list and the engine's own last pass: no token, key, email address, web address detail or path, the home folder as `~`); email draft opens without the local bundle path. The dialog stays after "Save and write email" and, like Get help and the Diagnostics page after an export, shows support's address as selectable text with Copy address and Copy message (the draft's own text), for a Mac with no email account or webmail. With nobody signed in, or locked, the window shows no dialog: the Help menu's item asks the system's own question, which says the address and has Write email, Copy address and Cancel |
 | Cut/Copy/Paste/Select all | Tauri predefined edit menu | WebView text selection/editing |
 | About Beebeeb | Tauri predefined about dialog | Version/product identity |
 

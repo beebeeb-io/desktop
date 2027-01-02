@@ -1,0 +1,16 @@
+{
+  "score": 3,
+  "max": 3,
+  "label": "Excellent",
+  "factors": [
+    { "key": "email_verified", "satisfied": true },
+    { "key": "two_factor_enabled", "satisfied": true },
+    { "key": "all_devices_recognized", "satisfied": true }
+  ],
+  "honest": {
+    "all_devices_recognized": true,
+    "totp_enabled": true,
+    "passkey_count": 2,
+    "phrase_saved": true
+  }
+}

@@ -763,7 +763,7 @@ check("1701: the root container item grants .allowsReading + .allowsAddingSubIte
 
 // The two new capability bits cross the bridge with the SAME numbering as the
 // Rust payload builder (CAP_REPARENT = 1 << 5, CAP_TRASH = 1 << 6 in
-// src-tauri/src/ipc_socket.rs). Finder blocks drag-MOVE and drag-to-Trash on
+// crates/beebeeb-engine/src/ipc_socket/protocol.rs). Finder blocks drag-MOVE and drag-to-Trash on
 // items whose mapped NSFileProviderItemCapabilities lacks them.
 
 func item1697(capabilities: Int, kind: BeebeebItemKind = .file) -> BeebeebProviderItem {
@@ -1013,18 +1013,18 @@ check("1697-T1: a raw daemon decimal fails decodeAnchor — the bug this fixes �
     try expect(WorkingSetStore.encodeDaemonAnchor("garbage-anchor") == nil, "an unparseable daemon anchor must never be handed to the system (callers keep the starting anchor)")
 }
 
-check("1701: working-set filter — the root container is always materialized; namespace ids are gone") {
+check("1701: working-set filter — the root container is always materialized; a namespace id only once it is listed") {
     let materialized: Set<String> = ["some-unrelated-folder"]
     try expect(
         WorkingSetStore.changeTouchesMaterialized(oldParent: nil, newParent: NSFileProviderItemIdentifier.rootContainer.rawValue, materialized: materialized),
         "changes under the root container must always be reported"
     )
-    // Task 1701: the synthetic namespace ids are no longer a Finder surface
-    // (one "Beebeeb" root). A change parented to one must be dropped.
+    // Task 1701: no namespace id is always materialized. "Shared with me" is a folder like any other (its changes
+    // pass once the system has listed it, SharedItemsTests.swift); the other three are no longer in Finder.
     for ns in ["namespace:my_files", "namespace:shared_with_me", "namespace:offline", "namespace:conflicts"] {
         try expect(
             !WorkingSetStore.changeTouchesMaterialized(oldParent: nil, newParent: ns, materialized: materialized),
-            "\(ns) is no longer enumerated (1701): its changes must be dropped by the working-set filter"
+            "\(ns) is not in the materialized set: its changes must be dropped by the working-set filter"
         )
     }
 }
@@ -1045,6 +1045,58 @@ check("1697: working-set filter — materialized parents pass, unknown fail, emp
     try expect(WorkingSetStore.changeTouchesMaterialized(oldParent: "dir-9", newParent: "dir-1", materialized: materialized), "a move INTO a materialized folder passes")
     try expect(WorkingSetStore.changeTouchesMaterialized(oldParent: nil, newParent: "dir-9", materialized: nil), "no tracked set = the whole dataset (fail open)")
     try expect(WorkingSetStore.changeTouchesMaterialized(oldParent: nil, newParent: "dir-9", materialized: []), "an empty set is fail-open too")
+}
+
+// Fix-all 2, item 12: an item moved out of the top level into a folder the system never listed. The daemon names the
+// top level as the parent the move LEFT (a plain nil also means "no parent known": a new row's log row is written before
+// its parent). The root container is always materialized, so the change must pass, and the root container's own change
+// enumeration must see the item go.
+check("fix-all-2-12: a move out of the top into an unlisted folder is reported, by the working set and by the root container") {
+    let root = NSFileProviderItemIdentifier.rootContainer.rawValue
+    let materialized: Set<String> = ["listed-dir"]
+    try expect(
+        WorkingSetStore.changeTouchesMaterialized(oldParent: root, newParent: "unlisted-dir", materialized: materialized),
+        "a move whose old parent is the root container passes the working-set filter"
+    )
+    try expect(
+        !WorkingSetStore.changeTouchesMaterialized(oldParent: nil, newParent: "unlisted-dir", materialized: materialized),
+        "a nil old parent is still 'no parent known': a new row in an unlisted folder is dropped"
+    )
+    func moved(oldParent: String?, newParent: String?) -> XPCBridge.DaemonChange {
+        XPCBridge.DaemonChange(
+            fileID: "moved-1",
+            kind: "reparented",
+            oldParentID: oldParent,
+            newParentID: newParent,
+            item: BeebeebProviderItem(
+                identifier: "moved-1",
+                parentIdentifier: "unlisted-dir",
+                filename: "f.txt",
+                kind: .file,
+                sizeBytes: 1,
+                contentType: nil,
+                status: "local",
+                capabilities: BeebeebProviderItem.read,
+                versionIdentifier: nil
+            )
+        )
+    }
+    try expect(
+        FileProviderEnumerator.changeBelongsToContainer(
+            moved(oldParent: root, newParent: "unlisted-dir"),
+            container: .workingSet,
+            materialized: materialized
+        ),
+        "workingSet: the move out of the top is reported"
+    )
+    try expect(
+        FileProviderEnumerator.changeBelongsToContainer(
+            moved(oldParent: root, newParent: "unlisted-dir"),
+            container: .rootContainer,
+            materialized: materialized
+        ),
+        "the root container's own enumeration sees the item leave it"
+    )
 }
 
 check("1697: changeBelongsToContainer — per-container filtering (old-or-new parent)") {
@@ -1070,6 +1122,38 @@ check("1697: changeBelongsToContainer — per-container filtering (old-or-new pa
         )
     }
     let materialized: Set<String> = ["dir-1"]
+    func keep(kind: String, pinned: Bool) -> XPCBridge.DaemonChange {
+        XPCBridge.DaemonChange(
+            fileID: "kept-1",
+            kind: kind,
+            oldParentID: nil,
+            newParentID: "dir-9",
+            item: BeebeebProviderItem(
+                identifier: "kept-1",
+                parentIdentifier: "dir-9",
+                filename: "f.txt",
+                kind: .file,
+                sizeBytes: 1,
+                contentType: nil,
+                status: "cloud_only",
+                capabilities: BeebeebProviderItem.read,
+                versionIdentifier: nil,
+                pinned: pinned
+            )
+        )
+    }
+    for change in [keep(kind: "modified", pinned: true), keep(kind: "kept", pinned: true)] {
+        try expect(
+            FileProviderEnumerator.changeBelongsToContainer(change, container: .workingSet, materialized: materialized),
+            "workingSet: a kept item is reported from a folder nobody opened"
+        )
+    }
+    try expect(
+        FileProviderEnumerator.changeBelongsToContainer(
+            keep(kind: "kept", pinned: false), container: .workingSet, materialized: materialized
+        ),
+        "workingSet: a released item is reported from a folder nobody opened"
+    )
     try expect(
         FileProviderEnumerator.changeBelongsToContainer(
             change(kind: "modified", itemParent: "dir-1", oldParent: nil, newParent: nil),
@@ -1112,6 +1196,48 @@ check("1697: changeBelongsToContainer — per-container filtering (old-or-new pa
     )
 }
 
+check("changes are reported one page of the log at a time, each with its own anchor") {
+    // 250 changes, pages of 100; the changes 101...200 are of another folder.
+    let page: (String?) -> XPCBridge.ChangesPage = { cursor in
+        let from = cursor.flatMap { Int($0) } ?? 0
+        let to = min(from + 100, 250)
+        let changes = (from..<to).map { index in
+            XPCBridge.DaemonChange(
+                fileID: "f-\(index + 1)",
+                kind: "deleted",
+                oldParentID: (100..<200).contains(index) ? "other" : "dir-1",
+                newParentID: nil,
+                item: nil
+            )
+        }
+        return XPCBridge.ChangesPage(changes: changes, nextAnchor: String(to))
+    }
+    let belongs: (XPCBridge.DaemonChange) -> Bool = { $0.oldParentID == "dir-1" }
+    let first = FileProviderEnumerator.nextBatch(after: nil, belongs: belongs, page: page)
+    try expect(first.deletions.count == 100 && first.anchor == "100" && first.moreComing, "the first page, and more")
+    let second = FileProviderEnumerator.nextBatch(after: first.anchor, belongs: belongs, page: page)
+    try expect(second.deletions.count == 50 && second.anchor == "250" && second.moreComing, "a page with nothing for the container is passed over")
+    try expect(second.deletions.first?.rawValue == "f-201", "nothing is said twice")
+    let last = FileProviderEnumerator.nextBatch(after: second.anchor, belongs: belongs, page: page)
+    try expect(last.deletions.isEmpty && last.anchor == "250" && !last.moreComing, "the end of the log")
+    let tail = FileProviderEnumerator.nextBatch(after: "100", belongs: { _ in false }, page: page)
+    try expect(tail.anchor == "250" && !tail.moreComing, "the anchor passes changes that are not reported")
+    let empty = FileProviderEnumerator.nextBatch(after: nil, belongs: belongs) { _ in
+        XPCBridge.ChangesPage(changes: [], nextAnchor: nil)
+    }
+    try expect(empty.anchor == nil && !empty.moreComing, "an empty log has no anchor")
+}
+
+check("the question for the working set says so, a folder's does not") {
+    let asked = XPCBridge.changesRequest(sinceAnchor: "41", limit: 100, workingSet: true)["ListChanges"] as? [String: Any]
+    try expect(asked?["working_set"] as? Bool == true, "the working set's question says so")
+    try expect(asked?["since_anchor"] as? String == "41" && asked?["limit"] as? Int == 100, "from where, and how many")
+    let folder = XPCBridge.changesRequest(sinceAnchor: "41", limit: 100, workingSet: false)["ListChanges"] as? [String: Any]
+    try expect(folder != nil && folder?["working_set"] == nil, "a folder's question does not name the field")
+    let first = XPCBridge.changesRequest(sinceAnchor: nil, limit: 100, workingSet: true)["ListChanges"] as? [String: Any]
+    try expect(first != nil && first?["since_anchor"] == nil, "without an anchor there is none in the request")
+}
+
 check("1697: page tokens — system initial pages decode to offset 0, minted tokens resume, garbage restarts") {
     try expect(FileProviderEnumerator.pageOffset(NSFileProviderPage(Data(NSFileProviderPage.initialPageSortedByName as NSData))) == 0, "InitialPageSortedByName is a fresh start")
     try expect(FileProviderEnumerator.pageOffset(NSFileProviderPage(Data(NSFileProviderPage.initialPageSortedByDate as NSData))) == 0, "InitialPageSortedByDate is a fresh start")
@@ -1119,6 +1245,96 @@ check("1697: page tokens — system initial pages decode to offset 0, minted tok
     let token = Data("beebeeb-page:120".utf8)
     try expect(FileProviderEnumerator.pageOffset(NSFileProviderPage(token)) == 120, "a minted resume token names its offset")
     try expect(FileProviderEnumerator.pageOffset(NSFileProviderPage(Data("corrupt".utf8))) == 0, "corrupt tokens restart (idempotent), never fail")
+}
+
+check("page tokens name the last item given, and the forms without it are still read") {
+    let read: (String) -> (offset: Int, list: String?, last: String?) = {
+        FileProviderEnumerator.pageToken(NSFileProviderPage(Data($0.utf8)))
+    }
+    let whole = read("beebeeb-page:120:ab12cd34:f-7")
+    try expect(whole.offset == 120 && whole.list == "ab12cd34" && whole.last == "f-7", "offset, list and item, got \(whole)")
+    let colon = read("beebeeb-page:120:ab12cd34:namespace:shared_with_me")
+    try expect(colon.last == "namespace:shared_with_me", "an identifier may hold a colon, got \(colon)")
+    let noItem = read("beebeeb-page:120:ab12cd34")
+    try expect(noItem.offset == 120 && noItem.list == "ab12cd34" && noItem.last == nil, "without an item, got \(noItem)")
+    let noList = read("beebeeb-page:120")
+    try expect(noList.offset == 120 && noList.list == nil && noList.last == nil, "without a list, got \(noList)")
+}
+
+/// Files whose names have the order of their numbers.
+func listedFiles(_ numbers: [Int], identifier: (Int) -> String = { "f-\($0)" }) -> [BeebeebProviderItem] {
+    numbers.map { number in
+        BeebeebProviderItem(
+            identifier: identifier(number),
+            parentIdentifier: "dir-1",
+            filename: String(format: "%03d.txt", number),
+            kind: .file,
+            sizeBytes: 1,
+            contentType: nil,
+            status: "local",
+            capabilities: BeebeebProviderItem.read,
+            versionIdentifier: nil
+        )
+    }
+}
+
+/// One page of ten; nothing changes while a list is kept.
+func listedPage(
+    _ pages: ListedPages, from offset: Int, in list: String?, after last: String?, of items: [BeebeebProviderItem]
+) throws -> ListedPages.Page {
+    try pages.page(
+        of: NSFileProviderItemIdentifier("dir-1"), from: offset, in: list, after: last, size: 10,
+        anchor: { "1" }, changedSince: { _ in false }, read: { items }
+    )
+}
+
+check("a page asked after its list was let go of goes on at the right item") {
+    let all = Array(1...40)
+    // Twenty were given, the last of them f-20; nobody keeps the list.
+    let page: ([Int], String?) throws -> [String] = { numbers, last in
+        try listedPage(ListedPages(), from: 20, in: "gone", after: last, of: listedFiles(numbers)).items.map(\.identifier)
+    }
+    try expect(try page(all, "f-20").first == "f-21", "nothing changed: the next item")
+    try expect(try page(all.filter { $0 != 5 }, "f-20").first == "f-21", "one before it was deleted: still the next item")
+    // f-20 itself is gone: half a page back.
+    try expect(try page(all.filter { $0 != 20 }, "f-20").first == "f-16", "the named item is gone: half a page back")
+    try expect(try page([0] + all, "f-20").first == "f-15", "the named item stands later: half a page back")
+    try expect(try page(all, nil).first == "f-16", "no item named: half a page back")
+    try expect(try page([1, 2, 3], "f-20").isEmpty, "a list that became shorter than the place ends")
+}
+
+check("every item that is left is given when no list is kept between the pages") {
+    for gone in [5, 10] {
+        var numbers = Array(1...40)
+        var given = Set<String>()
+        var token: (offset: Int, list: String?, last: String?) = (0, nil, nil)
+        var turns = 0
+        while true {
+            // A new `ListedPages` each time: nobody kept the list.
+            let page = try listedPage(
+                ListedPages(), from: token.offset, in: token.list, after: token.last, of: listedFiles(numbers)
+            )
+            given.formUnion(page.items.map(\.identifier))
+            turns += 1
+            try expect(turns < 20, "the pages end")
+            guard let next = page.next else { break }
+            token = FileProviderEnumerator.pageToken(NSFileProviderPage(Data(next.utf8)))
+            try expect(token.last == page.items.last?.identifier, "the token names the last item given")
+            numbers.removeAll { $0 == gone }
+        }
+        try expect(given.isSuperset(of: numbers.map { "f-\($0)" }), "every item that is left is given, without f-\(gone)")
+    }
+}
+
+check("a long identifier is left out of the token") {
+    let long = String(repeating: "x", count: 201)
+    let page = try listedPage(
+        ListedPages(), from: 0, in: nil, after: nil, of: listedFiles(Array(1...20)) { "\(long)\($0)" }
+    )
+    let next = page.next ?? ""
+    let token = FileProviderEnumerator.pageToken(NSFileProviderPage(Data(next.utf8)))
+    try expect(token.offset == 10 && token.list != nil && token.last == nil, "offset and list only")
+    try expect(next.utf8.count < 100, "the token stays short, got \(next.utf8.count)")
 }
 
 check("1697: XPCBridge decodes the change page (anchor + kinds + items)") {
@@ -1239,7 +1455,7 @@ check("1698-C3: a PINNED FOLDER also reports .downloadEagerlyAndKeepDownloaded (
     try expect(item.contentPolicy == .downloadEagerlyAndKeepDownloaded, "pinned folder contentPolicy got \(item.contentPolicy.rawValue)")
 }
 
-check("1698-C4: an UNPINNED item reports .inherited (root default governs)") {
+check("1698-C4: an UNPINNED item reports .downloadLazily itself (a kept parent does not keep it)") {
     var model = item1697(capabilities: BeebeebProviderItem.read)
     model = BeebeebProviderItem(
         identifier: model.identifier,
@@ -1254,7 +1470,7 @@ check("1698-C4: an UNPINNED item reports .inherited (root default governs)") {
         pinned: false
     )
     let item = FileProviderItem(model: model)
-    try expect(item.contentPolicy == .inherited, "unpinned contentPolicy got \(item.contentPolicy.rawValue)")
+    try expect(item.contentPolicy == .downloadLazily, "unpinned contentPolicy got \(item.contentPolicy.rawValue)")
 }
 
 check("1698-C5: decodeItem reads the daemon's `pinned` field (absent = false, older daemons)") {
@@ -1287,7 +1503,7 @@ check("1698-T1: item(for: trashContainer) is answered locally as a system folder
     let item = try XPCBridge().item(identifier: .trashContainer)
     try expect(item.identifier == NSFileProviderItemIdentifier.trashContainer.rawValue, "the trash container identifies itself")
     try expect(item.kind == .folder, "the trash container is a folder")
-    try expect(item.capabilities == BeebeebProviderItem.read, "the system trash is read-only to us, got \(item.capabilities)")
+    try expect(item.capabilities == BeebeebProviderItem.read | BeebeebProviderItem.addSubItems, "items are moved into and out of the Trash, nothing else, got \(item.capabilities)")
 }
 
 check("1698-T2: deleteDisposition rejects a non-recursive NON-EMPTY folder with directoryNotEmpty") {
@@ -1771,9 +1987,9 @@ check("a queued create or modify never asks the system to re-fetch its own bytes
     try expect(queued.item?.itemIdentifier.rawValue == "1697-item", "the item the app returned must be handed to the system")
 
     let ignored = FileProviderExtension.queuedWriteCompletion(
-        WriteQueueResult(item: nil, ignored: true, message: "ignored temporary item")
+        WriteQueueResult(item: nil, ignored: true, message: "not synced"), creates: true
     )
-    try expect(!ignored.shouldFetchContent, "an ignored temporary item is never fetched")
+    try expect(!ignored.shouldFetchContent, "an ignored item is never fetched")
     try expect(ignored.item == nil, "an ignored item returns no item")
 }
 
@@ -1794,10 +2010,22 @@ check("a queued write without an item is an error, never a nil item") {
     try expect((error as NSError).code == NSFileProviderError.serverUnreachable.rawValue,
                "serverUnreachable: the system retries and keeps the file on disk (REPL.h:731-736)")
     try expect(error.isTransient, "transient, never definitive")
-    let ignored = FileProviderExtension.queuedWriteCompletion(
-        WriteQueueResult(item: nil, ignored: true, message: "ignored temporary item")
-    )
-    try expect(ignored.error == nil, "an ignored temporary item is not an error")
+    // The same for an ignored one: without an error the system deletes the file, or the folder
+    // with everything in it. A create stays on disk, not synced. A modify is an item of the
+    // account, and `excludedFromSync` would have the system ask for its deletion.
+    let answer = WriteQueueResult(item: nil, ignored: true, message: "not synced")
+    let create = FileProviderExtension.queuedWriteCompletion(answer, creates: true)
+    let excluded = create.error.map { $0 as NSError }
+    try expect(excluded?.domain == NSFileProviderErrorDomain
+               && excluded?.code == NSFileProviderError.excludedFromSync.rawValue,
+               "an ignored create is excluded from sync, got \(String(describing: excluded))")
+    let modify = FileProviderExtension.queuedWriteCompletion(answer)
+    let kept = modify.error.map { $0 as NSError }
+    try expect(modify.item == nil && kept?.domain == NSFileProviderErrorDomain
+               && kept?.code == NSFileProviderError.cannotSynchronize.rawValue,
+               "an ignored modify keeps the item and its change on disk, got \(String(describing: kept))")
+    let line = ExtensionLog.createAnsweredLine(ms: 1, outcome: .ignored, error: create.error)
+    try expect(line.outcome == "ignored", "logged as ignored, not as a failure: \(line)")
     let queued = FileProviderExtension.queuedWriteCompletion(
         WriteQueueResult(item: item1697(capabilities: BeebeebProviderItem.read), ignored: false, message: "queued")
     )
@@ -1904,8 +2132,8 @@ check("WriteRetryLater decodes to the transient uploadStagingFailed, never canno
 // MARK: - ExtensionLog: what each line logs (spec 2026-10-09 §11)
 
 // The unified log shows a value only when the line marks it public, so a line must be built
-// from closed values. These tests check what each line is built from; `extension_log_pin` in
-// src-tauri checks the source by matching text (its module doc says exactly what it checks).
+// from closed values. These tests check what each line is built from;
+// crates/beebeeb-engine/tests/file_provider_source_pins.rs checks the source by matching text.
 
 check("the write-options line carries the call, the raw bitmask and a UUID item id") {
     let uuid = "4f1c2a9e-0d3b-4c5e-9a7f-1b2c3d4e5f60"
@@ -1984,6 +2212,63 @@ check("an error is logged by its domain and code; a staging cause only in the cl
     ExtensionLog.uploadStagingFailed(staged)
     ExtensionLog.hydrateCacheDirFailed(copyFailure)
     ExtensionLog.signalErrorResolvedFailed(copyFailure)
+}
+
+// MARK: dm-41: unreachable daemon at the root, anchor expiry, filter reset
+check("dm41: an unreachable daemon at the root is a retryable error, not an empty success") {
+    let error = FileProviderEnumerator.rootListingError() as NSError
+    try expect(error.domain == NSFileProviderErrorDomain && error.code == NSFileProviderError.serverUnreachable.rawValue,
+               "serverUnreachable expected, got \(error)")
+}
+
+check("dm41: a daemon 'sync anchor expired' answer resets the stale filter and expires the anchor") {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("dm41-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: url) }
+    WorkingSetStore.save(WorkingSetStore.State(lastAnchor: "v1:900", materializedContainers: ["a", "b"]), to: url)
+    let mapped = FileProviderEnumerator.changesError(
+        BeebeebIPCError.daemonRejected("sync anchor expired: fp sync anchor is ahead of this database (expired)"),
+        stateURL: url
+    ) as NSError
+    try expect(mapped.code == NSFileProviderError.syncAnchorExpired.rawValue, "expected syncAnchorExpired, got \(mapped)")
+    let state = WorkingSetStore.load(from: url)
+    try expect(state.materializedContainers.isEmpty && state.lastAnchor == nil, "the stale state must be cleared")
+    let other = FileProviderEnumerator.changesError(BeebeebIPCError.daemonRejected("boom"), stateURL: url)
+    try expect(!FileProviderEnumerator.isAnchorExpired(other), "other errors pass through")
+}
+
+// MARK: dm-54: mayAlreadyExist, daemon-down below the root, non-expired ListChanges errors
+check("dm54: mayAlreadyExist finds the existing item by parent + name + kind (no second create)") {
+    var listed: [String] = []
+    let found = try FileProviderExtension.existingItem(
+        parent: NSFileProviderItemIdentifier("p1"), filename: "report.txt", kind: .file,
+        list: { parent in listed.append(parent.rawValue); return [item1697(capabilities: 0)] }
+    )
+    try expect(found?.identifier == "1697-item" && listed == ["p1"], "existing item expected, got \(String(describing: found))")
+    let folder = try FileProviderExtension.existingItem(
+        parent: NSFileProviderItemIdentifier("p1"), filename: "report.txt", kind: .folder,
+        list: { _ in [item1697(capabilities: 0)] }
+    )
+    let other = try FileProviderExtension.existingItem(
+        parent: NSFileProviderItemIdentifier("p1"), filename: "new.txt", kind: .file,
+        list: { _ in [item1697(capabilities: 0)] }
+    )
+    try expect(folder == nil && other == nil, "a different kind or name is not the same item")
+}
+
+check("dm54: a non-expired ListChanges error is retryable, never syncAnchorExpired") {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("dm54-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: url) }
+    WorkingSetStore.save(WorkingSetStore.State(lastAnchor: "v1:5", materializedContainers: ["a"]), to: url)
+    let mapped = FileProviderEnumerator.changesError(
+        BeebeebIPCError.daemonRejected("sync anchor expired: database is locked"), stateURL: url
+    ) as NSError
+    try expect(mapped.code == NSFileProviderError.serverUnreachable.rawValue, "serverUnreachable expected, got \(mapped)")
+    try expect(WorkingSetStore.load(from: url).lastAnchor == "v1:5", "state must survive a transient error")
+}
+
+check("dm54: daemon-down error for any container is serverUnreachable") {
+    let error = BeebeebIPCError.daemonUnavailable as NSError
+    try expect(error.code == NSFileProviderError.serverUnreachable.rawValue, "got \(error)")
 }
 
 print("ipc-framing: \(passed) passed, \(failed) failed")

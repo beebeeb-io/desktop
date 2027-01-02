@@ -1,60 +1,133 @@
-# Beebeeb Desktop 0.8.25 - Windows: file and folder names come back after a full re-sync, and updates are checked more strictly
+# Beebeeb Desktop 0.9.12 - the free trial in the app, and fewer false alarms
 
-0.8.25 is a fix release for Windows and Linux. It repairs a fault that made the app show "Unavailable file" instead of the names of your files and folders after it read your whole file list again, and it makes the app stricter about which update it accepts. It also prepares Windows installs for the next version of the app, 0.9.0. Your files in your vault were never changed by the naming fault: only what this PC showed was wrong.
+0.9.12 is the twelfth alpha of the native Beebeeb Drive app. A new account can start the free trial in the app, without a card. A file that a power cut left empty is not sent as a new version, a folder deleted while a program is in it is gone here and in the account, and after a lock an open text is as you left it. The app no longer says that something is wrong when nothing is. It goes to the alpha channel first and then to the beta channel. This is an early build: expect rough edges, and do not rely on it as your only copy of anything.
 
 **Known limitations:**
-- **Windows, after the names come back:** the app renames each affected file and folder on this PC back to its real name, one by one. With many files this can take a while. What Explorer shows for the old "Unavailable file ..." entries after the heal has not been observed on an installed build yet. The heal is covered by tests on Windows (48 passed, 0 failed), Linux (47 passed, 0 failed) and macOS (within CI's 2981-test library run), and 22 of 22 deliberate breakages of the heal were caught by a test. No installed 0.8.24 was updated to 0.8.25 before this alpha; the alpha channel is where that is checked first. 0.8.25 goes to beta and stable only after it has been seen on a real install and after one 0.8.25 install has taken a later update. If you see leftover "Unavailable file ..." entries after updating: they are safe to leave; please report them.
-- **Windows, moving to 0.9.0:** an install must be on 0.8.25 before it is offered 0.9.0. This happens by itself through two updates: first to 0.8.25, then to 0.9.0.
-- **macOS is not protected by the stricter update rules yet.** 0.8.25 is not released for macOS, so a Mac stays on its current version and keeps reading today's update address, checked with the first update key only. Someone able to change the update list there could still make a Mac show an update that is not the newest one. A Mac on 0.8.21 or later never installs an update by itself: it shows a "Download update" link to the Beebeeb site.
-- **Linux:** the Linux app still cannot sign in: it has no support for a system password store, and its sign-in window says "This feature is not available on this device."
-- **Still as in 0.8.24:** the limitations listed in 0.8.24's notes still apply.
+- **Shared with me in Finder (Mac):** you can open and copy what is there, but not change it: no renaming, moving, deleting or adding in Finder yet. A copy you make in Finder is locked at first; turn that off under Get Info.
+- **Shared files (Mac):** a file somebody shared with you cannot be edited in the app yet.
+- **New files in a folder you shared:** what you add from the app to a folder you already shared can be opened by the others only after you share it from the web.
+- **"Not now":** when Beebeeb asks whether others may open a file and you choose Not now, that counts for this computer only.
+- **Moving or deleting what somebody shared with you:** only the owner can move or delete the shared file or folder itself for now. Moving items between your own folders and somebody else's folder is not possible yet either.
+- **Files that are only online in OneDrive (Windows):** they are not backed up. The Backups page names what could not be backed up.
+- **Names with an unfinished ending (Windows):** a file you rename to a name ending in `.tmp`, `.part` or `~` while Beebeeb is closed is listed as not sent. It keeps its old name in your account, and you can upload it as a new file from the list.
+- **A copy with a colon in its name (Windows):** a copy made before with a colon in its name needs another name once.
+- **While "Preparing your files" shows (Mac):** a link to Beebeeb opens Files and not its own page, and a Quit from outside the app is not followed. Both work once Files is open.
+- **Linux:** the Linux app cannot sign in yet.
 
 ### What's New
 
-- **[Windows] Ready for the next version of the app.** 0.9.0 will be a new build of Beebeeb for Windows. From 0.8.25 on, a Windows install looks for it at a new update address first. A list of updates at that address must be signed by Beebeeb with the new update key, for this app and for the channel you follow, before the app uses it, and it may only offer 0.9.0 or later. The app also refuses a list that says it was signed before the new key existed, one signed more than 24 hours ahead of this PC's clock, and one older than a list it already accepted. If the list is not there yet, the app uses today's address as before. If the list is there and anything about it is wrong, the app refuses it and installs nothing: it does not fall back to the old address.
-- **[Windows] [Linux] Two update keys, each for its own versions.** 0.8.25 trusts two Beebeeb update keys and never mixes them. The key every release so far was signed with is accepted only at today's update address and only for versions below 0.9.0. The new key is accepted only at the new address and only for 0.9.0 and later. An update signed with the right key for the wrong kind of version is refused. 0.8.25 itself is signed with the first key, so every earlier install accepts it.
-- **[Windows] Sync is stopped cleanly before 0.9.0 installs.** Before the installer of 0.9.0 or later starts, the app lets uploads that are running finish (it waits up to two minutes), stops sync, and disconnects the Beebeeb folder from Explorer. If an upload is still running after two minutes, the app does not install the update, interrupts nothing, and says so; try again when the upload has finished. An upload that starts in the last moment before sync stops can still be cut; it stays queued and is sent again after the update.
+- **A new account can start the free trial in the app, without a card.**
+- **After a lock,** an open text is as you left it, without a question.
+- **A document made and saved without a connection** is sent as one file, with your last words.
+- **Changes in shared folders** arrive while a large file goes up.
+- **"Sync anyway"** stays on after a restart.
+- **The status line** says Offline when the server cannot be reached; "Sync stopped" only when the sync stopped.
+- **Backups of a phone or another computer** are shown with their folders, also when that device left no status.
+- **An open window on a file that somebody stopped sharing** saves into the file in your own Files.
+- **Mac: a start that has to read the list of files again** shows a window while you wait.
+- **Mac: a save** is in Finder at once.
+- **"Make missing thumbnails"** counts every file.
 
 ### Bug Fixes / Hardening
 
-- **[Windows] File and folder names show again after a full re-sync (task 2446).**
-  - **Before:** since 2 November 2026 the server's full file list carries three empty fields on every ordinary file. The app read an empty field as "this file came in through a file request", could not make sense of it, and marked the file as unavailable before it even tried the file's own key. Every file and folder of a fresh sign-in, or of an install that read the full list again, showed as "Unavailable file" followed by a code.
-  - **Now:** an empty field means what it says, and the file's own key is used. An install that was already hit reads the full list once more by itself and gives every file and folder its name back. A file that is rightly unavailable stays unavailable: the repair never unlocks anything by itself. If that read fails, sync goes on as before and the app tries again later: after a minute, then after twice as long each time, at most once an hour, also after a restart. A file this PC cannot store at that moment, or one that still has a change of yours waiting to be sent, is left as it is and read again at the next try.
-  - **Tests:** the fault was first reproduced on the 0.8.24 code with rows shaped like the server's (2 new tests, 2 failed), then fixed (2 passed). 4 more tests cover the repair: a failed read leaves it pending, the next good read completes it, a healthy install reads nothing extra, and a rightly unavailable file stays so. Each of 4 deliberate breakages of the repair was caught by a test.
-- **[Windows] [Linux] An update cannot be swapped for an older build (task 2449).**
-  - **Before:** the app checked that an update was signed by Beebeeb, but not that it was the version the update list claimed. Someone able to change that list could have pointed the app at an older, signed installer with its known faults. This needed control of the release host first; no key was at risk and nothing unsigned could run.
-  - **Now:** before it offers or installs an update, the app requires that the version is newer than the installed one, and that the update's signature names the very file being offered and that file's name carries the version. An older installer under a newer version number is refused. Choosing an older version on purpose in Settings (a channel downgrade) still works, and installs exactly the version it names.
-  - **Tests:** 23 new tests of the update rules, with keys made inside the tests. Each of 29 deliberate breakages (8 of the first rules, 21 of the key, time and pre-install rules) was caught by a test.
-- **[Windows] The app records which channel an update came from.** After an in-app update on Windows, "current channel" in About could be wrong, because the app wrote it down after the installer had already closed it. It is now written before the installer starts, and taken back if the installer could not be started. If the installer starts and is then cancelled or fails, "current channel" can still name the channel of the update that did not finish.
-- **[Windows] A safer sign-in when two accounts used one PC (task 2447).**
-  - **Before:** if signing out could not remove an account's saved vault key from Windows, and another account then signed in on the same Windows user, the app could have started with the first account's key: the second account's names would not have been readable, and new uploads would have been unreadable on its other devices. No key ever left the PC.
-  - **Now:** each time the app saves a sign-in or a vault key, it records which account it belongs to. A sign-in removes a saved key that is not shown to be its own account's before it saves anything, and is refused while that key cannot be removed. A saved key that is recorded for another account is not used: the app asks for the recovery phrase instead. An update from 0.8.24 keeps you signed in and does not ask for your recovery phrase.
-  - **What this does not do:** it prevents a new mix-up; it does not repair one that already happened. A key saved by 0.8.24 or earlier has no record of its account, and 0.8.25 keeps using it as before. If this PC already shows unreadable names since a second account signed in on it, sign out, sign in again and enter your recovery phrase.
-  - **Going back to 0.8.24:** 0.8.24 does not have this fix and does not keep the records up to date. If you go back to it, sign in there with a different account and then update to 0.8.25 again, the app may ask that account for its recovery phrase again: once, or twice if that account had not yet entered its phrase under 0.8.24. Entering the phrase settles it. A mix-up that happens while you are back on 0.8.24 is not repaired by updating again; sign out and sign in as above.
-  - **Tests:** 49 new tests. 9 of them run the app's own sign-in, startup and recovery-phrase steps against a stand-in server and a stand-in for the Windows password store, on Windows, Linux and macOS, including the three going-back cases above. Each of 15 deliberate breakages was caught by a test. The check on the real Windows Credential Manager is part of the native rehearsal, not run before this alpha (see Verification).
+- **After a power cut (Windows),** a file that was left empty or filled with zeros is not sent as a new version.
+- **A folder deleted while a program is in it (Windows)** is gone here and in the account, and a folder moved into your Desktop, Documents or Pictures is a move, not a delete.
+- **The copy made when two devices change one file** has a name every system allows, so it is also in File Explorer.
+- **A folder renamed on another device** no longer makes this computer look at all folders again.
+- **A notice about a list that was made again** belongs to one account, and a damaged list is put aside once.
+- **Mac: copies handed to other apps** are removed when Beebeeb's Finder part stops.
+- **Mac: "Keep on this computer"** waits while the folder is being changed, and a folder moved out of a kept shared folder is not kept any more.
+- Repairs in keeping files, saving, signing in and sharing.
 
 ### Verification
 
-- Release code: PR #289, merged as `0e9154dc` on `main`.
-- Test suite: continuous integration at `0e9154dc` (Desktop CI run 43033685500):
-  - Linux, `cargo test --locked`: the library reported `test result: ok. 2639 passed; 0 failed; 7 ignored`, and three integration suites ran 33, 10 and 3 tests, all with 0 failed.
-  - Windows (GitHub's Windows runner), `cargo test`: the library reported `test result: ok. 2506 passed; 0 failed; 7 ignored`, and the same three suites ran 33, 10 and 3, all with 0 failed.
-  - macOS (not in this release), `cargo test`: the library reported `test result: ok. 2981 passed; 0 failed; 9 ignored`, and the three suites 33, 10 and 3.
-  - Frontend: `bun test` 2211 pass / 0 fail; the same job's `tsc --noEmit` and `eslint` steps passed.
-- Native Windows 11 (build VM, Windows 11 Pro 23H2, build 22631), at `0e9154dc`:
-  - Filtered library run (filter `2446 update_window:: mac_update name_heal finder_setup_wiring_tests::becoming_active`): `test result: ok. 48 passed; 0 failed; 0 ignored`.
-  - Three integration suites: keychain 33 passed, windows_session_wiring 10 passed, windows_signout_cleanup 3 passed, all with 0 failed.
-  - Full unfiltered library run: `test result: FAILED. 2504 passed; 2 failed; 7 ignored`. Both failures are in code this release does not change: `windows_cf::ld0105_native_tests::ld0105_w1_native_the_upgrade_from_partial_to_progressive_keeps_every_placeholder` (the known Cloud Files test on 23H2, task 2452) and `engine_bridge::tests::finder_queue::round7_signout_retries_completed_identity_without_reupload` (passed in the 48-test filtered run at the same commit). At PR head `be5b6828`, the filter `engine_bridge owner_keys 2446 name_heal update_window` gave 670 passed, 0 failed, 2 ignored.
-- Real hardware smoke test: not run before the alpha publish. The heal and the update rules are covered by tests on Windows (48 passed, 0 failed), Linux (47 passed, 0 failed) and macOS (within CI's 2981-test library run), but no installed 0.8.24 was updated to 0.8.25 before this alpha. The alpha channel is where that is checked first, and 0.8.25 goes to beta and stable only after it has been seen on a real install and after one 0.8.25 install has taken a later update.
-- Release workflow check: `node scripts/release-channel-checks.mjs notes 0.8.25 alpha --no-macos` passes on these notes.
-- Not verified:
-  - the move from 0.8.25 to 0.9.0: no 0.9.0 exists yet, so the new update address was tested against a local server with test keys only, and stopping sync before the installer starts was tested without a running sync engine;
-  - Linux on real hardware.
+- Tests on macOS, on the final code: the sync engine's library 4566 pass / 0 fail (`test result: ok. 4566 passed`), with its other tests 4700 pass / 0 fail, app 4738 pass / 0 fail, the Finder extension's part 146 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4754 pass / 0 fail, app 4486 pass / 0 fail. On Windows: sync engine 4654 pass / 0 fail.
+- By hand on a Mac, with test accounts: a 3 GB upload over the update from 0.9.11, whole on the other side; the server away for a minute; a save in the app, seen in Finder; words not saved over a lock; a new document made and saved twice without a connection; a file of an ended share saved twice; a change by somebody else in a shared folder while a large file went up; signing out while a large file was being opened; a damaged list made again. Every step was right but one, which is under Known limitations: a link or a Quit while "Preparing your files" shows.
+- By hand on Windows 11, with test accounts: a large upload over the update from 0.9.11, whole on the other side; a computer switched off hard right after a save, also in a program that kept the file open; a file whose end was left as zeros, held open by a program at the next start; a new sheet, a text and a document made and saved twice without a connection; words not saved over a lock; a file of an ended share saved twice; a change by another device and by somebody else in a shared folder while 300 MB went up; the server away for a minute, and answering with errors for a minute; a folder renamed elsewhere, and two folders that swapped names; a folder deleted while a program was in it; "Keep both" after two devices changed one file, in File Explorer and in the account; files and folders deleted, moved and put back from the Recycle Bin; changes made while the app was closed, stopped or offline; the key of an earlier account shown and removed; signing out and in. Every step was right.
+- Read and compiled, not tried by hand when these notes were written: the update from 0.8.25, and the other points under What's New and Bug Fixes / Hardening.
+- Not measured yet: how much the app reads and how much memory it holds in a very large account.
+- Not verified: Linux on real hardware.
 
 ### Install / Update
 
 This release is published to the alpha channel first. Windows installs following that channel receive it through the in-app updater; stable installs receive it only once it is promoted to stable.
 
-macOS: not in this release; it follows in a later version.
+For Macs that still have Beebeeb 0.9.2 or older:
+
+On macOS the in-app update cannot install: download the `.dmg` from this release and drag Beebeeb into Applications to replace the installed version.
 
 For a fresh Windows install, download the NSIS `setup.exe` from the GitHub release assets.
+
+## The version before: 0.9.11
+
+0.9.11 sent large files faster and kept what your other devices add arriving while one goes up. What it could not do yet is on its own release page; what still applies is in the list above.
+
+### What's New in 0.9.11
+
+- **Large files go up faster.** A file of 64 MB and more is sent straight to storage where the server offers it.
+- **While a large file goes up,** what your other devices add, and what others add to a folder you shared, still arrives, also right after a start.
+- **A large file of a backup** goes on where it was after a restart.
+- **After a lock,** a text stands where you were, in the editor or the reader.
+- **A new document** can be made in a folder you just made, also without a connection.
+- **On a Mac in Low Power Mode,** the sync pauses, with "Sync anyway".
+- **Account says when keys of other accounts are here,** with "Remove..." beside them.
+- **A large account asks less of your computer:** keeping a large folder offline, a change in a large shared folder, and a change to a folder look at less of the account.
+- **A folder another device made** costs a moment of work in a large account.
+- **Small pictures:** an unlock with a large photo library reads less, and "Make missing thumbnails" without a connection stops and says so.
+- **A slide tool that the editor cannot do** leaves the strip as it was, and says so.
+
+### Bug Fixes / Hardening in 0.9.11
+
+- **A delete of a file you put back** waits while another program holds it open, so the file keeps its versions.
+- **A folder deleted for good while a program is in it** is gone here and in the account.
+- **What the app saved** is right in Finder while it waits and after it is sent, and a file saved while another program held it open is whole after a power cut.
+- **A second Save of a file from an ended share** goes into the same file in Files.
+- **Finder** never takes the place of an earlier list after one was made again, and on Windows a start after a damaged list shows its window at once.
+- **A start at login on a Mac** says what is so, and is read again when the app comes to the front.
+- **A log line for a start** stands as it was written.
+- Repairs in keeping files, saving, signing in and sharing.
+
+### Verification in 0.9.11
+
+- Tests on macOS, on the final code: the sync engine's library 4505 pass / 0 fail (`test result: ok. 4505 passed`), with its other tests 4639 pass / 0 fail, app 4721 pass / 0 fail, the Finder extension's part 146 pass / 0 fail, install service 23 pass / 0 fail. On Linux: sync engine 4694 pass / 0 fail, app 4469 pass / 0 fail. On Windows: sync engine 4584 pass / 0 fail.
+- By hand on a Mac, with test accounts and a server that takes files straight to storage: a 3.2 GB upload over the update from 0.9.10, whole on the other side; 3.1 GB straight to storage with the app stopped on the way, and the same with that way switched off on the way; a text of an ended share saved twice; a small file from elsewhere while a large one went up; a 3.2 GB backup stopped on the way; the key of an earlier account shown and removed, with the account that is signed in untouched; a saved document that waits, opened from Finder without a connection; a new document in a folder just made, without a connection; a damaged list made again, with Finder after it; a login item removed in System Settings. Every step was right.
+- By hand on Windows 11, with test accounts and the same kind of server: a 600 MB upload over the update from 0.9.10, whole on the other side; 300 MB straight to storage with the app stopped on the way, and the same with that way switched off on the way; a small file from elsewhere while a large one went up; a share that ended while the app was offline, with a changed file, a new folder and an open text saved twice; the key of an earlier account shown and removed; files and folders deleted, moved and put back from the Recycle Bin; a file put back and held open by a program, and a folder deleted for good while a program was in it; changes made while the app was closed, stopped or offline; a computer switched off hard right after a save in a program that kept the file open; a sheet saved, locked at once and saved again; signing out and in. Every step was right but one, which is under Known limitations.
+- Read and compiled, not tried by hand: Low Power Mode on a Mac, and the other points under What's New and Bug Fixes / Hardening.
+- Not measured yet: how much the app reads and how much memory it holds in a very large account.
+- Not verified: Linux on real hardware.
+
+<!-- app-notes 0.9.12
+- Do you come from 0.8.25? All your PCs need this update: update each one.
+- A new account can start the free trial in the app, without a card.
+- After a power cut, a file that was left empty is not sent as a new version.
+- A folder deleted while a program is in it is gone here and in your account.
+- After a lock, an open text is as you left it, without a question.
+- A document made and saved offline is sent as one file, with your last words.
+- "Sync stopped" is only said when the sync stopped. Otherwise it says Offline.
+- Changes in shared folders arrive while a large file goes up.
+- Backups of your other devices are shown with their folders.
+- On a Mac, a save is in Finder at once.
+- The copy made when two devices change one file is in File Explorer too.
+- Repairs in keeping files, saving, signing in and sharing.
+-->
+
+<!-- changelog
+title: Desktop 0.9.12: the free trial in the app, and fewer false alarms
+date: 2027-01-01
+tags: desktop
+release: https://github.com/beebeeb-io/desktop/releases/tag/desktop-v0.9.12
+summary: A new account can start the free trial in the app, without a card. A file that a power cut left empty is not sent as a new version, and the app no longer says that something is wrong when nothing is.
+new:
+- A new account can start the free trial in the app, without a card
+- Changes in shared folders arrive while a large file goes up
+- "Sync anyway" stays on after a restart
+- Backups of your other devices are shown with their folders
+improved:
+- After a power cut, a file that was left empty is not sent as a new version
+- After a lock, an open text is as you left it, without a question
+- A document made and saved offline is sent as one file, with your last words
+- "Sync stopped" is only said when the sync stopped
+- On a Mac, a save is in Finder at once
+- The copy made when two devices change one file has a name every system allows
+note: Alpha and beta channels.
+-->
